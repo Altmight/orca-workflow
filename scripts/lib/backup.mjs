@@ -144,7 +144,7 @@ export function restore(dir, entry) {
   const {id,file,existed} = entry
   const source = join(dir,'files',id)
   if (!existed) {
-    rmSync(file,{force:true,recursive:directoryIds.has(id)})
+    rmSync(file,{force:true,recursive:directoryIds.has(id),maxRetries:5,retryDelay:100})
     return
   }
   if (!directoryIds.has(id)) {
@@ -165,8 +165,8 @@ export function restore(dir, entry) {
       throw error
     }
   } catch (error) {
-    if (!existsSync(prior)) rmSync(stage,{recursive:true})
+    if (!existsSync(prior)) rmSync(stage,{recursive:true,force:true,maxRetries:5,retryDelay:100})
     throw error
   }
-  rmSync(stage,{recursive:true})
+  rmSync(stage,{recursive:true,force:true,maxRetries:5,retryDelay:100})
 }

@@ -123,6 +123,6 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
     report.zoteroMigrated = true
   }
   for (const [id,data] of changes) write(targets[id],data)
-  for (const id of archive) rmSync(targets[id],{recursive:true})
+  for (const id of archive) rmSync(targets[id],{recursive:true,force:true,maxRetries:5,retryDelay:100})
   return {...report,backup:dir}
 })

@@ -10,7 +10,7 @@ await main({backup:{type:'string'},apply:{type:'boolean'}}, (flags,apply) => {
     const clearBaseline = matchesBaseline(baselineId)
     for (const entry of entries) restore(dir,entry)
     if (addedZotero && hasTool(tools())) orca('bot','tools','rm','zotero-mcp','--bot','scholar')
-    if (clearBaseline) rmSync(baseline,{recursive:true})
+    if (clearBaseline) rmSync(baseline,{recursive:true,force:true,maxRetries:5,retryDelay:100})
   }
   return {backup:dir,restore:entries.filter(e => e.existed).map(e => e.file),
     remove:entries.filter(e => !e.existed).map(e => e.file),detachZotero:addedZotero}
