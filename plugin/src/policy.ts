@@ -88,6 +88,17 @@ function metadata(prompt: string) {
   return tagged ? fields.join('\n') : undefined
 }
 
+function hasReadOnlyDirective(header: string) {
+  // Consume each assignment as a unit, including whitespace and quoted values.
+  // A task name or description cannot grant the review's access policy.
+  const fields = /(?:^|\s)(?:([\w.-]+)\s*[:=]\s*)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s\]]+)(?=\s|\]|$)/g
+  for (const [, key, value] of header.matchAll(fields)) {
+    if (!key && value === 'READ-ONLY') return true
+    if (key && /^(mode|access|sandbox)$/i.test(key) && /^["']?read-only["']?$/i.test(value)) return true
+  }
+  return false
+}
+
 export function promptPolicy(mode: Mode, prompt: string) {
   const header = metadata(prompt)
   if (!header) return
@@ -102,7 +113,7 @@ export function promptPolicy(mode: Mode, prompt: string) {
   ].some(pattern => pattern.test(prompt))) {
     return { deny: 'Review must be READ-ONLY with delegation=forbidden. Remove conflicting directives.' }
   }
-  if (!/\bREAD-ONLY\b/.test(header) || !/\bdelegation=forbidden\b/.test(header)) {
+  if (!hasReadOnlyDirective(header) || !/\bdelegation=forbidden\b/.test(header)) {
     return { prompt: reviewHeader + '\n' + prompt }
   }
 }

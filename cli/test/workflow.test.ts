@@ -29,12 +29,19 @@ function setup(t: TestContext) {
   const calls: string[][] = []
   const child = folder('child')
   const mock = {
-    liveness:'stopped' as string | undefined, stopUnknown:false, wrongTree:false,
+    liveness:'exited' as string | undefined, stopUnknown:false, wrongTree:false,
+    showReport: undefined as Record<string,unknown> | undefined,
+    current: undefined as Record<string,unknown> | undefined,
     stopReport: {processAction:'closed_agent_terminal'} as Record<string,unknown>
   }
   const adapter: Adapter = (args,dir) => {
     calls.push(args)
-    if (args[0] === 'worker-show') return mock.liveness === undefined ? {} : {observation: {liveness:mock.liveness}}
+    if (args[0] === 'worktree' && args[1] === 'current') {
+      assert.equal(dir,process.cwd())
+      if (!mock.current) throw new Error('Coordinator unavailable')
+      return mock.current
+    }
+    if (args[0] === 'worker-show') return mock.showReport ?? (mock.liveness === undefined ? {} : {observation: {liveness:mock.liveness}})
     if (args[0] === 'worker-stop' && mock.stopUnknown) throw new Error('stop_unknown')
     if (args[0] === 'worker-stop') return mock.stopReport
     if (args[0] === 'gate-create') return {gate:{id:'gate-42'}}
@@ -237,7 +244,20 @@ test('stop rejects conflicting evidence even if worker-show reports exit',t => {
   assert.equal(state().locks[cwd],'dev')
 })
 
-for (const liveness of [undefined,'pending','unknown']) {
+test('bare stopped status freezes the workspace and blocks checkpoint without releasing the lease',t => {
+  const {mode,dev,run,state,cwd,mock} = setup(t)
+  mode('duo')
+  dev()
+  mock.stopReport = {status:'stopped'}
+  mock.showReport = {status:'stopped'}
+  assert.throws(() => run('stop','dev'),/FROZEN/)
+  assert.equal(state().tasks.dev.status,'FROZEN')
+  assert.deepEqual(state().frozen[cwd],['dev'])
+  assert.equal(state().locks[cwd],'dev')
+  assert.throws(() => run('checkpoint','--cwd',cwd,'--summary','Transfer'),/FROZEN/)
+})
+
+for (const liveness of [undefined,'pending','unknown','live','stopped']) {
   test('stop keeps lease without explicit exit evidence: ' + String(liveness),t => {
     const {mode,dev,run,state,cwd,mock} = setup(t)
     mode('duo')
@@ -247,6 +267,7 @@ for (const liveness of [undefined,'pending','unknown']) {
     assert.equal(state().tasks.dev.status,'FROZEN')
     assert.deepEqual(state().frozen[cwd],['dev'])
     assert.equal(state().locks[cwd],'dev')
+    assert.throws(() => run('checkpoint','--cwd',cwd,'--summary','Transfer'),/FROZEN/)
     assert.throws(() => dev('other'),/FROZEN/)
     run('unfreeze','dev','--reason','Retry verification')
     assert.equal(state().locks[cwd],'dev')
@@ -306,6 +327,56 @@ test('explicit selector cannot dispatch into a frozen workspace',t => {
   assert.throws(() => run('dispatch','research','--task','r','--goal','Check','--cwd',child,
     '--worktree','path:' + cwd),/FROZEN/)
   assert.equal(calls.length,3)
+})
+
+for (const scenario of ['frozen path','lookup failed','missing target','conflicting ID']) {
+  test('current is checked before worker-start with another cwd: ' + scenario,t => {
+    const {cwd,child,mock,dev,mode,run,calls,state} = setup(t)
+    mode('team')
+    const frozen = dev()
+    mock.liveness = 'unverifiable'
+    assert.throws(() => run('stop','dev'),/FROZEN/)
+    run('mode','set','team','--workspace',child)
+    if (scenario === 'frozen path') mock.current = {worktree:{path:cwd}}
+    if (scenario === 'missing target') mock.current = {}
+    if (scenario === 'conflicting ID') mock.current = {path:child,worktreeId:frozen.worktree.slice(3)}
+    const before = calls.length
+    assert.throws(() => run('dispatch','research','--task','probe','--goal','Check',
+      '--cwd',child,'--worktree','current'),/FROZEN/)
+    assert.deepEqual(calls.slice(before),[['worktree','current']])
+    assert.equal(state().tasks.probe,undefined)
+  })
+}
+
+test('implicit current pins the verified coordinator path when another workspace is frozen',t => {
+  const {child,mock,dev,mode,run,calls} = setup(t)
+  mode('team')
+  dev()
+  mock.liveness = 'unknown'
+  assert.throws(() => run('stop','dev'),/FROZEN/)
+  run('mode','set','team','--workspace',child)
+  mock.current = {worktree:{path:child,id:'repo::' + child}}
+  run('dispatch','research','--task','safe','--goal','Check','--cwd',child)
+  assert.deepEqual(calls.at(-2),['worktree','current'])
+  assert.equal(flag(calls.at(-1)!,'--worktree'),'path:' + child)
+})
+
+test('CLI looks up current in the coordinator directory, outside the orchestration namespace',t => {
+  const {cwd,child,mock,dev,mode,run,bin,state} = setup(t)
+  mode('team')
+  dev()
+  mock.liveness = 'unknown'
+  assert.throws(() => run('stop','dev'),/FROZEN/)
+  run('mode','set','team','--workspace',child)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(cwd,'worktree'),`
+    if (process.argv.slice(2).join(' ') !== 'current --environment local --json') process.exit(2)
+    console.log(JSON.stringify({ok:true,result:{selector:'path:' + process.cwd()}}))
+  `)
+  const result = bin('dispatch','research','--task','probe','--goal','Check','--cwd',child,'--worktree','current')
+  assert.equal(result.status,1)
+  assert.match(JSON.parse(result.stdout).error,/FROZEN workspace:/)
+  assert.equal(state().tasks.probe,undefined)
 })
 
 test('unresolved selectors and frozen aliases are rejected before worker-start',t => {

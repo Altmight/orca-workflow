@@ -113,3 +113,16 @@ test('review guard covers inline, prefix and YAML metadata after other keys', ()
   const dev = '[triad-wf] task=x role=dev\n\nDocument role=review examples.'
   assert.deepEqual(await fire(dev), {kind:'continue',event:prompt(dev)})
 }))
+
+test('only a read-only directive can satisfy review policy, never the task name', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of ['task=READ-ONLY', 'task: READ-ONLY', 'task="check READ-ONLY mode"', 'note=mode=READ-ONLY']) {
+    const text = '[triad-wf] ' + field + ' role=review delegation=forbidden'
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(reviewHeader + '\n' + text)},text)
+  }
+  for (const flag of ['READ-ONLY','mode=READ-ONLY','access=READ-ONLY','sandbox=read-only']) {
+    const text = '[triad-wf task=x role=review delegation=forbidden ' + flag + ']'
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)},text)
+  }
+}))

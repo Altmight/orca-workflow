@@ -3,7 +3,7 @@ import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { reviewHeader, type RuntimeConfig, type Mode } from '../../plugin/src/policy.ts'
 import type { parse } from './arguments.ts'
-import { type Adapter, receipt } from './orca-adapter.ts'
+import { type Adapter, currentWorktree, receipt } from './orca-adapter.ts'
 import { checkFrozen, freeze, task, type Task, type State } from './state.ts'
 import { baseline, directory, gitRoot, overlaps } from './workspace.ts'
 
@@ -18,26 +18,34 @@ function selectorPath(selector: string) {
   return /^(?:id:)?[^:]+::(.+)$/.exec(selector)?.[1]
 }
 
-function preflightSelector(state: State, config: RuntimeConfig, selector: string) {
-  // current is covered by the cwd/root checks. New worktrees have no existing target.
-  if (['current','new-child','new-top-level'].includes(selector)) return
-  const id = selector.replace(/^(?:id|identity):/,'')
-  const mapped = config.workspacePaths[selector] ?? config.workspacePaths[id]
-  const encoded = selectorPath(selector)
-  const paths = [mapped,encoded].filter((p): p is string => typeof p === 'string' && isAbsolute(p))
-    .map(workspaceKey)
-  checkFrozen(state,...paths)
-  if (Object.keys(state.frozen).length) {
-    const matches = (value: string) => value.replace(/^(?:id|identity):/,'') === id
-    if (Object.keys(state.frozen).some(matches) || Object.values(state.tasks).some(t =>
-      t.status === 'FROZEN' && matches(t.worktree))) {
-      throw new Error('FROZEN worktree: ' + selector)
-    }
-    if (new Set(paths).size !== 1) {
-      throw new Error('Cannot verify worktree while a workspace is FROZEN. Use path:<absolute directory>.')
+function preflightSelector(state: State, config: RuntimeConfig, selector: string, call: Adapter) {
+  if (selector === 'new-child' || selector === 'new-top-level') return
+  const frozen = Object.keys(state.frozen)
+  let targets = [selector]
+  if (selector === 'current') {
+    if (!frozen.length) return
+    try { targets = currentWorktree(call) }
+    catch (error) {
+      throw new Error('Cannot resolve current worktree while a workspace is FROZEN: ' + String(error))
     }
   }
-  return paths[0]
+  const paths = new Set<string>()
+  const identity = (value: string) => value.replace(/^(?:id|identity):/,'')
+  for (const target of targets) {
+    const id = identity(target)
+    if (frozen.length && (frozen.some(key => identity(key) === id) || Object.values(state.tasks).some(t =>
+      t.status === 'FROZEN' && identity(t.worktree) === id))) {
+      throw new Error('FROZEN worktree: ' + target)
+    }
+    for (const path of [selectorPath(target), selectorPath(id), config.workspacePaths[target], config.workspacePaths[id]]) {
+      if (typeof path === 'string' && isAbsolute(path)) paths.add(workspaceKey(path))
+    }
+  }
+  checkFrozen(state,...paths)
+  if (frozen.length && paths.size !== 1) {
+    throw new Error('Cannot verify worktree while a workspace is FROZEN. Use path:<absolute directory>.')
+  }
+  return paths.values().next().value
 }
 
 export function dispatch(state: State, input: ReturnType<typeof parse>, config: RuntimeConfig,
@@ -84,7 +92,14 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
   let selector = review ? parent!.worktree : sub ? 'current' : o.worktree || 'current'
   const root = gitRoot(cwd)
   if (root) checkFrozen(state,root)
-  const requested = preflightSelector(state,config,selector)
+  const requested = preflightSelector(state,config,selector,call)
+  if (selector === 'current' && requested) {
+    if (requested !== cwd && requested !== root) {
+      throw new Error('Coordinator worktree does not match --cwd. Use an explicit path selector.')
+    }
+    // Pin the verified path so a coordinator switch cannot redirect worker-start.
+    selector = 'path:' + requested
+  }
   if (dev && root) {
     const busy = Object.values(state.tasks).some(t => t.role === 'dev' && t.status === 'active' &&
       (overlaps(root,t.workspace) || overlaps(root,t.cwd) || (requested && overlaps(requested,t.cwd))))

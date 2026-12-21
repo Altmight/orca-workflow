@@ -3,8 +3,9 @@ import { spawnSync } from 'node:child_process'
 export type Adapter = (args: string[], cwd: string) => Record<string, any>
 
 export const orca: Adapter = (args, cwd) => {
+  const command = args[0] === 'worktree' ? args : ['orchestration', ...args]
   const run = spawnSync(process.env.ORCA_CLI_COMMAND || 'orca',
-    ['orchestration', ...args, '--environment', 'local', '--json'],
+    [...command, '--environment', 'local', '--json'],
     {cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024})
   if (run.error) throw run.error
   let json
@@ -14,6 +15,26 @@ export const orca: Adapter = (args, cwd) => {
     throw new Error(JSON.stringify(json.error ?? json))
   }
   return json.result ?? json
+}
+
+// Orca resolves worktree current from the caller's directory. The task's
+// --cwd may be a different workspace, so never use it for this lookup.
+export function currentWorktree(call: Adapter): string[] {
+  const report = call(['worktree','current'],process.cwd())
+  if (!report || report.ok === false || report.error) throw new Error('Current worktree unavailable')
+  const selectors = new Set<string>()
+  for (const tree of [report, report.worktree]) {
+    if (!tree) continue
+    if (typeof tree === 'string') {
+      selectors.add(tree)
+      continue
+    }
+    for (const value of [tree.path, tree.worktreePath, tree.selector, tree.worktreeSelector, tree.id, tree.worktreeId,
+      tree.identity, tree.worktreeIdentity]) {
+      if (typeof value === 'string' && value) selectors.add(value)
+    }
+  }
+  return [...selectors]
 }
 
 // Require worker-show to confirm exit even when worker-stop closed the terminal.
@@ -26,7 +47,7 @@ export function exitConfirmed(stop: ReturnType<Adapter>, show: ReturnType<Adapte
         if (!part) continue
         if (part.ok === false || part.error || Object.values(part).includes('stop_unknown')) return false
         if (!Object.hasOwn(part,'liveness')) continue
-        if (part.liveness !== 'exited' && part.liveness !== 'stopped') return false
+        if (part.liveness !== 'exited') return false
         confirmed = true
       }
     }

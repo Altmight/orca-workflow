@@ -1,9 +1,12 @@
 # orca-wf
 
 Run with Node 26 inside the intended Orca coordinator workspace. Orca resolves
-the current worktree against that coordinator. The CLI uses the absolute cwd
-for local checks and starts the Orca process there. ORCA_CLI_COMMAND may point
-to an executable. All orchestration calls select the local environment.
+the current worktree against that coordinator. The CLI uses the absolute
+task cwd for local checks and worker starts. If any workspace is frozen,
+it runs `orca worktree current` from the coordinator directory before using
+an explicit or default `current`. It starts the worker with the verified path
+only if the target matches the requested workspace. ORCA_CLI_COMMAND may
+point to an executable. All Orca calls select the local environment.
 
 ```sh
 node ./cli/bin/orca-wf.mjs --help
@@ -25,9 +28,11 @@ verified stop. Concurrent state changes fail fast on state.json.lock. A lock
 file holds its writer's PID. After an interrupted process, verify its exit and
 check Orca for any unrecorded launches before manually clearing an orphan lock.
 
-Missing or conflicting exit evidence freezes the task and workspace while
-retaining the lease. While a workspace is frozen, use an absolute path
-selector for other worktrees if their names cannot be resolved locally.
+Stopping a worker requires `worker-show` to report `liveness: exited`.
+A bare `stopped` status, missing evidence or contradictory results freeze the
+task and workspace while retaining the lease. While a workspace is frozen,
+use an absolute path selector for other worktrees if their names cannot be
+resolved locally.
 If stop cannot be verified, inspect the worker first. Use unfreeze with a
 reason after reconciling it. This resumes tracking the task and preserves
 its lease until accepted or stopped. An unknown launch with no dispatch ID
