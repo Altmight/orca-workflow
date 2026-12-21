@@ -60,6 +60,8 @@ export function taggedLaunch(command: string, env: Record<string, string>) {
 
 export const reviewHeader = '[triad-wf role=review delegation=forbidden READ-ONLY]'
 
+const yamlField = /^(?:"([^"]+)"|'([^']+)'|([^:=\[\]"']+?))\s*:\s*(.*)$/
+
 // A marker can contain the fields, introduce a list of fields, or accompany
 // YAML front matter. Stop at prose so examples in the body don't change roles.
 function metadata(prompt: string) {
@@ -71,14 +73,15 @@ function metadata(prompt: string) {
   for (const raw of prompt.split(/\r?\n/)) {
     const line = raw.trim()
     if (!line) continue
-    const marker = line.search(/\[triad-wf\b[^\]]*\]/i)
+    const yaml = yamlField.test(line)
+    const marker = yaml && (reading || front) ? -1 : line.search(/\[triad-wf\b[^\]]*\]/i)
     if (marker >= 0) {
       tagged = reading = true
       fields.push(line.slice(marker))
     } else if ((start || reading || front) && /^(?:---|\x60{3}(?:ya?ml)?)$/i.test(line)) {
       front = !front
       reading = false
-    } else if (front || (reading && /^(?:#|READ-ONLY\b|[\w.-]+\s*[:=])/i.test(line))) {
+    } else if (front || (reading && (yaml || /^(?:#|READ-ONLY\b|[\w.-]+\s*=)/i.test(line)))) {
       if (!line.startsWith('#')) fields.push(line)
     } else {
       reading = false
@@ -89,12 +92,21 @@ function metadata(prompt: string) {
 }
 
 function hasReadOnlyDirective(header: string) {
-  // Consume each assignment as a unit, including whitespace and quoted values.
-  // A task name or description cannot grant the review's access policy.
-  const fields = /(?:^|\s)(?:([\w.-]+)\s*[:=]\s*)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s\]]+)(?=\s|\]|$)/g
-  for (const [, key, value] of header.matchAll(fields)) {
-    if (!key && value === 'READ-ONLY') return true
-    if (key && /^(mode|access|sandbox)$/i.test(key) && /^["']?read-only["']?$/i.test(value)) return true
+  const directive = (key: string, value: string) =>
+    /^(mode|access|sandbox)$/i.test(key) && /^(["']?)read-only\1$/i.test(value.trim())
+  for (const line of header.split('\n')) {
+    if (line === 'READ-ONLY') return true
+    // A YAML value owns the whole remainder of its line.
+    const yaml = yamlField.exec(line.replace(/^\[triad-wf\]\s*/i, ''))
+    if (yaml) {
+      if (directive(yaml[1] || yaml[2] || yaml[3], yaml[4])) return true
+      continue
+    }
+    if (!/^(?:\[triad-wf\b|[\w.-]+\s*=)/i.test(line)) continue
+    const fields = /(?:^|\s)(?:([\w.-]+)\s*[:=]\s*)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s\]]+)(?=\s|\]|$)/g
+    for (const [, key, value] of line.matchAll(fields)) {
+      if (key ? directive(key, value) : value === 'READ-ONLY') return true
+    }
   }
   return false
 }

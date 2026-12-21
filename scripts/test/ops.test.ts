@@ -1,0 +1,245 @@
+import test, { type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { join, resolve, basename } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { disableTable } from '../lib/io.mjs'
+
+const mock = String.raw`
+import {appendFileSync,existsSync,mkdirSync,rmSync,writeFileSync} from 'node:fs'
+import {join} from 'node:path'
+const [name,...args] = process.argv.slice(2)
+const root = process.env.ORCA_WF_HOME
+const tool = join(root,'attached')
+appendFileSync(join(root,'calls'),JSON.stringify([name,...args])+'\n')
+if(args[0] === '--version') { console.log('1.2.3'); process.exit(0) }
+if(name === 'pnpm' || name === 'npm') {
+  for (const dep of args.slice(2)) {
+    const dir = join('node_modules',dep.slice(0,dep.lastIndexOf('@')))
+    mkdirSync(dir,{recursive:true})
+    writeFileSync(join(dir,'package.json'),'{}')
+  }
+  process.exit(0)
+}
+const ok = result => console.log(JSON.stringify({ok:true,result}))
+const cmd = [name,...args].join(' ')
+if (cmd.startsWith('bot tools add')) {
+  if (process.env.FAIL_ADD) process.exit(2)
+  writeFileSync(tool,'1')
+  ok({})
+} else if (cmd.startsWith('bot tools rm')) {
+  rmSync(tool)
+  ok({})
+} else if (cmd.startsWith('bot tools')) {
+  ok({own:existsSync(tool)?[{name:'zotero-mcp'}]:[], inherited:[{name:'zotero-mcp'}]})
+} else if (cmd.startsWith('agent hooks status')) {
+  ok({agents:[{agentId:'dsh',status:'partial',missing:['@deepseek-ai/dsh-hook-protocol']}]})
+} else if (cmd.startsWith('agent installed')) {
+  ok({agents:[{id:'dsh'},{id:'codex'},{id:'antigravity'}]})
+} else if (cmd.startsWith('plugin list')) {
+  ok({plugins:[{pluginKey:'local.triad-workflow',enabled:true}]})
+} else if (/^(status|plugin (validate|types)) /.test(cmd)) ok({valid:true})
+else process.exit(3)
+`
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(import.meta.dirname,'isolated home '))
+  t.after(() => rmSync(root,{recursive:true,force:true}))
+  const path = (file: string) => join(root,file)
+  const put = (file: string, data: string | Buffer) => {
+    mkdirSync(resolve(path(file),'..'),{recursive:true})
+    writeFileSync(path(file),data,{mode:0o755})
+  }
+  const read = (file: string) => readFileSync(path(file),'utf8')
+  const json = (file: string) => JSON.parse(read(file))
+  const exists = (file: string) => existsSync(path(file))
+  const env: NodeJS.ProcessEnv = {
+    SystemRoot:process.env.SystemRoot, ComSpec:process.env.ComSpec,
+    HOME:root,USERPROFILE:root,APPDATA:root,LOCALAPPDATA:root,PATH:path('bin'),
+    TMP:root,TEMP:root,TMPDIR:root,
+    ORCA_WF_HOME:path('wf'),ORCA_HOME:path('orca'),GEMINI_CONFIG_DIR:path('agy'),
+    CODEX_HOME:path('codex'),DSH_HOME:path('dsh'),AGENTS_HOME:path('agents'),
+    ORCA_CLI_COMMAND:path('bin/mock.mjs'),ZOTERO_MCP_URL:'http://127.0.0.1:1/mcp'
+  }
+  mkdirSync(path('wf'))
+  put('bin/mock.mjs',mock)
+  function command(name: string) {
+    const base = '"' + process.execPath + '" "' + env.ORCA_CLI_COMMAND + '" ' + name
+    if (process.platform === 'win32') put('bin/'+name+'.cmd','@echo off\r\n'+base+' %*\r\n')
+    else put('bin/'+name,'#!/bin/sh\nexec '+base+' "$@"\n')
+  }
+  command('tokless')
+  const run = (name: string, ...args: string[]) => {
+    const result = spawnSync(process.execPath,[resolve(import.meta.dirname,'..',name+'.mjs'),'--json',...args],
+      {env,encoding:'utf8',cwd:root,timeout:30000})
+    assert.equal(result.status,0,result.stderr || String(result.error))
+    return JSON.parse(result.stdout)
+  }
+  const calls = () => read('wf/calls').trim().split('\n').map(line => JSON.parse(line).join(' '))
+  return {root,path,put,read,json,exists,env,command,run,calls}
+}
+
+test('bootstrap previews, stages absent scholar, syncs assets and never approves consent', t => {
+  const {put,run,read,exists,calls,path} = fixture(t)
+  put('orca/bots/lead/MEMORY.md','memo')
+  put('orca/bots/lead/SOUL.md','old')
+  for (const args of [[],['--dry-run'],['--dry-run','--apply']]) {
+    const plan = run('bootstrap',...args)
+    assert.ok(plan.dryRun && plan.next.some(s => s.includes('orca bot create')))
+    assert.equal(read('orca/bots/lead/SOUL.md'),'old')
+    assert.ok(!exists('wf/bin') && !exists('wf/calls') && !exists('agy'))
+  }
+  const result = run('bootstrap','--apply')
+  assert.ok(!result.dryRun)
+  assert.match(readFileSync(result.bin,'utf8'),/cli[\\/]bin[\\/]orca-wf.mjs/)
+  assert.ok(result.next.some(c => c.startsWith('orca plugin dev load')))
+  assert.ok(result.next.some(c => c.startsWith('orca plugin install')))
+  assert.match(read('wf/templates/scholar/SOUL.md'),/zotero-mcp/)
+  assert.ok(!exists('orca/bots/scholar'))
+  put('orca/bots/scholar/MEMORY.md','private')
+  run('bootstrap','--apply')
+  assert.match(read('orca/bots/scholar/SOUL.md'),/ccfa-skills/)
+  assert.equal(read('orca/bots/scholar/MEMORY.md'),'private')
+  assert.equal(read('orca/bots/lead/MEMORY.md'),'memo')
+  assert.equal(read('wf/before-bootstrap/lead'),'old')
+  assert.match(read('orca/bots/lead/SOUL.md'),/orca-wf dispatch review/)
+  assert.ok(exists('agy/plugins/triad-local-guard/hooks.json'))
+  for (const name of ['context-governance','tokless-shared','orca-triad-workflow']) {
+    assert.ok(exists('agents/skills/'+name+'/SKILL.md'))
+  }
+  const cg = path('agents/skills/context-governance')
+  assert.equal(readdirSync(join(cg,'references')).length,5)
+  assert.equal(readdirSync(join(cg,'templates')).length,2)
+  assert.deepEqual(calls().map(c=>c.split(' ')[1]),['validate','types','validate','types'])
+})
+
+const toml = [
+  '# keep','[plugins."dsh-orchestrator@local-plugins"]',' enabled  = true # old',
+  '[plugins."unrelated"]','enabled = true',"[mcp_servers.'zotero-mcp'] # service",
+  'url = "http://localhost"','[mcp_servers.other]','enabled = true',''
+].join('\r\n')
+const hook = {type:'command',command:'orca agent hook'}
+const files = {
+  'agy/config.json':'{ "plugins": {"tokless":{"enabled":true},"dsh-cop":{"enabled":true,"other":7}} }\r\n',
+  'agy/mcp_config.json':'{ "mcpServers":{"zotero-mcp":{"url":"http://localhost"},"other":{"args":[]}}}\n',
+  'codex/config.toml':toml,
+  'codex/hooks.json':JSON.stringify({hooks:{PreToolUse:[
+    {matcher:'a',hooks:[hook,{command:'python "C:\\hooks\\pre_dsh_send_hook.py"'}]},
+    {matcher:'b',hooks:[{command:'python /hooks/pre_dsh_send_hook.py'}]},
+    {matcher:'c',hooks:[{command:'python other_pre_dsh_send_hook.py'}]}],Stop:[hook]}}),
+  'orca/bots/lead/SOUL.md':'old lead\r\n','orca/bots/scholar/SOUL.md':'old scholar\n',
+  'orca/bots/lead/MEMORY.md':'untouched'
+}
+
+test('cutover and rollback round-trip, including pre-bootstrap souls, mixed hooks and binary archives', t => {
+  const {put,read,run,json,path,exists,calls} = fixture(t)
+  const archived = ['plugins/dsh-cop','plugins/dsh-routing','plugins/codex-orchestrator',
+    'skills/cop','skills/cop-off','skills/cop-team','skills/cop-dsh','skills/dsh-direct']
+  const binary = Buffer.from([0,1,2,255,13,10])
+  for (const id of archived) put('agy/'+id+'/nested/blob',binary)
+  const keep = ['tokless','ccfa-skills','zotero-retrieval','obsidian-prism']
+  for (const id of keep) put('agy/plugins/'+id+'/file','retained')
+  for (const [file,data] of Object.entries(files)) put(file,data)
+  run('bootstrap','--apply')
+  assert.ok(run('cutover').dryRun)
+  assert.ok(run('cutover','--dry-run').dryRun)
+  assert.ok(!exists('wf/backups') && !exists('wf/attached'))
+  assert.equal(read('codex/config.toml'),toml)
+  const {backup} = run('cutover','--apply')
+  assert.ok(existsSync(join(backup,'manifest.json')))
+  assert.ok(exists('wf/attached'))
+  assert.equal(read('codex/config.toml'),toml.replace('true # old','false # old')
+    .replace('url =','enabled = false\r\nurl ='))
+  assert.deepEqual(json('codex/hooks.json').hooks,{PreToolUse:[{matcher:'a',hooks:[hook]},
+    {matcher:'c',hooks:[{command:'python other_pre_dsh_send_hook.py'}]}],Stop:[hook]})
+  assert.deepEqual(json('agy/mcp_config.json'),{mcpServers:{other:{args:[]}}})
+  const settings = json('agy/config.json').plugins
+  assert.deepEqual(settings['dsh-cop'],{enabled:false,other:7})
+  assert.ok(settings['triad-local-guard'].enabled && settings.tokless.enabled)
+  for (const id of archived) assert.ok(!exists('agy/'+id))
+  for (const id of keep) assert.equal(read('agy/plugins/'+id+'/file'),'retained')
+  run('cutover','--apply')
+  assert.equal(readdirSync(path('wf/backups')).length,1)
+  assert.ok(run('rollback','--backup',basename(backup),'--dry-run').dryRun)
+  assert.ok(exists('wf/attached') && !exists('agy/skills/cop'))
+  run('rollback','--apply')
+  run('rollback','--apply','--backup',backup)
+  assert.ok(!exists('wf/attached') && !exists('agy/plugins/triad-local-guard'))
+  for (const [file,data] of Object.entries(files)) assert.equal(read(file),data)
+  for (const id of archived) assert.deepEqual(readFileSync(path('agy/'+id+'/nested/blob')),binary)
+  assert.equal(calls().filter(c=>c.startsWith('bot tools add')).length,1)
+  assert.equal(calls().filter(c=>c.startsWith('bot tools rm')).length,1)
+})
+
+test('keep-global-zotero leaves both global registrations and tool state intact', t => {
+  const {put,read,run,exists} = fixture(t)
+  for (const [file,data] of Object.entries(files)) put(file,data)
+  run('cutover','--apply','--keep-global-zotero')
+  assert.equal(read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+  assert.equal(read('codex/config.toml'),toml.replace('true # old','false # old'))
+  assert.ok(!exists('wf/calls'))
+})
+
+test('failed tool attachment leaves original configs and archives in place', t => {
+  const {put,read,run,env} = fixture(t)
+  for (const [file,data] of Object.entries(files)) put(file,data)
+  put('agy/skills/cop/file','data')
+  env.FAIL_ADD = '1'
+  assert.throws(()=>run('cutover','--apply'),/exited 2/)
+  for (const [file,data] of Object.entries(files)) assert.equal(read(file),data)
+  assert.equal(read('agy/skills/cop/file'),'data')
+})
+
+test('TOML editing preserves unrelated tables and missing final newline', () => {
+  const text = '[mcp_servers.zotero-mcp]\nurl = "x"\n[[something]]\nenabled=true'
+  const updated = disableTable(text,'mcp_servers','zotero-mcp')
+  assert.equal(updated,text.replace('url','enabled = false\nurl'))
+  assert.equal(disableTable(updated,'mcp_servers','zotero-mcp'),updated)
+  assert.equal(disableTable(text,'plugins','absent'),text)
+  const example = 'help = """\n[mcp_servers.zotero-mcp]\nenabled = true\n"""\n'
+  assert.equal(disableTable(example+text,'mcp_servers','zotero-mcp'),example+updated)
+})
+
+test('rollback preserves pre-existing scholar tools and rejects mismatched manifest paths before writing', t => {
+  const {put,run,read,exists,path,calls} = fixture(t)
+  for (const [file,data] of Object.entries(files)) put(file,data)
+  put('wf/attached','1')
+  const {backup} = run('cutover','--apply')
+  const manifest = join(backup,'manifest.json')
+  const data = JSON.parse(readFileSync(manifest,'utf8'))
+  const changed = read('agy/config.json')
+  const invalid = structuredClone(data)
+  invalid.entries.at(-1).file = path('orca/bots/lead/MEMORY.md')
+  writeFileSync(manifest,JSON.stringify(invalid))
+  assert.throws(()=>run('rollback','--apply'),/target mismatch/)
+  assert.equal(read('agy/config.json'),changed)
+  writeFileSync(manifest,JSON.stringify(data))
+  run('rollback','--apply')
+  assert.ok(exists('wf/attached'))
+  assert.ok(calls().every(c=>!/^bot tools (add|rm)/.test(c)))
+})
+
+for (const manager of ['pnpm','npm']) test('doctor detects partial hooks and repairs missing profiles with '+manager, t => {
+  const {put,command,run,calls,exists} = fixture(t)
+  command(manager)
+  put('dsh/install.json','{"version":"7.8.9"}')
+  put('dsh/profiles/a/package.json','{}')
+  put('dsh/profiles/b/profile.json','{"dshVersion":"2.3.4"}')
+  put('dsh/profiles/b/node_modules/@deepseek-ai/dsh-hook-protocol/package.json','{}')
+  put('orca/bots/scholar/SOUL.md','ok')
+  put('wf/attached','1')
+  const result = run('doctor','--fix','--dry-run')
+  const get = name => result.checks.find(c=>c.name===name)
+  assert.equal(get('orca agent hooks status').dsh,'partial')
+  assert.ok(get('triad-workflow').ok && get('orca agent installed').ok && get('tokless').ok)
+  assert.ok(get('scholar zotero-mcp').ok && !get('zotero-mcp').ok)
+  assert.ok(!exists('dsh/profiles/a/node_modules'))
+  const version = manager === 'npm' ? ['--dsh-version','3.4.5'] : []
+  run('doctor','--fix',...version)
+  run('doctor','--fix',...version)
+  const installs = calls().filter(c=>/^(npm install|pnpm add) /.test(c))
+  assert.equal(installs.length,2)
+  assert.ok(installs[0].includes('@deepseek-ai/dsh-hook-protocol@'+(version[1] || '7.8.9')))
+  assert.ok(!installs[1].includes('dsh-hook-protocol'))
+  assert.ok(installs[1].includes('dsh-hooks-claude-code@'+(version[1] || '2.3.4')))
+})

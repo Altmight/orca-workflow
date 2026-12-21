@@ -114,10 +114,25 @@ test('review guard covers inline, prefix and YAML metadata after other keys', ()
   assert.deepEqual(await fire(dev), {kind:'continue',event:prompt(dev)})
 }))
 
+test('YAML review directives consume the entire value', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const check = async (line: string, inject: boolean) => {
+    const text = '[triad-wf] role=review delegation=forbidden\n' + line
+    assert.deepEqual(await worker.hooks.fire('agent.prompt.before', prompt(text)),
+      {kind:'continue', event:prompt(inject ? reviewHeader + '\n' + text : text)}, line)
+  }
+  for (const line of ['task: Check READ-ONLY mode', '"task": Check READ-ONLY mode',
+    "'task': Check READ-ONLY mode", 'mode: read-only later', 'task: mode=READ-ONLY',
+    'READ-ONLY example', 'sandbox: "read-only" extra']) await check(line, true)
+  for (const line of ['mode: read-only', 'READ-ONLY', '"access": "Read-Only"',
+    "'sandbox': 'READ-ONLY'", 'task: Check READ-ONLY mode\nmode: READ-ONLY']) await check(line, false)
+}))
+
 test('only a read-only directive can satisfy review policy, never the task name', () => fixture(async worker => {
   await worker.command('triad.mode.team')
   const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
-  for (const field of ['task=READ-ONLY', 'task: READ-ONLY', 'task="check READ-ONLY mode"', 'note=mode=READ-ONLY']) {
+  for (const field of ['task=READ-ONLY', 'task: READ-ONLY', 'task: Check READ-ONLY mode',
+    'task="check READ-ONLY mode"', 'note=mode=READ-ONLY']) {
     const text = '[triad-wf] ' + field + ' role=review delegation=forbidden'
     assert.deepEqual(await fire(text), {kind:'continue',event:prompt(reviewHeader + '\n' + text)},text)
   }

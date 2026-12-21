@@ -1,0 +1,188 @@
+# Orca Workflow
+
+Orca Workflow coordinates an Antigravity (AGY) owner, Codex development and
+independent review, and read-only DeepSeek Harness (DSH) research. Use Node 26,
+Git for worktree isolation, and an Orca installation with the plugin CLI.
+The repository uses Node built-ins and needs no package installation.
+
+## Architecture
+
+| Layer | Responsibility |
+| --- | --- |
+| [Worker plugin](plugin/README.md) | Status bar, modes, launch checks, tagged review prompt policy and profile settings |
+| [orca-wf CLI](cli/README.md) | Worker dispatch, worktree checks, path leases, review snapshots, retries, freezes and checkpoints |
+| [Assets](assets) and [operations](scripts) | Bot instructions, shared skills, two local AGY guards, deployment and reversible migration |
+
+The plugin and CLI share `runtime-config.json` and `state.json` in
+`ORCA_WF_HOME`. Keep this directory outside the reviewed repository.
+Ordinary workspaces start in **off**. **team** uses the full triad.
+**duo** uses DSH for development and forbids nested delegation. Read-only
+prompt rules still require appropriate host permissions and sandboxing.
+
+## Quickstart and plugin setup
+
+From the checkout root, preview first. Run the apply command when ready
+to update your local configuration.
+
+```sh
+npm test
+npm run test:plugin
+orca plugin validate ./plugin --json
+orca plugin check ./plugin --json
+node scripts/doctor.mjs --json
+node scripts/bootstrap.mjs --dry-run --json
+node scripts/bootstrap.mjs --apply
+```
+
+Bootstrap validates the plugin, generates its local typings, installs a shim
+pointing to this checkout, and syncs the three shared skills and AGY guard.
+Keep the checkout available. Add `~/.orca-workflow/bin` to PATH. For the
+current session use `$env:Path = "$HOME\.orca-workflow\bin;$env:Path"` in
+PowerShell or `export PATH="$HOME/.orca-workflow/bin:$PATH"` on POSIX.
+Use `orca-wf.cmd` in PowerShell if needed. Files are UTF-8.
+
+Choose **one** plugin command. Review the requested access and fingerprint
+in Orca before granting consent yourself. Bootstrap never approves a plugin.
+
+```sh
+orca plugin dev load ./plugin
+orca plugin install ./plugin
+```
+
+Development loading tracks this checkout. Installation uses a packaged copy.
+Check `orca plugin list --json` and the Triad status bar. Configure profile
+models and effort in Orca settings or leave them empty to inherit defaults.
+
+## Bots and shared skills
+
+- [lead](assets/bots/lead/SOUL.md) owns engineering coordination and acceptance.
+- [scholar](assets/bots/scholar/SOUL.md) owns research, citation verification,
+  experiment reproduction and paper writing. Provide ccfa-skills,
+  aigc-humanizer-skill and a running Zotero MCP endpoint for this bot.
+
+Both use antigravity and default to team. Bootstrap updates lead's SOUL.md,
+stages `templates/scholar/SOUL.md` under the workflow home, and updates
+scholar's SOUL.md when its bot directory exists. It preserves each MEMORY.md.
+If scholar is absent, run the following from a bot chat, accept the creation
+card in Orca and rerun bootstrap. Check the bot agent and its workspace.
+
+```sh
+orca bot create --offer --name scholar --agent antigravity --purpose "Academic research and papers"
+orca bot list --json
+```
+
+AGY, Codex and DSH share `orca-triad-workflow`, `context-governance` and
+`tokless-shared` under `~/.agents/skills`. The local AGY plugin asks for consent
+on native dispatch or a full code read over 200 lines. Root replies and passive
+management pass. Set `TRIAD_GUARD_MAX_LINES` to tune the threshold. Use
+`tokless skeleton <path> --depth 2` or `tokless slice <path>#<symbol> -n`
+before reading unfamiliar or long code.
+
+## CLI workflow
+
+Run in the intended Orca coordinator workspace. This POSIX example shows
+separate steps. Wait for each worker, inspect its evidence and substitute
+the returned IDs and real verdict. In PowerShell use `$PWD.Path` for the cwd.
+
+```sh
+orca-wf --help
+orca-wf mode set team --workspace "$PWD"
+orca-wf dispatch research --cwd "$PWD" --task facts --goal "Locate parser tests"
+orca-wf status --full --json
+orca-wf dispatch dev --cwd "$PWD" --task parser --goal "Fix parser" --writable src tests --delegation auto
+# Only the active Codex developer, when permitted
+orca-wf dispatch sub-research --parent-task parser --goal "Identify edge cases"
+# Coordinator after development settles
+orca-wf dispatch review --dev-task parser --criteria "Verify bounds and regressions"
+orca-wf review-result --dev-task parser --review-task "$review" --verdict "$verdict" --summary "$evidence"
+```
+
+Use `--from-bot` for bot-initiated development. Delegation is auto, required
+or forbidden. Reviews always use a fresh read-only Codex worker with delegation
+forbidden. Use `orca-wf accept parser` only on a passing, unchanged snapshot.
+After a failed review use `orca-wf rework parser --feedback "…"` and review
+again. A third rework request opens an Orca gate for the owner.
+
+Use `orca-wf stop <id>` to cancel. Unverifiable exit freezes the workspace.
+Check `orca orchestration worker-list` and worker-show before using
+`orca-wf unfreeze <id> --reason <reason>`. That resumes tracking and keeps
+the lease. Once work is settled, run
+`orca-wf checkpoint --cwd "$PWD" --summary "…" --next "…"`.
+On resume verify HEAD, worktree status, worker exit and scope again.
+
+## Doctor
+
+```sh
+node scripts/doctor.mjs --json
+node scripts/doctor.mjs --fix --dry-run
+node scripts/doctor.mjs --fix
+```
+
+Diagnostics report Node (minimum check 22, use 26 for the full workflow),
+Orca connectivity, agents and hooks, plugin validation and installation,
+tokless, Zotero endpoint reachability, skills, guard, bots and scholar tools.
+Read `healthy` and individual checks. A successful diagnostic run can report
+missing components or inaccessible services. An HTTP probe only tests reachability.
+
+Fix mode installs missing `@deepseek-ai/dsh-hooks-claude-code` and
+`@deepseek-ai/dsh-hook-protocol` in each affected DSH profile using pnpm
+or npm. It uses profile or installation metadata, agent version or the DSH
+CLI. Supply `--dsh-version <exact-version>` to override. Recheck after repair.
+
+## Soft cutover
+
+Stop overlapping workers and close configuration editors first. Ensure scholar
+exists before migrating Zotero. Use `--keep-global-zotero` to skip the entire
+Zotero change if scholar is pending or global access is still needed.
+
+```sh
+node scripts/cutover.mjs --dry-run --json
+node scripts/cutover.mjs --apply --json
+orca bot tools --bot scholar --json
+node scripts/doctor.mjs --json
+```
+
+A timestamped directory in `ORCA_WF_HOME/backups` stores the manifest and
+original bytes. Protect snapshots as sensitive configuration. Cutover disables
+and archives the AGY plugins dsh-cop, codex-orchestrator and dsh-routing, plus
+the skills cop, cop-dsh, cop-off, cop-team and dsh-direct. It enables
+triad-local-guard, disables the local Codex DSH orchestrator and removes
+only pre_dsh_send_hook.py commands. Orca hooks, other plugins and source
+checkouts stay in place.
+
+By default cutover attaches zotero-mcp to an existing scholar before removing
+the global AGY server and disabling the Codex server. Without scholar, the
+global entries still change and no bot receives the tool. Verify exclusive
+access after reloading AGY and Codex. Check any separately managed clients.
+
+## Rollback
+
+```sh
+node scripts/rollback.mjs --dry-run --json
+node scripts/rollback.mjs --apply --backup "<snapshot-name-or-path>"
+```
+
+Omit `--backup` for the latest snapshot. Use the same roots as cutover.
+Review the listed destinations since restoration overwrites later edits.
+Rollback restores files and archives, removes triad-local-guard and detaches
+only a tool added by the migration. Bot instructions revert to the originals
+saved before bootstrap when available. The shim, shared skills, plugin
+installation and bot records remain. Reload clients and run doctor again.
+
+## Paths and testing
+
+| Override | Default |
+| --- | --- |
+| ORCA_WF_HOME | ~/.orca-workflow |
+| ORCA_HOME | ~/.orca |
+| GEMINI_CONFIG_DIR | ~/.gemini/config |
+| CODEX_HOME | ~/.codex |
+| DSH_HOME | ~/.dsh |
+| AGENTS_HOME | ~/.agents |
+| ORCA_CLI_COMMAND | orca executable |
+| ZOTERO_MCP_URL | http://127.0.0.1:23120/mcp |
+
+All operations accept `--json` and `--dry-run`. Dry run takes precedence over
+apply or fix. Without a write flag scripts preview changes or report diagnostics.
+`npm test` runs CLI, AGY guard and isolated operations tests with temporary
+fixtures. `npm run test:plugin` runs the Orca worker suite separately.

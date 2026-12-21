@@ -5,5 +5,8 @@
   "type": "module",
   "engines": { "node": ">=26" },
   "bin": { "orca-wf": "./cli/bin/orca-wf.mjs" },
-  "scripts": { "test": "node --test cli/test/*.test.ts && orca plugin test ./plugin --json" }
+  "scripts": {
+    "test": "node --test cli/test/*.test.ts assets/agy-hooks/triad-local-guard/guard.test.mjs scripts/test/*.test.ts",
+    "test:plugin": "orca plugin test ./plugin --json"
+  }
 }

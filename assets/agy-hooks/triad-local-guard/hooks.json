@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(invoke_subagent|send_message|manage_subagents|read_file)$",
+        "hooks": [{ "type": "command", "command": "node guard.mjs" }]
+      }
+    ]
+  }
+}

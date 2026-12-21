@@ -1,0 +1,52 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+function run(input, limit = '') {
+  const p = spawnSync(process.execPath, ['guard.mjs'], {cwd:import.meta.dirname,
+    input, encoding:'utf8', env:{...process.env, TRIAD_GUARD_MAX_LINES:limit}})
+  assert.equal(p.status, 0, p.stderr)
+  return JSON.parse(p.stdout)
+}
+const check = (tool_name, tool_input, limit = '') => run(JSON.stringify({tool_name, tool_input}), limit)
+
+test('native dispatch asks except root replies and passive management', () => {
+  for (const action of 'list get status inspect wait stop cancel terminate close delete'.split(' ')) {
+    assert.deepEqual(check('manage_subagents',{Action:action}), {})
+  }
+  assert.deepEqual(check('send_message',{Recipient:'root'}), {})
+  assert.deepEqual(check('send_message',{to:'/root'}), {})
+  assert.deepEqual(check('send_message',{RecipientAgentId:'root'}), {})
+  assert.equal(check('send_message',{to:'peer',Recipient:'root'}).decision,'force_ask')
+  assert.deepEqual(check('other',{}), {})
+  for (const tool of ['invoke_subagent','manage_subagents','send_message']) {
+    const result = check(tool,{Action:'resume',Recipient:'peer'})
+    assert.equal(result.decision,'force_ask')
+    assert.match(result.reason,/orca-wf/)
+  }
+})
+
+test('malformed events fail closed', () => {
+  for (const input of ['','{','null','[]','{}','{"tool_name":"send_message","tool_input":[]}']) {
+    assert.equal(run(input).decision,'deny')
+  }
+})
+
+test('blind code reads respect line limits, ranges, extension and existence', t => {
+  const dir = mkdtempSync(join(import.meta.dirname,'guard-'))
+  t.after(() => rmSync(dir,{recursive:true}))
+  const Path = join(dir,'文件.TSX')
+  const read = (opts = {}, limit = '') => check('read_file',{Path,...opts},limit)
+  assert.deepEqual(read(),{})
+  writeFileSync(Path,'a\r\n'.repeat(200))
+  assert.deepEqual(read(),{})
+  assert.equal(read({},'199').decision,'force_ask')
+  writeFileSync(Path,'a\n'.repeat(200)+'last')
+  assert.match(read().reason,/tokless skeleton.*tokless slice/)
+  assert.deepEqual(read({StartLine:2}),{})
+  assert.deepEqual(read({EndLine:3}),{})
+  writeFileSync(Path+'.md','a\n'.repeat(201))
+  assert.deepEqual(read({Path:Path+'.md'}),{})
+})
