@@ -70,29 +70,41 @@ function metadata(prompt: string) {
   let reading = false
   let front = false
   let start = true
-  let yamlIndent = -1
+  let parent: {indent: number; mayMap: boolean; inSeq?: boolean} | undefined
   for (const raw of prompt.split(/\r?\n/)) {
     const line = raw.trim()
     if (!line) continue
-    // A scalar or nested value can contain even a complete marker as text.
-    // Keep reading past its body until the next sibling field.
     const indent = raw.length - raw.trimStart().length
-    if (yamlIndent >= 0 && indent > yamlIndent) continue
-    yamlIndent = -1
-    const yaml = yamlField.test(line)
+    let yaml = yamlField.exec(line)
+    // An empty key can introduce a mapping or a same-indent sequence (- item).
+    // A scalar (including | or >) owns all deeper lines, even if they look like fields or markers.
+    if (parent) {
+      if (indent > parent.indent) {
+        if (line.startsWith('#')) continue
+        if (parent.inSeq || !yaml) parent.mayMap = false
+        if (!parent.mayMap) continue
+      } else if (indent === parent.indent && (parent.mayMap || parent.inSeq) && /^-(?:\s|$)/.test(line)) {
+        parent.mayMap = false
+        parent.inSeq = true
+        continue
+      }
+    }
+    parent = undefined
     const marker = yaml && (reading || front) ? -1 : line.search(/\[triad-wf\b[^\]]*\]/i)
     if (marker >= 0) {
       tagged = reading = true
       fields.push(line.slice(marker))
-      if (yamlField.test(line.slice(marker).replace(/^\[triad-wf\]\s*/i, ''))) yamlIndent = indent
+      yaml = yamlField.exec(line.slice(marker).replace(/^\[triad-wf\]\s*/i, ''))
     } else if ((start || reading || front) && /^(?:---|\x60{3}(?:ya?ml)?)$/i.test(line)) {
       front = !front
       reading = false
     } else if (front || (reading && (yaml || /^(?:#|READ-ONLY\b|[\w.-]+\s*=)/i.test(line)))) {
-      if (yaml) yamlIndent = indent
       if (!line.startsWith('#')) fields.push(raw.trimEnd())
     } else {
       reading = false
+    }
+    if (yaml && (reading || front) && !line.startsWith('#')) {
+      parent = {indent, mayMap: !yaml[4] || yaml[4].startsWith('#')}
     }
     start = false
   }

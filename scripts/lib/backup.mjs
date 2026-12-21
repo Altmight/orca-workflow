@@ -6,9 +6,10 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { backups, baseline, directoryIds, targets } from './paths.mjs'
-import { json, serialize, write } from './io.mjs'
+import { serialize, write } from './io.mjs'
 
 export const manifestPath = dir => join(dir,'manifest.json')
+const sealPath = dir => join(dir,'manifest.sha256')
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 
 // Paths in an inventory are relative to the entry root. Include empty directories
@@ -52,14 +53,30 @@ function capture(id, source, dest, original) {
   return entry
 }
 
-function saveManifest(dir, entries, baselineId) {
-  const manifest = {version:2,baselineId,entries,entriesSha256:sha256(JSON.stringify(entries)),addedZotero:false}
-  write(manifestPath(dir),serialize(manifest))
+// Use the same UTF-8 serialization for the initial snapshot and later metadata
+// changes. A partial update leaves a missing or stale seal and cannot be loaded.
+export function writeManifest(dir, manifest) {
+  const bytes = Buffer.from(serialize(manifest),'utf8')
+  write(manifestPath(dir),bytes)
+  write(sealPath(dir),sha256(bytes) + '\n')
+}
+
+function saveManifest(dir, entries, baselineId, createdAt = new Date().toISOString()) {
+  const manifest = {version:2,createdAt,baselineId,entries,
+    entriesSha256:sha256(JSON.stringify(entries)),addedZotero:false}
+  writeManifest(dir,manifest)
   return manifest
 }
 
 function verifiedManifest(dir, root) {
-  const manifest = json(manifestPath(dir))
+  for (const file of [manifestPath(dir),sealPath(dir)]) {
+    if (!lstatSync(file,{throwIfNoEntry:false})?.isFile()) throw Error('Missing or invalid file: ' + file)
+  }
+  const bytes = readFileSync(manifestPath(dir))
+  if (sha256(bytes) !== readFileSync(sealPath(dir),'utf8').trim()) {
+    throw Error('Manifest integrity mismatch with ' + sealPath(dir))
+  }
+  const manifest = JSON.parse(bytes.toString('utf8'))
   const {version,entries,entriesSha256,addedZotero} = manifest
   if (version !== 2 || !Array.isArray(entries) || !entries.length || typeof addedZotero !== 'boolean') {
     throw Error('Invalid or unverified snapshot: ' + dir)
@@ -85,7 +102,7 @@ export function saveOriginals(ids) {
     if (entries.some(entry => entry.id === id)) continue
     entries.push(capture(id,targets[id],join(baseline,id)))
   }
-  saveManifest(baseline,entries,previous?.baselineId ?? randomUUID())
+  saveManifest(baseline,entries,previous?.baselineId ?? randomUUID(),previous?.createdAt)
 }
 
 export function snapshot(ids) {
@@ -104,11 +121,23 @@ export function snapshot(ids) {
 
 export function loadBackup(name) {
   if (!name && existsSync(backups)) {
-    name = readdirSync(backups).sort().reverse().find(n => existsSync(manifestPath(join(backups,n))))
+    // UTC timestamp names sort chronologically. Select before validating so an
+    // interrupted cutover never causes an implicit rollback to an older state.
+    name = readdirSync(backups,{withFileTypes:true})
+      .filter(entry => entry.isDirectory()).map(entry => entry.name).sort().at(-1)
   }
   if (!name) throw Error('No snapshot found')
   const dir = resolve(backups,name)
-  return {dir,manifest:verifiedManifest(dir,join(dir,'files'))}
+  try {
+    return {dir,manifest:verifiedManifest(dir,join(dir,'files'))}
+  } catch (error) {
+    throw Error('Incomplete or invalid snapshot ' + dir + ': ' + error.message +
+      '. Inspect this snapshot or pass --backup <name> to select another.',{cause:error})
+  }
+}
+
+export function matchesBaseline(baselineId) {
+  return !!baselineId && existsSync(baseline) && verifiedManifest(baseline,baseline).baselineId === baselineId
 }
 
 export function restore(dir, entry) {

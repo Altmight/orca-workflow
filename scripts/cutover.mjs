@@ -1,7 +1,7 @@
 import { existsSync, rmSync, statSync } from 'node:fs'
 import { bot, guard, legacy, targets, zotero } from './lib/paths.mjs'
 import { disableTable, hasTool, json, main, orca, read, serialize, tools, write } from './lib/io.mjs'
-import { manifestPath, snapshot } from './lib/backup.mjs'
+import { snapshot, writeManifest } from './lib/backup.mjs'
 
 function configure(config) {
   const disabled = legacy.filter(id => id.startsWith('plugins/')).map(id => id.slice(8))
@@ -92,7 +92,7 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
       if (!/^https?:\/\//i.test(url)) throw Error('Set ZOTERO_MCP_URL to the scholar endpoint')
       orca('bot','tools','add',url,'--name','zotero-mcp','--bot','scholar')
       manifest.addedZotero = true
-      write(manifestPath(dir),serialize(manifest))
+      writeManifest(dir,manifest)
       if (!hasTool(tools())) throw Error('Cannot verify scholar Zotero attachment')
     } catch (error) { return unavailable(error.message,dir) }
     report.zoteroMigrated = true

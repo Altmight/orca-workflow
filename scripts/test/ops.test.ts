@@ -6,6 +6,8 @@ import { join, resolve, basename } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { disableTable, hasTool } from '../lib/io.mjs'
 
+const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
+
 const mock = String.raw`
 import {appendFileSync,existsSync,mkdirSync,rmSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
@@ -149,6 +151,9 @@ test('cutover and rollback round-trip, including pre-bootstrap souls, mixed hook
   const {backup} = run('cutover','--apply')
   assert.ok(existsSync(join(backup,'manifest.json')))
   const manifest = JSON.parse(readFileSync(join(backup,'manifest.json'),'utf8'))
+  assert.equal(manifest.addedZotero,true)
+  assert.equal(readFileSync(join(backup,'manifest.sha256'),'utf8').trim(),
+    digest(readFileSync(join(backup,'manifest.json'))))
   assert.equal(manifest.entries.find(e=>e.id==='guard').existed,false)
   assert.ok(exists('wf/attached'))
   assert.equal(read('codex/config.toml'),toml.replace('true # old','false # old')
@@ -207,6 +212,62 @@ for (const bootstrap of [false,true]) test('preserve existing guard before ' + (
   assert.equal(read(skill+'/SKILL.md'),'prior skill')
   assert.ok(!exists(skill+'/references'))
   assert.equal(read('orca/bots/lead/SOUL.md'),'prior lead')
+})
+
+test('an incomplete newest directory blocks implicit rollback even with an older valid snapshot', t => {
+  const {put,run,read,path,exists} = fixture(t)
+  put('agy/config.json',files['agy/config.json'])
+  put('agy/skills/cop/file','archived')
+  const {backup} = run('cutover','--apply','--keep-global-zotero')
+  const current = read('agy/config.json')
+  const newest = '9999-12-31T23-59-59-999Z'
+  const dir = path('wf/backups/'+newest)
+  mkdirSync(dir)
+  put('wf/backups/zzz.txt','not a directory')
+  function rejected() {
+    for (const flag of ['--dry-run','--apply']) {
+      assert.throws(()=>run('rollback',flag),new RegExp(newest + '.*--backup <name>'))
+      assert.equal(read('agy/config.json'),current)
+      assert.ok(!exists('agy/skills/cop'))
+    }
+  }
+  rejected()
+  const invalid = Buffer.from('{broken')
+  writeFileSync(join(dir,'manifest.json'),invalid)
+  writeFileSync(join(dir,'manifest.sha256'),digest(invalid))
+  rejected()
+  run('rollback','--apply','--backup',basename(backup))
+  assert.equal(read('agy/config.json'),files['agy/config.json'])
+  assert.equal(read('agy/skills/cop/file'),'archived')
+})
+
+test('a missing seal or changed manifest bytes block rollback before writes and Zotero calls', t => {
+  const {put,run,read,calls,exists} = fixture(t)
+  for (const [file,data] of Object.entries(files)) put(file,data)
+  put('wf/attached','1')
+  put('agy/skills/cop/file','archived')
+  const {backup} = run('cutover','--apply')
+  const file = join(backup,'manifest.json'), seal = join(backup,'manifest.sha256')
+  const original = readFileSync(file)
+  const live = Object.keys(files).map(read), before = calls()
+  assert.equal(JSON.parse(original.toString()).addedZotero,false)
+  assert.equal(readFileSync(seal,'utf8').trim(),digest(original))
+  function rejected() {
+    assert.throws(()=>run('rollback','--apply'),/manifest\.sha256/)
+    assert.deepEqual(Object.keys(files).map(read),live)
+    assert.deepEqual(calls(),before)
+    assert.ok(exists('wf/attached') && !exists('agy/skills/cop'))
+  }
+  writeFileSync(file,original.toString().replace('"addedZotero": false','"addedZotero": true'))
+  assert.equal(JSON.parse(readFileSync(file,'utf8')).addedZotero,true)
+  rejected()
+  writeFileSync(file,Buffer.concat([original,Buffer.from('\n')]))
+  rejected()
+  writeFileSync(file,original)
+  rmSync(seal)
+  rejected()
+  writeFileSync(seal,'0'.repeat(64))
+  rejected()
 })
 
 test('verify every backup before the first live change or tool removal', t => {
@@ -303,14 +364,19 @@ test('rollback preserves pre-existing scholar tools and rejects mismatched manif
   put('wf/attached','1')
   const {backup} = run('cutover','--apply')
   const manifest = join(backup,'manifest.json')
-  const data = JSON.parse(readFileSync(manifest,'utf8'))
+  const original = readFileSync(manifest)
+  const data = JSON.parse(original.toString())
   const changed = read('agy/config.json')
   const invalid = structuredClone(data)
   invalid.entries.at(-1).file = path('orca/bots/lead/MEMORY.md')
   writeFileSync(manifest,JSON.stringify(invalid))
+  // Exercise destination validation independently of the outer seal.
+  const seal = join(backup,'manifest.sha256')
+  writeFileSync(seal,digest(readFileSync(manifest)))
   assert.throws(()=>run('rollback','--apply'),/target mismatch/)
   assert.equal(read('agy/config.json'),changed)
-  writeFileSync(manifest,JSON.stringify(data))
+  writeFileSync(manifest,original)
+  writeFileSync(seal,digest(original))
   run('rollback','--apply')
   assert.ok(exists('wf/attached'))
   assert.ok(calls().every(c=>!/^bot tools (add|rm)/.test(c)))

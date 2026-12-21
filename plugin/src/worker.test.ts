@@ -128,6 +128,27 @@ test('YAML review directives consume the entire value', () => fixture(async work
     "'sandbox': 'READ-ONLY'", 'task: Check READ-ONLY mode\nmode: READ-ONLY']) await check(line, false)
 }))
 
+test('nested YAML maps retain review constraints but scalar bodies cannot grant access', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  const prefix = '[triad-wf]\nmetadata:\n  role: review\n'
+  assert.equal((await fire(prefix + '  write: true')).kind,'deny')
+  assert.equal((await fire('[triad-wf] metadata:\n  role: review\n  write: true')).kind,'deny')
+  const front = '---\nmetadata:\n  task: >-\n    title\n  role: review\n  write: true\n---\n[triad-wf]'
+  assert.equal((await fire(front)).kind,'deny')
+  const nested = prefix + '  delegation: forbidden\n  task: |\n    READ-ONLY'
+  assert.deepEqual(await fire(nested), {kind:'continue',event:prompt(reviewHeader + '\n' + nested)})
+  // Also supply the exact delegation flag so injection depends solely on the scalar.
+  for (const value of ['|','>','|-','>-','check']) {
+    const text = '[triad-wf] delegation=forbidden\nmetadata:\n  role: review\n  task: ' + value +
+      '\n    READ-ONLY\n    [triad-wf READ-ONLY]'
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(reviewHeader + '\n' + text)}, value)
+    assert.equal((await fire(text + '\n  write: true')).kind,'deny')
+    const example = '[triad-wf] role=dev\ntask: ' + value + '\n  role: review\n  write: true'
+    assert.deepEqual(await fire(example), {kind:'continue',event:prompt(example)}, value)
+  }
+}))
+
 test('YAML scalar bodies and indented continuations cannot grant review access', () => fixture(async worker => {
   await worker.command('triad.mode.team')
   const prefix = '[triad-wf] role=review delegation=forbidden\n'
@@ -145,6 +166,14 @@ test('YAML scalar bodies and indented continuations cannot grant review access',
     assert.deepEqual(await worker.hooks.fire('agent.prompt.before', prompt(text)),
       {kind:'continue',event:prompt(text)}, flag)
   }
+  // Same-indent YAML sequences must neither terminate metadata nor grant READ-ONLY.
+  const seqDeny = '[triad-wf]\nmetadata:\n  tags:\n  - docs\n  - ci\nrole: review\nwrite: true'
+  assert.equal((await worker.hooks.fire('agent.prompt.before', prompt(seqDeny))).kind, 'deny')
+  const seqSiblingDeny = '[triad-wf]\nmetadata:\n  tags:\n  - docs\n  role: review\n  write: true'
+  assert.equal((await worker.hooks.fire('agent.prompt.before', prompt(seqSiblingDeny))).kind, 'deny')
+  const seqReadOnly = '[triad-wf] role=review delegation=forbidden\ntags:\n- READ-ONLY'
+  assert.deepEqual(await worker.hooks.fire('agent.prompt.before', prompt(seqReadOnly)),
+    {kind:'continue',event:prompt(reviewHeader + '\n' + seqReadOnly)})
 }))
 
 test('only a read-only directive can satisfy review policy, never the task name', () => fixture(async worker => {
