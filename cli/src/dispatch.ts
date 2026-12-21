@@ -1,0 +1,158 @@
+import { randomUUID } from 'node:crypto'
+import { isAbsolute } from 'node:path'
+import { workspaceKey } from '../../plugin/src/runtime.ts'
+import { reviewHeader, type RuntimeConfig, type Mode } from '../../plugin/src/policy.ts'
+import type { parse } from './arguments.ts'
+import { type Adapter, receipt } from './orca-adapter.ts'
+import { checkFrozen, freeze, task, type Task, type State } from './state.ts'
+import { baseline, directory, gitRoot, overlaps } from './workspace.ts'
+
+function sanitize(value: string) {
+  return value.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0,60).replace(/^-+|-+$/g,'') || 'triad-' + randomUUID().slice(0,8)
+}
+
+function selectorPath(selector: string) {
+  if (isAbsolute(selector)) return selector
+  if (selector.startsWith('path:')) return selector.slice(5)
+  // Only worktree IDs encode a path. A name or branch containing "::" is opaque.
+  return /^(?:id:)?[^:]+::(.+)$/.exec(selector)?.[1]
+}
+
+function preflightSelector(state: State, config: RuntimeConfig, selector: string) {
+  // current is covered by the cwd/root checks. New worktrees have no existing target.
+  if (['current','new-child','new-top-level'].includes(selector)) return
+  const id = selector.replace(/^(?:id|identity):/,'')
+  const mapped = config.workspacePaths[selector] ?? config.workspacePaths[id]
+  const encoded = selectorPath(selector)
+  const paths = [mapped,encoded].filter((p): p is string => typeof p === 'string' && isAbsolute(p))
+    .map(workspaceKey)
+  checkFrozen(state,...paths)
+  if (Object.keys(state.frozen).length) {
+    const matches = (value: string) => value.replace(/^(?:id|identity):/,'') === id
+    if (Object.keys(state.frozen).some(matches) || Object.values(state.tasks).some(t =>
+      t.status === 'FROZEN' && matches(t.worktree))) {
+      throw new Error('FROZEN worktree: ' + selector)
+    }
+    if (new Set(paths).size !== 1) {
+      throw new Error('Cannot verify worktree while a workspace is FROZEN. Use path:<absolute directory>.')
+    }
+  }
+  return paths[0]
+}
+
+export function dispatch(state: State, input: ReturnType<typeof parse>, config: RuntimeConfig,
+  modeFor: (cwd: string) => Mode, call: Adapter) {
+  const {positionals, options: o, required, writable} = input
+  const role = positionals[1]
+  if (role !== 'dev' && role !== 'research' && role !== 'sub-research' && role !== 'review') {
+    throw new Error('Expected dev, research, sub-research or review')
+  }
+  const review = role === 'review'
+  const sub = role === 'sub-research'
+  const dev = role === 'dev'
+  const parent = review || sub ? task(state, required(review ? 'dev-task' : 'parent-task')) : undefined
+  if (parent) {
+    checkFrozen(state, parent.workspace, parent.cwd)
+    if (parent.role !== 'dev' || (sub && parent.delegation === 'forbidden')) {
+      throw new Error('Only a dev parent may authorize this request. Check delegation=forbidden.')
+    }
+    if (parent.status !== 'active') throw new Error('Dev task is not active')
+  }
+  const cwd = directory(parent ? (sub && o.cwd ? o.cwd : parent.cwd) : required('cwd'))
+  const workspace = parent?.workspace ?? cwd
+  checkFrozen(state, workspace, cwd)
+  const id = parent ? parent.id + '-' + role + '-' + randomUUID().slice(0,8) : required('task')
+  if (id in state.tasks) throw new Error('Task ID already used: ' + id)
+  const mode = modeFor(workspace)
+  if (mode === 'off' || (review && mode !== 'team')) throw new Error('Mode ' + mode + ' does not permit ' + role)
+  if (dev && (!writable.length || writable.some(x => !x.trim()))) throw new Error('Missing --writable paths')
+  const delegation = dev && mode === 'team' ? o.delegation || 'auto' : 'forbidden'
+  if (!['auto','required','forbidden'].includes(delegation)) throw new Error('Invalid delegation')
+  const agent = review || (dev && mode === 'team') ? 'codex' : 'dsh'
+  const profile = config.profiles[dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research']
+  const model = o.model ?? profile?.model
+  const effort = o.effort ?? profile?.effort
+  const item = parent?.item ?? o.item
+  if (item && !/^\d+$/.test(item)) throw new Error('Invalid --item')
+  const goal = review ? 'Independently review ' + parent!.id + '. Goal: ' + parent!.goal +
+    '\nCriteria: ' + (o.criteria || 'Correctness, scope, tests and regressions.') : required('goal')
+  const header = review ? reviewHeader : '[triad-wf role=' + role + ' delegation=' + delegation + (dev ? '' : ' READ-ONLY') + ']'
+  const spec = [header, 'Task: ' + id, goal, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',
+    review ? 'Return pass, fail or blocked with concise evidence and file:line references.' :
+      'Return a compact brief: outcome, evidence (file:line), checks, blockers. Omit raw logs.'].join('\n')
+
+  let selector = review ? parent!.worktree : sub ? 'current' : o.worktree || 'current'
+  const root = gitRoot(cwd)
+  if (root) checkFrozen(state,root)
+  const requested = preflightSelector(state,config,selector)
+  if (dev && root) {
+    const busy = Object.values(state.tasks).some(t => t.role === 'dev' && t.status === 'active' &&
+      (overlaps(root,t.workspace) || overlaps(root,t.cwd) || (requested && overlaps(requested,t.cwd))))
+    if (busy || o.isolate || o['high-risk'] || o['from-bot']) selector = 'new-child'
+  }
+  if (dev && !root && Object.keys(state.locks).some(path => overlaps(path,cwd))) {
+    throw new Error('Exclusive path write lock already held')
+  }
+  const creating = ['new-child','new-top-level'].includes(selector)
+  if (dev && !root && creating) throw new Error('New worktree requires Git')
+  if (dev && !root && requested && workspaceKey(requested) !== cwd) {
+    throw new Error('Non-Git worktree must match the locked directory')
+  }
+  const args = ['worker-start','--agent',agent,'--worktree',selector,'--spec',spec,'--task-title',id]
+  if (creating) args.push('--name',sanitize(o.name || id))
+  if (sub) args.push('--parent',parent!.orcaTaskId)
+  if (item) args.push('--item',item)
+  if (model?.trim()) args.push('--model',model.trim())
+  if (effort?.trim()) args.push('--effort',effort.trim())
+
+  // The state lock covers preflight, snapshot, launch and acquisition of the durable path lease.
+  const snapshot = review || (dev && !root) ? baseline(cwd) : undefined
+  const record: Task = {
+    id, role, agent, mode, delegation, goal, writable: dev ? writable : [], item, workspace, cwd,
+    worktree: selector, dispatchId: '', orcaTaskId: '',
+    status:'active', parent:parent?.id, children:[], baseline:snapshot, rev:1, reworkUsed:0, maxRework:2
+  }
+  let received = false
+  try {
+    const result = call(args,cwd)
+    received = true
+    const started = receipt(result)
+    record.dispatchId = started.dispatchId
+    record.orcaTaskId = started.taskId
+    const treePath = started.path || selectorPath(started.worktreeId ?? '') || (!creating && requested)
+    if (treePath && isAbsolute(treePath)) record.cwd = directory(treePath)
+    else if (dev && (creating || (selector !== 'current' && root))) {
+      throw new Error('Orca did not confirm the selected worktree path')
+    }
+    if (review && (record.cwd !== cwd || started.dispatchId === parent!.dispatchId ||
+      started.taskId === parent!.orcaTaskId ||
+      (selector.startsWith('id:') && started.worktreeId && selector !== 'id:' + started.worktreeId))) {
+      throw new Error('Review worker is not independent in the dev worktree')
+    }
+    if (!creating && requested && record.cwd !== requested) {
+      throw new Error('Orca returned a different worktree than the verified selector')
+    }
+    if (dev && !root && record.cwd !== cwd) throw new Error('Non-Git worker started outside its lock')
+    const actualRoot = dev && root ? gitRoot(record.cwd) : undefined
+    if (dev && creating && (!actualRoot || actualRoot === root)) throw new Error('Orca did not isolate the worker')
+    if (selector === 'current' && record.cwd !== cwd &&
+        (!root || (dev ? actualRoot : gitRoot(record.cwd)) !== root)) {
+      throw new Error('Orca started in a different worktree')
+    }
+    record.worktree = review ? selector : started.worktreeId ? 'id:' + started.worktreeId :
+      (selector === 'current' || creating ? 'path:' + (gitRoot(record.cwd) ?? record.cwd) : selector)
+  } catch (error) {
+    // An explicit refusal did not launch a worker. An ambiguous receipt may have.
+    if (!received && !/outcome_unknown|Invalid Orca response/i.test(String(error))) throw error
+    freeze(state, record, String(error))
+    throw new Error('FROZEN: verify ' + id + ' before unfreezing. ' + String(error))
+  } finally {
+    if (received || record.status === 'FROZEN') {
+      state.tasks[id] = record
+      if (dev && !root) state.locks[cwd] = id
+      if (parent) parent.children.push(id)
+      if (review) parent!.latestReview = id
+    }
+  }
+  return record
+}

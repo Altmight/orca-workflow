@@ -1,0 +1,359 @@
+import test, { type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { join, resolve } from 'node:path'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execute } from '../src/commands.ts'
+import { baseline, gitRoot } from '../src/workspace.ts'
+import { runtimePaths, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
+import type { Adapter } from '../src/orca-adapter.ts'
+import type { State, Task } from '../src/state.ts'
+
+const flag = (args: string[], name: string) => args.includes(name) ? args[args.indexOf(name)+1] : undefined
+function setup(t: TestContext) {
+  const root = mkdtempSync(join(import.meta.dirname,'fixture-'))
+  const previous = process.env
+  process.env = {...previous, ORCA_WF_HOME:join(root,'home'), GIT_CEILING_DIRECTORIES:root, ORCA_CLI_COMMAND:'no-real-orca'}
+  for (const key of ['ORCA_WF_MODE','TRIAD_WF_MODE','ORCA_WF_WORKSPACE','TRIAD_WF_WORKSPACE','GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','ORCA_BOT_NAME']) delete process.env[key]
+  t.after(() => {
+    process.env = previous
+    rmSync(root,{recursive:true,force:true,maxRetries:3})
+  })
+  const folder = (name: string) => {
+    const path = join(root,name)
+    mkdirSync(path)
+    return workspaceKey(path)
+  }
+  const cwd = folder('project with spaces')
+  const init = (path: string) => execFileSync('git',['init','--quiet',path])
+  const calls: string[][] = []
+  const child = folder('child')
+  const mock = {
+    liveness:'stopped' as string | undefined, stopUnknown:false, wrongTree:false,
+    stopReport: {processAction:'closed_agent_terminal'} as Record<string,unknown>
+  }
+  const adapter: Adapter = (args,dir) => {
+    calls.push(args)
+    if (args[0] === 'worker-show') return mock.liveness === undefined ? {} : {observation: {liveness:mock.liveness}}
+    if (args[0] === 'worker-stop' && mock.stopUnknown) throw new Error('stop_unknown')
+    if (args[0] === 'worker-stop') return mock.stopReport
+    if (args[0] === 'gate-create') return {gate:{id:'gate-42'}}
+    const path = mock.wrongTree || flag(args,'--worktree') === 'new-child' ? child : dir
+    return {task:{id:'orca-' + calls.length},dispatch:{id:'dispatch-' + calls.length},worktree:{path,id:'repo::' + path}}
+  }
+  const run = (...args:string[]) => execute(args,adapter)
+  const mode = (value:string) => run('mode','set',value,'--workspace',cwd)
+  const state = ():State => JSON.parse(readFileSync(runtimePaths().state,'utf8'))
+  const start = (role:string,id:string,...rest:string[]) => run('dispatch',role,'--task',id,'--cwd',cwd,'--goal','Build it',...rest) as Task
+  const dev = (id='dev',...rest:string[]) => start('dev',id,'--writable','src','tests',...rest)
+  const review = (id='dev') => run('dispatch','review','--dev-task',id) as Task
+  const verdict = (r:Task, v='pass') => run('review-result','--dev-task',r.parent!,'--review-task',r.id,'--verdict',v,'--summary','Evidence')
+  const sub = (id:string) => run('dispatch','sub-research','--parent-task',id,'--goal','Check') as Task
+  const bin = (...args:string[]) => spawnSync(process.execPath,[resolve(import.meta.dirname,'../bin/orca-wf.mjs'),...args,'--json'],{cwd,encoding:'utf8'})
+  return {cwd,root,calls,run,bin,state,start,dev,review,verdict,sub,mode,mock,init,child}
+}
+
+test('mode defaults, overrides, config profiles and explicit flags', t => {
+  const {cwd,run,mode,start,calls,bin} = setup(t)
+  for (const bot of ['lead','scholar']) {
+    assert.equal(JSON.parse(bin('mode','show','--bot',bot).stdout).mode,'team')
+    assert.equal(JSON.parse(bin('mode','set','duo','--bot',bot).stdout).mode,'duo')
+  }
+  assert.equal(JSON.parse(bin('mode').stdout).mode,'off')
+  assert.throws(() => start('research','r'), /off/)
+  mode('team')
+  updateConfig(config => {
+    config.profiles.research = {model:'test-default',effort:'high'}
+    config.workspacePaths.ws = cwd
+  })
+  assert.equal((run('mode','show','--workspace','ws') as any).mode,'team')
+  const research = start('research','r','--model','test-override','--item','2')
+  assert.equal(research.agent,'dsh')
+  assert.equal(flag(calls[0],'--model'),'test-override')
+  assert.equal(flag(calls[0],'--effort'),'high')
+  assert.equal(flag(calls[0],'--item'),'2')
+  assert.match(flag(calls[0],'--spec')!,/READ-ONLY/)
+  assert.equal(flag(calls[0],'--worktree'),'current')
+})
+
+test('non-Git exclusive lease, content digest and duo policy', t => {
+  const {cwd,mode,dev,review,sub,run,state,calls,bin} = setup(t)
+  assert.equal(gitRoot(cwd),undefined)
+  mode('duo')
+  const a = dev('dev','--delegation','required')
+  assert.equal(a.delegation,'forbidden')
+  assert.equal(a.agent,'dsh')
+  assert.equal(a.baseline?.kind,'directory')
+  assert.match(a.baseline!.sha256,/^[0-9a-f]{64}$/)
+  assert.equal(state().locks[cwd],'dev')
+  mkdirSync(join(cwd,'node_modules'))
+  writeFileSync(join(cwd,'node_modules','ignored'),'a')
+  assert.deepEqual(baseline(cwd),a.baseline)
+  assert.throws(() => dev('b'), /lock/)
+  assert.throws(() => review(),/duo/)
+  assert.throws(() => sub(a.id),/forbidden/)
+  const refused = bin('dispatch','sub-research','--parent-task',a.id,'--goal','read')
+  assert.equal(refused.status,1)
+  assert.match(JSON.parse(refused.stdout).error,/forbidden/)
+  assert.equal(calls.length,1)
+  run('accept',a.id)
+  assert.deepEqual(state().locks,{})
+  dev('b')
+})
+
+test('Git serial current, parallel child, exact independent review and parent authorization', t => {
+  const {mode,cwd,init,child,dev,sub,calls,review,state,bin,verdict,run} = setup(t)
+  init(cwd)
+  init(child)
+  mode('team')
+  const first = dev()
+  assert.equal(flag(calls[0],'--worktree'),'current')
+  assert.equal(flag(calls[0],'--agent'),'codex')
+  const second = dev('second','--name','test / name')
+  assert.equal(flag(calls[1],'--worktree'),'new-child')
+  assert.equal(flag(calls[1],'--name'),'test-name')
+  assert.equal(second.cwd,child)
+  const helper = sub(first.id)
+  assert.equal(flag(calls[2],'--parent'),first.orcaTaskId)
+  assert.equal(flag(calls[2],'--agent'),'dsh')
+  assert.equal(flag(calls[2],'--worktree'),'current')
+  assert.deepEqual(state().tasks.dev.children,[helper.id])
+  const r = review('second')
+  assert.equal(r.baseline?.kind,'git')
+  assert.equal(flag(calls[3],'--worktree'),second.worktree)
+  assert.equal(flag(calls[3],'--agent'),'codex')
+  assert.ok(!calls[3].includes('--terminal'))
+  assert.match(flag(calls[3],'--spec')!,/^\[triad-wf role=review delegation=forbidden READ-ONLY\]/)
+  assert.throws(() => sub(r.id),/Only a dev/)
+  assert.equal(bin('dispatch','sub-research','--parent-task',r.id,'--goal','read').status,1)
+  assert.throws(() => sub('missing'), /Unknown/)
+  verdict(r)
+  run('accept','second')
+})
+
+for (const reason of ['--high-risk','--from-bot','--isolate']) {
+  test('Git isolates first dev for ' + reason,t => {
+    const {init,cwd,child,dev,mode,calls} = setup(t)
+    init(cwd)
+    init(child)
+    mode('team')
+    dev('first',reason)
+    assert.equal(flag(calls[0],'--worktree'),'new-child')
+  })
+}
+
+test('latest linked pass required, drift both before result and before acceptance', t => {
+  const {mode,dev,review,verdict,run,cwd,state} = setup(t)
+  mode('team')
+  dev()
+  const accept = () => run('accept','dev')
+  mode('duo')
+  assert.throws(accept,/must pass/)
+  mode('team')
+  verdict(review(),'fail')
+  assert.throws(accept,/must pass/)
+  const r = review()
+  writeFileSync(join(cwd,'content'),'v1')
+  assert.throws(() => verdict(r),/stale/)
+  assert.equal(state().tasks[r.id].status,'stale')
+  verdict(review())
+  writeFileSync(join(cwd,'content'),'v2')
+  assert.throws(accept,/stale/)
+  verdict(review())
+  const pending = review()
+  assert.throws(accept,/must pass/)
+  verdict(pending)
+  accept()
+  assert.deepEqual(state().locks,{})
+})
+
+test('Git review detects changes to already untracked content',t => {
+  const {init,cwd,mode,dev,review,verdict,run} = setup(t)
+  init(cwd)
+  mode('team')
+  dev()
+  writeFileSync(join(cwd,'untracked'),'a')
+  verdict(review())
+  writeFileSync(join(cwd,'untracked'),'b')
+  assert.throws(() => run('accept','dev'),/stale/)
+})
+
+test('rework invalidates pass, sends twice, then opens one gate',t => {
+  const {mode,dev,review,verdict,state,run,calls} = setup(t)
+  mode('team')
+  const d = dev()
+  const r = review()
+  verdict(r)
+  const retry = () => run('rework',d.id,'--feedback','Fix','--criteria','Tests')
+  retry()
+  assert.equal(flag(calls.at(-1)!,'--to'),'dispatch:' + d.dispatchId)
+  assert.equal(state().tasks[r.id].status,'stale')
+  assert.throws(() => run('accept',d.id),/must pass/)
+  retry()
+  assert.throws(retry,/gate-42/)
+  assert.throws(retry,/gate-42/)
+  assert.equal(state().tasks.dev.reworkUsed,2)
+  assert.deepEqual(calls.map(c => c[0]),['worker-start','worker-start','send','send','gate-create'])
+})
+
+test('rework keeps an active review stoppable and checkpoint blocked after dev stops',t => {
+  const {mode,dev,review,run,state,calls,cwd} = setup(t)
+  mode('team')
+  dev()
+  const r = review()
+  assert.throws(() => run('rework','dev','--feedback','Fix'), /orca-wf stop/)
+  assert.equal(state().tasks[r.id].status,'active')
+  assert.equal(state().tasks.dev.reworkUsed,0)
+  assert.deepEqual(calls.map(args => args[0]),['worker-start','worker-start'])
+  run('stop','dev')
+  const checkpoint = () => run('checkpoint','--cwd',cwd,'--summary','Done')
+  assert.throws(checkpoint,/Active/)
+  run('stop',r.id)
+  assert.equal(flag(calls.at(-1)!,'--dispatch'),r.dispatchId)
+  checkpoint()
+})
+
+test('rework waits for older linked reviews even if the latest settled',t => {
+  const {mode,dev,review,verdict,run,state} = setup(t)
+  mode('team')
+  dev()
+  const older = review()
+  verdict(review(),'fail')
+  const retry = () => run('rework','dev','--feedback','Fix')
+  assert.throws(retry, new RegExp('orca-wf stop ' + older.id))
+  run('stop',older.id)
+  retry()
+  assert.equal(state().tasks.dev.reworkUsed,1)
+  assert.equal(state().tasks[older.id].status,'stopped')
+})
+
+test('stop rejects conflicting evidence even if worker-show reports exit',t => {
+  const {mode,dev,run,state,cwd,mock} = setup(t)
+  mode('duo')
+  dev()
+  mock.liveness = 'exited'
+  mock.stopReport = {observation:{liveness:'unverifiable'}}
+  assert.throws(() => run('stop','dev'),/FROZEN/)
+  assert.equal(state().locks[cwd],'dev')
+})
+
+for (const liveness of [undefined,'pending','unknown']) {
+  test('stop keeps lease without explicit exit evidence: ' + String(liveness),t => {
+    const {mode,dev,run,state,cwd,mock} = setup(t)
+    mode('duo')
+    dev()
+    mock.liveness = liveness
+    assert.throws(() => run('stop','dev'), /FROZEN/)
+    assert.equal(state().tasks.dev.status,'FROZEN')
+    assert.deepEqual(state().frozen[cwd],['dev'])
+    assert.equal(state().locks[cwd],'dev')
+    assert.throws(() => dev('other'),/FROZEN/)
+    run('unfreeze','dev','--reason','Retry verification')
+    assert.equal(state().locks[cwd],'dev')
+    mock.liveness = 'exited'
+    run('stop','dev')
+    assert.deepEqual(state().locks,{})
+  })
+}
+
+for (const unknown of [true,false]) test('freeze on ' + (unknown ? 'stop_unknown' : 'unverifiable') + ', audited recovery and checkpoint',t => {
+  const {mode,dev,review,run,state,cwd,mock,start,calls} = setup(t)
+  mode('duo')
+  dev()
+  const checkpoint = () => run('checkpoint','--cwd',cwd,'--summary','Done','--next','Check')
+  assert.throws(checkpoint,/Active/)
+  mock.stopUnknown = unknown
+  if (!unknown) mock.liveness = 'unverifiable'
+  assert.throws(() => run('stop','dev'),/FROZEN/)
+  assert.deepEqual(calls.slice(-2).map(c => c[0]),['worker-stop','worker-show'])
+  assert.equal(state().tasks.dev.status,'FROZEN')
+  for (const fn of [checkpoint, () => dev('other'), () => start('research','r'), () => review(),
+    () => run('accept','dev'), () => run('rework','dev','--feedback','fix')]) assert.throws(fn,/FROZEN/)
+  assert.throws(() => run('unfreeze','dev'),/reason/)
+  run('unfreeze','dev','--reason','Verified')
+  assert.equal(state().audit.at(-1)?.reason,'Verified')
+  run('accept','dev')
+  checkpoint()
+  assert.match(readFileSync(join(cwd,'.handoff','handoff.md'),'utf8'),/Done[\s\S]+Check/)
+  assert.ok((run('status') as any).text.length <= 300)
+})
+
+test('advisory lock refuses competing transactions',t => {
+  const {mode,dev,calls} = setup(t)
+  mode('team')
+  writeFileSync(runtimePaths().state + '.lock','other')
+  assert.throws(() => dev(),/Busy lock/)
+  assert.deepEqual(calls,[])
+})
+
+test('review on a different worktree freezes both paths', t => {
+  const {mock,mode,dev,review,run,state,cwd,child} = setup(t)
+  mode('team')
+  dev()
+  mock.wrongTree = true
+  assert.throws(() => review(),/not independent/)
+  assert.throws(() => run('accept','dev'),/FROZEN/)
+  assert.deepEqual(state().frozen[cwd],state().frozen[child])
+})
+
+test('explicit selector cannot dispatch into a frozen workspace',t => {
+  const {cwd,child,mock,dev,mode,run,calls} = setup(t)
+  mode('team')
+  dev()
+  mock.liveness = 'unverifiable'
+  assert.throws(() => run('stop','dev'),/FROZEN/)
+  run('mode','set','team','--workspace',child)
+  assert.throws(() => run('dispatch','research','--task','r','--goal','Check','--cwd',child,
+    '--worktree','path:' + cwd),/FROZEN/)
+  assert.equal(calls.length,3)
+})
+
+test('unresolved selectors and frozen aliases are rejected before worker-start',t => {
+  const {cwd,child,mock,dev,mode,run,calls,state} = setup(t)
+  mode('team')
+  const frozen = dev()
+  mock.liveness = 'unverifiable'
+  assert.throws(() => run('stop','dev'),/FROZEN/)
+  run('mode','set','team','--workspace',child)
+  updateConfig(c => { c.workspacePaths.alias = cwd })
+  const launch = (selector:string) => run('dispatch','research','--task','r','--goal','Check',
+    '--cwd',child,'--worktree',selector)
+  const before = calls.length
+  for (const selector of ['name:unresolved','branch:main','identity:unresolved','id:unknown',
+    frozen.worktree, 'id:alias', 'alias', cwd, 'path:' + cwd, 'id:repo::' + cwd]) {
+    assert.throws(() => launch(selector),/FROZEN/,selector)
+    assert.equal(calls.length,before,selector)
+    assert.equal(state().tasks.r,undefined)
+  }
+  launch('path:' + child)
+  assert.equal(calls.length,before+1)
+})
+
+test('successful stop releases path and a blocked verdict cannot authorize acceptance', t => {
+  const {dev,mode,review,verdict,run,state} = setup(t)
+  mode('team')
+  dev('dev','--delegation','forbidden')
+  assert.throws(() => run('dispatch','sub-research','--parent-task','dev','--goal','help'),/forbidden/)
+  verdict(review(),'blocked')
+  assert.throws(() => run('accept','dev'),/must pass/)
+  run('stop','dev')
+  assert.equal(state().tasks.dev.status,'stopped')
+  assert.deepEqual(state().locks,{})
+})
+
+test('executable override receives local JSON arguments and preserves literal goal text',t => {
+  const {cwd,mode,bin,state} = setup(t)
+  mode('team')
+  // The adapter invokes "node orchestration ...", resolving this fixture from the worker cwd.
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(cwd,'orchestration'),`
+    const args = process.argv.slice(2)
+    if (args[0] !== 'worker-start' || args.slice(-3).join(' ') !== '--environment local --json' ||
+        !args[args.indexOf('--spec')+1].includes('check "quoted" & $text')) process.exit(2)
+    console.log(JSON.stringify({ok:true,result:{dispatchId:'d1',taskId:'t1'}}))
+  `)
+  const result = bin('dispatch','research','--task','research','--cwd',cwd,'--goal','check "quoted" & $text')
+  assert.equal(result.status,0,result.stdout + result.stderr)
+  assert.equal(JSON.parse(result.stdout).dispatchId,'d1')
+  assert.equal(state().tasks.research.orcaTaskId,'t1')
+})

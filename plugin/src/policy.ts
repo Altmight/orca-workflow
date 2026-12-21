@@ -1,0 +1,108 @@
+export const modes = ['off', 'team', 'duo'] as const
+export type Mode = typeof modes[number]
+export type Bot = 'lead' | 'scholar'
+export type Profile = { model?: string; effort?: string }
+export type RuntimeConfig = {
+  defaultWorkspaceMode: Mode
+  leadBotMode: Mode
+  scholarBotMode: Mode
+  workspaceModes: Record<string, Mode>
+  workspacePaths: Record<string, string>
+  botOverrides: Partial<Record<Bot, Mode>>
+  profiles: Record<'research' | 'dev' | 'review' | 'duoDev', Profile>
+}
+
+export function isMode(value: unknown): value is Mode {
+  return modes.some(m => m === value)
+}
+
+export function fromSettings(settings: Record<string, unknown> = {}): RuntimeConfig {
+  function mode(key: string, fallback: Mode) {
+    const value = settings[key]
+    return isMode(value) ? value : fallback
+  }
+  function profile(suffix: string): Profile {
+    const values: Profile = {}
+    for (const key of ['model', 'effort'] as const) {
+      const value = settings[key + suffix]
+      if (typeof value === 'string' && value.trim()) values[key] = value.trim()
+    }
+    return values
+  }
+  return {
+    defaultWorkspaceMode: mode('defaultWorkspaceMode', 'off'),
+    leadBotMode: mode('leadBotMode', 'team'),
+    scholarBotMode: mode('scholarBotMode', 'team'),
+    workspaceModes: {}, workspacePaths: {}, botOverrides: {},
+    profiles: {
+      research: profile('Research'), dev: profile('Dev'),
+      review: profile('Review'), duoDev: profile('DuoDev')
+    }
+  }
+}
+
+export function botName(value?: string | null): Bot | undefined {
+  return /^(?:bot[:/ -]|@)?(lead|scholar)$/i.exec(value?.trim() ?? '')?.[1].toLowerCase() as Bot | undefined
+}
+
+export function resolveMode(config: RuntimeConfig, workspace: string, bot?: Bot): Mode {
+  if (bot) return config.botOverrides[bot] ?? (bot === 'lead' ? config.leadBotMode : config.scholarBotMode)
+  const value = config.workspaceModes[config.workspacePaths[workspace] ?? workspace] ?? config.workspaceModes[workspace]
+  return isMode(value) ? value : config.defaultWorkspaceMode
+}
+
+export function taggedLaunch(command: string, env: Record<string, string>) {
+  return /\[triad-wf\b|--orchestration\b|\borca orchestration\b/i.test(command) ||
+    Object.entries(env).some(([k, v]) =>
+      /^(?:ORCA_(?:ORCHESTRATION(?:_\w+)?|DISPATCH_ID|WF_(?:ROLE|TASK|ORCHESTRATION))|TRIAD_WF)$/i.test(k) &&
+      !!v && !/^(?:0|false)$/i.test(v))
+}
+
+export const reviewHeader = '[triad-wf role=review delegation=forbidden READ-ONLY]'
+
+// A marker can contain the fields, introduce a list of fields, or accompany
+// YAML front matter. Stop at prose so examples in the body don't change roles.
+function metadata(prompt: string) {
+  const fields: string[] = []
+  let tagged = false
+  let reading = false
+  let front = false
+  let start = true
+  for (const raw of prompt.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    const marker = line.search(/\[triad-wf\b[^\]]*\]/i)
+    if (marker >= 0) {
+      tagged = reading = true
+      fields.push(line.slice(marker))
+    } else if ((start || reading || front) && /^(?:---|\x60{3}(?:ya?ml)?)$/i.test(line)) {
+      front = !front
+      reading = false
+    } else if (front || (reading && /^(?:#|READ-ONLY\b|[\w.-]+\s*[:=])/i.test(line))) {
+      if (!line.startsWith('#')) fields.push(line)
+    } else {
+      reading = false
+    }
+    start = false
+  }
+  return tagged ? fields.join('\n') : undefined
+}
+
+export function promptPolicy(mode: Mode, prompt: string) {
+  const header = metadata(prompt)
+  if (!header) return
+  if (mode === 'off') return { deny: 'Triad is OFF for this workspace. Enable team or duo first.' }
+  if (!/\brole["']?\s*[:=]\s*["']?review\b/i.test(header)) return
+  if ([
+    /\bdelegation["']?\s*[:=]\s*["']?(?!forbidden\b)[\w-]+/i,
+    /\b(?:write|writes|writable|allow[_-]?write|delegate)["']?\s*[:=]\s*["']?(?:true|yes|1|allow(?:ed)?|required|enabled)\b/i,
+    /\bread[_-]?only["']?\s*[:=]\s*["']?(?:false|no|0)\b/i,
+    /--writable\b|\bwritable\s*[:=]\s*(?!none\b|false\b|\[\])\S+/i,
+    /\b(?:read[- ]write|write[- ]enabled|workspace-write|you may (?:write|delegate)|(?:write|edit|modify) files|delegate to)\b/i
+  ].some(pattern => pattern.test(prompt))) {
+    return { deny: 'Review must be READ-ONLY with delegation=forbidden. Remove conflicting directives.' }
+  }
+  if (!/\bREAD-ONLY\b/.test(header) || !/\bdelegation=forbidden\b/.test(header)) {
+    return { prompt: reviewHeader + '\n' + prompt }
+  }
+}

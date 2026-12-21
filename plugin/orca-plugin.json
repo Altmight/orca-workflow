@@ -2,19 +2,159 @@
   "manifestVersion": 2,
   "id": "triad-workflow",
   "name": "Triad Workflow",
-  "version": "0.1.0",
-  "description": "Refuses dangerous commands sent to terminals.",
+  "version": "1.0.0",
+  "description": "Select workflow modes and enforce orchestration prompt policy.",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.300"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ],
   "contributes": {
+    "commands": [
+      {
+        "id": "triad.mode.cycle",
+        "title": "Triad mode cycle"
+      },
+      {
+        "id": "triad.mode.team",
+        "title": "Triad mode team"
+      },
+      {
+        "id": "triad.mode.duo",
+        "title": "Triad mode duo"
+      },
+      {
+        "id": "triad.mode.off",
+        "title": "Triad mode off"
+      },
+      {
+        "id": "triad.status",
+        "title": "Triad status"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
     "hooks": [
       {
-        "event": "terminal.send",
-        "onError": "deny"
+        "event": "agent.launch.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.prompt.before",
+        "onError": "pass"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "triad-mode",
+        "text": "Triad: OFF",
+        "alignment": "left",
+        "icon": "layers",
+        "command": "triad.mode.cycle"
+      }
+    ],
+    "settings": [
+      {
+        "key": "defaultWorkspaceMode",
+        "title": "Default Workspace Mode",
+        "type": "string",
+        "enum": [
+          "off",
+          "team",
+          "duo"
+        ],
+        "default": "off"
+      },
+      {
+        "key": "leadBotMode",
+        "title": "Lead Bot Mode",
+        "type": "string",
+        "enum": [
+          "off",
+          "team",
+          "duo"
+        ],
+        "default": "team"
+      },
+      {
+        "key": "scholarBotMode",
+        "title": "Scholar Bot Mode",
+        "type": "string",
+        "enum": [
+          "off",
+          "team",
+          "duo"
+        ],
+        "default": "team"
+      },
+      {
+        "key": "modelResearch",
+        "title": "Model Research",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "effortResearch",
+        "title": "Effort Research",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "modelDev",
+        "title": "Model Dev",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "effortDev",
+        "title": "Effort Dev",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "modelReview",
+        "title": "Model Review",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "effortReview",
+        "title": "Effort Review",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "modelDuoDev",
+        "title": "Model Duo Dev",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "effortDuoDev",
+        "title": "Effort Duo Dev",
+        "type": "string",
+        "default": ""
       }
     ]
   }
