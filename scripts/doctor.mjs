@@ -60,15 +60,25 @@ function inspectProfiles(flags, fix, installed, check) {
       const version = pinned || metadata(dir) || fallback
       if (!fix) return {ok:false,missing:needed,version}
       if (!version) throw Error('Cannot identify DSH version. Supply --dsh-version <ver>')
-      if (!manager) {
-        try { run('pnpm',['--version'],dir); manager = 'pnpm' }
-        catch { manager = 'npm' }
-      }
       const deps = needed.map(name => name + '@' + version)
-      const args = manager === 'pnpm' ? ['add','--save-exact'] : ['install','--save-exact']
-      run(manager,[...args,...deps],dir,120000)
+      let used = manager
+      if (!used) {
+        try { run('pnpm',['--version'],dir); manager = used = 'pnpm' }
+        catch { manager = used = 'npm' }
+      }
+      if (used === 'npm' && existsSync(join(dir,'pnpm-lock.yaml'))) {
+        try {
+          run('npx',['--yes','pnpm','add','--save-exact',...deps],dir,180000)
+          used = 'npx-pnpm'
+        } catch {
+          run('npm',['install','--save-exact',...deps],dir,120000)
+        }
+      } else {
+        const args = used === 'pnpm' ? ['add','--save-exact'] : ['install','--save-exact']
+        run(used,[...args,...deps],dir,120000)
+      }
       const remaining = missing()
-      return {ok:!remaining.length,manager,installed:deps,missing:remaining}
+      return {ok:!remaining.length,manager:used,installed:deps,missing:remaining}
     })
   }
   return {ok:profiles.length > 0,profiles}
