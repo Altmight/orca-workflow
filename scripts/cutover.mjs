@@ -1,4 +1,4 @@
-import { existsSync, rmSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { bot, guard, legacy, targets, zotero } from './lib/paths.mjs'
 import { disableTable, hasTool, json, main, orca, read, serialize, tools, write } from './lib/io.mjs'
 import { snapshot, writeManifest } from './lib/backup.mjs'
@@ -88,13 +88,38 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
 
   const {dir,manifest} = snapshot([...changes.keys(),...archive,'guard','lead'])
   if (attach) {
+    const staged = []
+    const stage = (id) => {
+      if (!changes.has(id)) return
+      const original = existsSync(targets[id]) ? readFileSync(targets[id]) : undefined
+      write(targets[id], changes.get(id))
+      staged.push([id, original])
+    }
+    const addZotero = () => orca('bot','tools','add',url,'--name','zotero-mcp','--bot','scholar')
     try {
       if (!/^https?:\/\//i.test(url)) throw Error('Set ZOTERO_MCP_URL to the scholar endpoint')
-      orca('bot','tools','add',url,'--name','zotero-mcp','--bot','scholar')
+      try {
+        addZotero()
+      } catch (error) {
+        // Orca refuses adding a bot-owned tool whose name collides with an inherited global MCP.
+        // Transactionally remove global zotero-mcp first and immediately restore on any failure.
+        if (/already has a tool named/i.test(String(error?.message ?? error)) && (changes.has('mcp') || changes.has('toml'))) {
+          stage('mcp')
+          stage('toml')
+          addZotero()
+        } else {
+          throw error
+        }
+      }
       manifest.addedZotero = true
       writeManifest(dir,manifest)
       if (!hasTool(tools())) throw Error('Cannot verify scholar Zotero attachment')
-    } catch (error) { return unavailable(error.message,dir) }
+    } catch (error) {
+      for (const [id, original] of staged) {
+        if (original !== undefined) write(targets[id], original)
+      }
+      return unavailable(error.message,dir)
+    }
     report.zoteroMigrated = true
   }
   for (const [id,data] of changes) write(targets[id],data)

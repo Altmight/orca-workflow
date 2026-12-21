@@ -32,9 +32,11 @@ function large(file, limit) {
 }
 
 function guard(event) {
-  const tool = event.tool_name ?? event.toolName ?? event.name
-  const input = event.tool_input ?? event.toolInput ?? event.arguments ?? event.args ?? event.input
-  if (!object(event) || typeof tool !== 'string' || !tool.trim() || !object(input)) return deny
+  if (!object(event)) return deny
+  const call = object(event.toolCall) ? event.toolCall : undefined
+  const tool = call?.name ?? event.tool_name ?? event.toolName ?? event.name
+  const input = call?.args ?? event.tool_input ?? event.toolInput ?? event.arguments ?? event.args ?? event.input
+  if (typeof tool !== 'string' || !tool.trim() || !object(input)) return deny
   if (tool === 'read_file') {
     const path = input.Path ?? input.FilePath ?? input.AbsolutePath ?? input.TargetFile ?? input.file_path ?? input.path
     if (!path || typeof path !== 'string') return deny
@@ -52,7 +54,11 @@ function guard(event) {
   if (tool === 'send_message') {
     const targets = Object.entries(input).filter(([key]) =>
       /^(?:recipient|to|target|agent)(?:_?agent)?(?:_?id|_?name)?$/i.test(key))
-    if (targets.length && targets.every(([,id]) => typeof id === 'string' && /^\/?root$/i.test(id))) return {}
+    const root = typeof event.rootConversationId === 'string' && event.rootConversationId ? event.rootConversationId : undefined
+    const current = typeof event.conversationId === 'string' && event.conversationId ? event.conversationId : undefined
+    const isWorkerReplyToRoot = !!(root && current && current !== root)
+    if (targets.length && targets.every(([,id]) => typeof id === 'string' &&
+      (/^\/?root$/i.test(id) || (isWorkerReplyToRoot && id === root)))) return {}
   }
   if (['invoke_subagent','manage_subagents','send_message'].includes(tool)) {
     return {decision:'force_ask', reason:'Use orca-wf dispatch for tracked work. Approve native subagent use?'}

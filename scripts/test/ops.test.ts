@@ -9,7 +9,7 @@ import { disableTable, hasTool } from '../lib/io.mjs'
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 
 const mock = String.raw`
-import {appendFileSync,existsSync,mkdirSync,rmSync,writeFileSync} from 'node:fs'
+import {appendFileSync,existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 const [name,...args] = process.argv.slice(2)
 const root = process.env.ORCA_WF_HOME
@@ -27,6 +27,13 @@ if(name === 'pnpm' || name === 'npm') {
 const ok = result => console.log(JSON.stringify({ok:true,result}))
 const cmd = [name,...args].join(' ')
 if (cmd.startsWith('bot tools add')) {
+  if (process.env.COLLIDE_GLOBAL_MCP) {
+    const mcpPath = join(process.env.GEMINI_CONFIG_DIR,'mcp_config.json')
+    if (existsSync(mcpPath) && JSON.parse(readFileSync(mcpPath,'utf8')).mcpServers?.['zotero-mcp']) {
+      console.log(JSON.stringify({ok:false,error:{message:'Your Antigravity already has a tool named zotero-mcp, which this bot gets too. Pick another name with --name.'}}))
+      process.exit(1)
+    }
+  }
   if (process.env.FAIL_ADD) process.exit(2)
   if (!process.env.UNCONFIRMED) writeFileSync(tool,'1')
   ok({})
@@ -346,6 +353,23 @@ for (const failure of ['FAIL_ADD','UNCONFIRMED']) test(failure+' leaves original
   assert.throws(()=>run('cutover','--apply','--require-zotero-migration'),/exited 2|Cannot verify/)
   for (const [file,data] of Object.entries(files)) assert.equal(read(file),data)
   assert.equal(read('agy/skills/cop/file'),'data')
+})
+
+test('inherited zotero-mcp name collision migrates transactionally and restores on retry failure', t => {
+  const {put,read,run,json,exists,env} = fixture(t)
+  for (const [file,data] of Object.entries(files)) put(file,data)
+  env.COLLIDE_GLOBAL_MCP = '1'
+  env.FAIL_ADD = '1'
+  const failed = run('cutover','--apply')
+  assert.equal(failed.zoteroMigrated,false)
+  assert.equal(read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+  assert.equal(read('codex/config.toml'),toml)
+  assert.ok(!exists('wf/attached'))
+  delete env.FAIL_ADD
+  const ok = run('cutover','--apply','--require-zotero-migration')
+  assert.equal(ok.zoteroMigrated,true)
+  assert.ok(exists('wf/attached'))
+  assert.deepEqual(json('agy/mcp_config.json'),{mcpServers:{other:{args:[]}}})
 })
 
 test('TOML editing preserves unrelated tables and missing final newline', () => {

@@ -19,6 +19,17 @@ test('native dispatch asks except root replies and passive management', () => {
   assert.deepEqual(check('send_message',{Recipient:'root'}), {})
   assert.deepEqual(check('send_message',{to:'/root'}), {})
   assert.deepEqual(check('send_message',{RecipientAgentId:'root'}), {})
+  assert.deepEqual(run(JSON.stringify({
+    toolCall:{name:'send_message', args:{Recipient:'conv-root'}},
+    rootConversationId:'conv-root', conversationId:'conv-worker'
+  })), {})
+  assert.equal(run(JSON.stringify({
+    toolCall:{name:'send_message', args:{Recipient:'conv-root'}},
+    rootConversationId:'conv-root', conversationId:'conv-root'
+  })).decision, 'force_ask')
+  assert.deepEqual(run(JSON.stringify({
+    toolCall:{name:'read_file', args:{Path:'foo.ts', StartLine:1, EndLine:10}}
+  })), {})
   assert.equal(check('send_message',{to:'peer',Recipient:'root'}).decision,'force_ask')
   assert.deepEqual(check('other',{}), {})
   for (const tool of ['invoke_subagent','manage_subagents','send_message']) {
