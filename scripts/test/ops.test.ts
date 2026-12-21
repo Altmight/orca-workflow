@@ -1,9 +1,10 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { join, resolve, basename } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { disableTable } from '../lib/io.mjs'
+import { disableTable, hasTool } from '../lib/io.mjs'
 
 const mock = String.raw`
 import {appendFileSync,existsSync,mkdirSync,rmSync,writeFileSync} from 'node:fs'
@@ -25,7 +26,7 @@ const ok = result => console.log(JSON.stringify({ok:true,result}))
 const cmd = [name,...args].join(' ')
 if (cmd.startsWith('bot tools add')) {
   if (process.env.FAIL_ADD) process.exit(2)
-  writeFileSync(tool,'1')
+  if (!process.env.UNCONFIRMED) writeFileSync(tool,'1')
   ok({})
 } else if (cmd.startsWith('bot tools rm')) {
   rmSync(tool)
@@ -147,6 +148,8 @@ test('cutover and rollback round-trip, including pre-bootstrap souls, mixed hook
   assert.equal(read('codex/config.toml'),toml)
   const {backup} = run('cutover','--apply')
   assert.ok(existsSync(join(backup,'manifest.json')))
+  const manifest = JSON.parse(readFileSync(join(backup,'manifest.json'),'utf8'))
+  assert.equal(manifest.entries.find(e=>e.id==='guard').existed,false)
   assert.ok(exists('wf/attached'))
   assert.equal(read('codex/config.toml'),toml.replace('true # old','false # old')
     .replace('url =','enabled = false\r\nurl ='))
@@ -165,10 +168,78 @@ test('cutover and rollback round-trip, including pre-bootstrap souls, mixed hook
   run('rollback','--apply')
   run('rollback','--apply','--backup',backup)
   assert.ok(!exists('wf/attached') && !exists('agy/plugins/triad-local-guard'))
+  assert.ok(!exists('agents/skills/tokless-shared'))
   for (const [file,data] of Object.entries(files)) assert.equal(read(file),data)
   for (const id of archived) assert.deepEqual(readFileSync(path('agy/'+id+'/nested/blob')),binary)
   assert.equal(calls().filter(c=>c.startsWith('bot tools add')).length,1)
   assert.equal(calls().filter(c=>c.startsWith('bot tools rm')).length,1)
+})
+
+for (const bootstrap of [false,true]) test('preserve existing guard before ' + (bootstrap ? 'bootstrap' : 'cutover'), t => {
+  const {put,path,run,exists,read} = fixture(t)
+  const guard = 'agy/plugins/triad-local-guard'
+  const skill = 'agents/skills/context-governance'
+  const bytes = Buffer.from([0xff,0,10,13,1,2])
+  put(guard+'/guard.mjs',bytes)
+  put(guard+'/nested/old.txt','custom\r\n')
+  mkdirSync(path(guard+'/empty'))
+  put(skill+'/SKILL.md','prior skill')
+  put('orca/bots/lead/SOUL.md','prior lead')
+  if (bootstrap) {
+    run('bootstrap','--apply')
+    run('bootstrap','--apply')
+    assert.notEqual(read(skill+'/SKILL.md'),'prior skill')
+  }
+  const {backup} = run('cutover','--apply','--keep-global-zotero')
+  const manifest = JSON.parse(readFileSync(join(backup,'manifest.json'),'utf8'))
+  const entry = manifest.entries.find(e=>e.id==='guard')
+  assert.equal(entry.existed,true)
+  assert.deepEqual(entry.files.find(f=>f.relativePath==='guard.mjs'),
+    {relativePath:'guard.mjs',size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')})
+  put(guard+'/temporary.txt','after')
+  put(guard+'/guard.mjs','replacement')
+  rmSync(path(guard+'/nested/old.txt'))
+  put('orca/bots/lead/SOUL.md','replacement')
+  run('rollback','--apply')
+  assert.deepEqual(readFileSync(path(guard+'/guard.mjs')),bytes)
+  assert.deepEqual(readdirSync(path(guard)).sort(),['empty','guard.mjs','nested'])
+  assert.equal(read(guard+'/nested/old.txt'),'custom\r\n')
+  assert.equal(read(skill+'/SKILL.md'),'prior skill')
+  assert.ok(!exists(skill+'/references'))
+  assert.equal(read('orca/bots/lead/SOUL.md'),'prior lead')
+})
+
+test('verify every backup before the first live change or tool removal', t => {
+  const {put,read,run,exists,calls} = fixture(t)
+  for (const [file,data] of Object.entries(files)) put(file,data)
+  put('agy/plugins/dsh-cop/nested/a','data')
+  put('agy/skills/cop/last','last')
+  const {backup,zoteroMigrated} = run('cutover','--apply')
+  assert.equal(zoteroMigrated,true)
+  const live = Object.keys(files).map(read)
+  const archived = join(backup,'files','skills/cop/last')
+  const config = join(backup,'files','agy')
+  const before = calls()
+  function rejected() {
+    assert.throws(()=>run('rollback','--apply'),/integrity mismatch/)
+    assert.deepEqual(Object.keys(files).map(read),live)
+    assert.ok(!exists('agy/plugins/dsh-cop') && !exists('agy/skills/cop'))
+    assert.ok(exists('wf/attached'))
+    assert.deepEqual(calls(),before)
+  }
+  writeFileSync(archived,'lost') // same size
+  rejected()
+  rmSync(archived)
+  rejected()
+  writeFileSync(archived,'last')
+  writeFileSync(archived+'.extra','unlisted')
+  rejected()
+  rmSync(archived+'.extra')
+  writeFileSync(config,'corrupted')
+  rejected()
+  writeFileSync(config,files['agy/config.json'])
+  run('rollback','--apply')
+  assert.equal(read('agy/skills/cop/last'),'last')
 })
 
 test('keep-global-zotero leaves both global registrations and tool state intact', t => {
@@ -180,12 +251,38 @@ test('keep-global-zotero leaves both global registrations and tool state intact'
   assert.ok(!exists('wf/calls'))
 })
 
-test('failed tool attachment leaves original configs and archives in place', t => {
+test('only a confirmed scholar registration permits Zotero migration', () => {
+  assert.ok(!hasTool({missing:['zotero-mcp'],inherited:['zotero-mcp']}))
+  assert.ok(!hasTool({tools:[{name:'zotero-mcp',source:'codex'}]}))
+  assert.ok(!hasTool({own:[{name:'zotero-mcp',enabled:false}]}))
+  assert.ok(hasTool({own:[{name:'zotero-mcp'}]}))
+})
+
+test('absent scholar keeps both global Zotero registrations and reports a warning', t => {
+  const {put,run,read,exists} = fixture(t)
+  put('agy/mcp_config.json',files['agy/mcp_config.json'])
+  put('codex/config.toml',toml)
+  assert.throws(()=>run('cutover','--apply','--require-zotero-migration'),/Scholar bot absent/)
+  assert.equal(read('codex/config.toml'),toml)
+  for (const flag of ['--dry-run','--apply']) {
+    const result = run('cutover',flag)
+    assert.equal(result.zoteroMigrated,false)
+    assert.match(result.warning,/Global Zotero retained/)
+    assert.equal(read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+    assert.equal(read('codex/config.toml'),flag === '--apply' ? toml.replace('true # old','false # old') : toml)
+    assert.ok(!exists('wf/calls'))
+  }
+})
+
+for (const failure of ['FAIL_ADD','UNCONFIRMED']) test(failure+' leaves original configs and archives in place', t => {
   const {put,read,run,env} = fixture(t)
   for (const [file,data] of Object.entries(files)) put(file,data)
   put('agy/skills/cop/file','data')
-  env.FAIL_ADD = '1'
-  assert.throws(()=>run('cutover','--apply'),/exited 2/)
+  env[failure] = '1'
+  const report = run('cutover','--apply')
+  assert.equal(report.zoteroMigrated,false)
+  assert.match(report.warning,/Global Zotero retained/)
+  assert.throws(()=>run('cutover','--apply','--require-zotero-migration'),/exited 2|Cannot verify/)
   for (const [file,data] of Object.entries(files)) assert.equal(read(file),data)
   assert.equal(read('agy/skills/cop/file'),'data')
 })

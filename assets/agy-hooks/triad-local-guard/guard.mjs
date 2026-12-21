@@ -1,7 +1,7 @@
 import { openSync, closeSync, readSync, statSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-const passive = new Set('list get status inspect wait stop cancel terminate close delete'.split(' '))
+const passive = new Set(['list', 'get', 'status', 'inspect', 'wait'])
 const code = /\.(?:[jt]sx?|[mc]js|py|go|rs|java|[ch](?:pp)?)$/i
 const deny = {decision:'deny', reason:'Malformed tool input'}
 const object = x => x && typeof x === 'object' && !Array.isArray(x)
@@ -44,8 +44,11 @@ function guard(event) {
       return {decision:'force_ask', reason:'Run tokless skeleton or tokless slice first, then read the relevant line range.'}
     }
   }
-  const action = input.Action ?? input.action
-  if (tool === 'manage_subagents' && typeof action === 'string' && passive.has(action.toLowerCase())) return {}
+  if (tool === 'manage_subagents') {
+    const actions = ['Action','action'].filter(key => Object.hasOwn(input,key)).map(key => input[key])
+    if (!actions.length || actions.some(value => typeof value !== 'string' || !value.trim())) return deny
+    if (actions.every(value => passive.has(value.toLowerCase()))) return {}
+  }
   if (tool === 'send_message') {
     const targets = Object.entries(input).filter(([key]) =>
       /^(?:recipient|to|target|agent)(?:_?agent)?(?:_?id|_?name)?$/i.test(key))

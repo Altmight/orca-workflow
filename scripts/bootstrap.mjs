@@ -1,18 +1,18 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { agents, assets, baseline, bot, guard, plugin, repo, skills, targets, workflow } from './lib/paths.mjs'
+import { assets, bot, guard, plugin, repo, shared, targets } from './lib/paths.mjs'
 import { main, orca, syncTree, write } from './lib/io.mjs'
+import { saveOriginals } from './lib/backup.mjs'
 
 await main({apply:{type:'boolean'}}, (_, apply) => {
   const windows = process.platform === 'win32'
-  const bin = join(workflow,'bin',windows ? 'orca-wf.cmd' : 'orca-wf')
+  const {bin, staged} = targets
   const entry = join(repo,'cli','bin','orca-wf.mjs')
   const shim = windows
     ? '@echo off\r\nsetlocal DisableDelayedExpansion\r\nnode "' + entry.replaceAll('%','%%') + '" %*\r\n'
     : "#!/bin/sh\nexec node '" + entry.replaceAll("'", "'\\''") + "' \"$@\"\n"
   const scholar = existsSync(bot('scholar'))
-  const staged = join(workflow,'templates','scholar','SOUL.md')
-  const trees = skills.map(name => [join(assets,'skills',name),join(agents,'skills',name)])
+  const trees = shared.map(id => [join(assets,id),targets[id]])
   trees.push([join(assets,'agy-hooks',guard),targets.guard])
   const bots = ['lead', ...(scholar ? ['scholar'] : [])]
   const commands = ['validate','types'].map(action => 'orca plugin ' + action + ' "' + plugin + '" --json')
@@ -21,17 +21,12 @@ await main({apply:{type:'boolean'}}, (_, apply) => {
   if (apply) {
     orca('plugin','validate',plugin)
     orca('plugin','types',plugin)
+    saveOriginals(['bin','staged','guard',...shared,...bots])
     write(bin,shim,0o755)
     for (const [from,to] of trees) syncTree(from,to)
     write(staged,readFileSync(join(assets,'bots','scholar','SOUL.md')))
     for (const name of bots) {
-      const file = targets[name]
-      const save = join(baseline,name)
-      if (!existsSync(save) && !existsSync(save + '.absent')) {
-        if (existsSync(file)) write(save,readFileSync(file))
-        else write(save + '.absent','')
-      }
-      write(file,readFileSync(join(assets,'bots',name,'SOUL.md')))
+      write(targets[name],readFileSync(join(assets,'bots',name,'SOUL.md')))
     }
   }
   return {commands,bin,sync:trees.map(([,to]) => to),souls:bots.map(name => targets[name]),staged,

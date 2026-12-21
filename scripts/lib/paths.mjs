@@ -19,6 +19,7 @@ export const skills = ['orca-triad-workflow', 'context-governance', 'tokless-sha
 export const guard = 'triad-local-guard'
 export const bot = name => join(orcaHome, 'bots', name)
 export const baseline = join(workflow, 'before-bootstrap')
+export const shared = skills.map(name => 'skills/' + name)
 export const legacy = [
   ...['dsh-cop','codex-orchestrator','dsh-routing'].map(name => 'plugins/' + name),
   ...['cop','cop-dsh','cop-off','cop-team','dsh-direct'].map(name => 'skills/' + name)
@@ -33,5 +34,9 @@ export const targets = {
   lead: join(bot('lead'), 'SOUL.md'),
   scholar: join(bot('scholar'), 'SOUL.md'),
   guard: join(gemini, 'plugins', guard),
+  bin: join(workflow,'bin',process.platform === 'win32' ? 'orca-wf.cmd' : 'orca-wf'),
+  staged: join(workflow,'templates','scholar','SOUL.md'),
+  ...Object.fromEntries(shared.map(id => [id, join(agents, id)])),
   ...Object.fromEntries(legacy.map(id => [id, join(gemini, id)]))
 }
+export const directoryIds = new Set(['guard', ...shared, ...legacy])

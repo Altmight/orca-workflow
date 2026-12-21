@@ -1,12 +1,12 @@
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
-  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
   renameSync, rmSync, writeFileSync
 } from 'node:fs'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { backups, cli, targets } from './paths.mjs'
+import { cli } from './paths.mjs'
 
 export async function main(options, action) {
   try {
@@ -135,52 +135,24 @@ export function run(command, args, cwd, timeout = 10000) {
 export function orca(...args) {
   const local = args[0] !== 'plugin' || args[1] === 'list'
   const response = JSON.parse(run(cli,[...args,...(local ? ['--environment','local'] : []),'--json']))
-  if (response.ok === false || response.result?.valid === false) throw Error(response.error?.message || 'Orca rejected ' + args[0])
+  if (response.ok === false || response.result?.ok === false || response.result?.valid === false) {
+    throw Error(response.error?.message || 'Orca rejected ' + args[0])
+  }
   return response.result ?? response
 }
 
 export function hasTool(report) {
   if (Array.isArray(report)) return report.some(hasTool)
   if (!report || typeof report !== 'object') return report === 'zotero-mcp'
-  if (report.inherited === true || /^(inherited|global|codex|claude)$/i.test(report.source ?? report.scope)) return false
-  return Object.entries(report).some(([key,value]) =>
-    !/inherited|global/i.test(key) && (key === 'zotero-mcp' || hasTool(value)))
+  if (report.inherited === true || report.enabled === false || report.disabled === true ||
+      /^(disabled|error|missing|failed)$/i.test(report.status) ||
+      [report.source,report.scope,report.origin].some(value => /^(inherited|global|codex|claude)/i.test(value))) return false
+  if ([report.name,report.id,report.serverName].includes('zotero-mcp')) return true
+  // A diagnostic, inherited tool or missing-server list cannot confirm ownership.
+  return Object.entries(report).some(([key,value]) => {
+    if (key === 'zotero-mcp' && value && typeof value === 'object') return hasTool({...value,name:key})
+    return /^(own|owned|bot|local|tools|servers|mcpServers|ownTools|botTools|items)$/i.test(key) && hasTool(value)
+  })
 }
 
 export const tools = () => orca('bot','tools','--bot','scholar')
-export const manifestPath = dir => join(dir,'manifest.json')
-export function snapshot(ids, original = {}) {
-  mkdirSync(backups,{recursive:true,mode:0o700})
-  const dir = join(backups,new Date().toISOString().replace(/[:.]/g,'-'))
-  mkdirSync(dir,{mode:0o700})
-  const entries = ids.map(id => {
-    const file = targets[id]
-    const source = Object.hasOwn(original,id) ? original[id] : file
-    const present = source !== null && existsSync(source)
-    if (present) {
-      if (lstatSync(source).isSymbolicLink()) throw Error('Refusing linked target: ' + source)
-      cpSync(source,join(dir,'files',id),{recursive:true,verbatimSymlinks:true})
-    }
-    return {id,file,present}
-  })
-  const manifest = {version:1, entries, addedZotero:false}
-  write(manifestPath(dir),serialize(manifest))
-  return {dir,manifest}
-}
-
-export function loadBackup(name) {
-  if (!name && existsSync(backups)) {
-    name = readdirSync(backups).sort().reverse().find(n => existsSync(manifestPath(join(backups,n))))
-  }
-  if (!name) throw Error('No snapshot found')
-  const dir = resolve(backups,name)
-  const manifest = json(manifestPath(dir))
-  if (manifest.version !== 1 || !Array.isArray(manifest.entries) || typeof manifest.addedZotero !== 'boolean') {
-    throw Error('Invalid snapshot')
-  }
-  for (const {id,file,present} of manifest.entries) {
-    if (!Object.hasOwn(targets,id) || file !== targets[id] || typeof present !== 'boolean') throw Error('Snapshot target mismatch')
-    if (present && !existsSync(join(dir,'files',id))) throw Error('Missing backup: ' + id)
-  }
-  return {dir,manifest}
-}

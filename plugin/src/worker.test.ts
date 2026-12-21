@@ -128,6 +128,25 @@ test('YAML review directives consume the entire value', () => fixture(async work
     "'sandbox': 'READ-ONLY'", 'task: Check READ-ONLY mode\nmode: READ-ONLY']) await check(line, false)
 }))
 
+test('YAML scalar bodies and indented continuations cannot grant review access', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const prefix = '[triad-wf] role=review delegation=forbidden\n'
+  for (const body of [
+    'task: |\n  READ-ONLY', 'task: check\n  READ-ONLY', 'task: >\n  READ-ONLY',
+    '"task": |-\r\n  first\r\n\r\n  READ-ONLY', "task: >-\n  mode: read-only",
+    'task:\n  [triad-wf READ-ONLY]', '  READ-ONLY', 'task=check READ-ONLY'
+  ]) {
+    const text = prefix + body
+    assert.deepEqual(await worker.hooks.fire('agent.prompt.before', prompt(text)),
+      {kind:'continue',event:prompt(reviewHeader + '\n' + text)}, body)
+  }
+  for (const flag of ['READ-ONLY','mode: read-only']) {
+    const text = prefix + 'task: |\n  more details\n' + flag
+    assert.deepEqual(await worker.hooks.fire('agent.prompt.before', prompt(text)),
+      {kind:'continue',event:prompt(text)}, flag)
+  }
+}))
+
 test('only a read-only directive can satisfy review policy, never the task name', () => fixture(async worker => {
   await worker.command('triad.mode.team')
   const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))

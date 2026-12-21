@@ -73,8 +73,10 @@ orca bot list --json
 
 AGY, Codex and DSH share `orca-triad-workflow`, `context-governance` and
 `tokless-shared` under `~/.agents/skills`. The local AGY plugin asks for consent
-on native dispatch or a full code read over 200 lines. Root replies and passive
-management pass. Set `TRIAD_GUARD_MAX_LINES` to tune the threshold. Use
+on native dispatch or a full code read over 200 lines. Root replies and
+`list`, `get`, `status`, `inspect` and `wait` pass. Other management actions
+require consent. Missing or malformed actions are denied.
+Set `TRIAD_GUARD_MAX_LINES` to tune the threshold. Use
 `tokless skeleton <path> --depth 2` or `tokless slice <path>#<symbol> -n`
 before reading unfamiliar or long code.
 
@@ -150,10 +152,13 @@ triad-local-guard, disables the local Codex DSH orchestrator and removes
 only pre_dsh_send_hook.py commands. Orca hooks, other plugins and source
 checkouts stay in place.
 
-By default cutover attaches zotero-mcp to an existing scholar before removing
-the global AGY server and disabling the Codex server. Without scholar, the
-global entries still change and no bot receives the tool. Verify exclusive
-access after reloading AGY and Codex. Check any separately managed clients.
+Cutover verifies that scholar owns zotero-mcp before removing the global
+AGY server and disabling the Codex server. If scholar is absent, unrelated
+changes continue and both global Zotero registrations stay intact. If tool
+lookup, attachment or verification fails, cutover skips local changes.
+Both cases report a warning and `zoteroMigrated: false`. Use
+`--require-zotero-migration` to exit with an error before changing local
+configuration in either case. Verify access after reloading AGY and Codex.
 
 ## Rollback
 
@@ -164,10 +169,19 @@ node scripts/rollback.mjs --apply --backup "<snapshot-name-or-path>"
 
 Omit `--backup` for the latest snapshot. Use the same roots as cutover.
 Review the listed destinations since restoration overwrites later edits.
-Rollback restores files and archives, removes triad-local-guard and detaches
-only a tool added by the migration. Bot instructions revert to the originals
-saved before bootstrap when available. The shim, shared skills, plugin
-installation and bot records remain. Reload clients and run doctor again.
+Before writing, rollback verifies the entire version 2 snapshot against
+its directory listing and per-file paths, sizes and SHA-256 digests. A
+missing, extra or corrupted archive file stops restoration. Older snapshots
+without integrity records cannot be restored automatically. Keep a trusted
+copy of the manifest together with the backup.
+
+Bootstrap saves the first state of the guard, shared skills, shim, staged
+template and bot instructions under `ORCA_WF_HOME/before-bootstrap`.
+Cutover includes those originals in the snapshot. Rollback replaces managed
+directories in full, restores pre-existing files and removes targets that
+were originally absent. Save later edits separately before applying.
+Only a tool added during migration is detached. Bot records, MEMORY.md and
+the Orca plugin installation remain. Reload clients and run doctor again.
 
 ## Paths and testing
 

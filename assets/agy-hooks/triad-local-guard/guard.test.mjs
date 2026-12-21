@@ -13,7 +13,7 @@ function run(input, limit = '') {
 const check = (tool_name, tool_input, limit = '') => run(JSON.stringify({tool_name, tool_input}), limit)
 
 test('native dispatch asks except root replies and passive management', () => {
-  for (const action of 'list get status inspect wait stop cancel terminate close delete'.split(' ')) {
+  for (const action of 'list get status inspect wait'.split(' ')) {
     assert.deepEqual(check('manage_subagents',{Action:action}), {})
   }
   assert.deepEqual(check('send_message',{Recipient:'root'}), {})
@@ -25,6 +25,17 @@ test('native dispatch asks except root replies and passive management', () => {
     const result = check(tool,{Action:'resume',Recipient:'peer'})
     assert.equal(result.decision,'force_ask')
     assert.match(result.reason,/orca-wf/)
+  }
+})
+
+test('management mutations ask and malformed actions fail closed', () => {
+  for (const action of ['kill','kill_all','delete','terminate','stop','cancel','close','DELETE']) {
+    assert.equal(check('manage_subagents',{action}).decision,'force_ask',action)
+  }
+  assert.equal(check('manage_subagents',{Action:'list',action:'delete'}).decision,'force_ask')
+  assert.deepEqual(check('manage_subagents',{action:'status'}),{})
+  for (const input of [{},{Action:0},{action:{}},{Action:[]},{action:''},{Action:'  '},{Action:null,action:'list'}]) {
+    assert.equal(check('manage_subagents',input).decision,'deny')
   }
 })
 

@@ -1,7 +1,7 @@
-import { existsSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { baseline, bot, guard, legacy, targets, zotero } from './lib/paths.mjs'
-import { disableTable, hasTool, json, main, manifestPath, orca, read, serialize, snapshot, tools, write } from './lib/io.mjs'
+import { existsSync, rmSync, statSync } from 'node:fs'
+import { bot, guard, legacy, targets, zotero } from './lib/paths.mjs'
+import { disableTable, hasTool, json, main, orca, read, serialize, tools, write } from './lib/io.mjs'
+import { manifestPath, snapshot } from './lib/backup.mjs'
 
 function configure(config) {
   const disabled = legacy.filter(id => id.startsWith('plugins/')).map(id => id.slice(8))
@@ -36,9 +36,19 @@ function pruneHooks(value) {
   return value
 }
 
-await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'}}, (flags,apply) => {
-  const migrate = !flags['keep-global-zotero']
-  const scholar = existsSync(bot('scholar'))
+await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
+  'require-zotero-migration':{type:'boolean'}}, (flags,apply) => {
+  const keep = flags['keep-global-zotero']
+  const required = flags['require-zotero-migration']
+  if (keep && required) throw Error('Cannot both keep and require migration of Zotero')
+  const scholar = statSync(bot('scholar'),{throwIfNoEntry:false})?.isDirectory()
+  const migrate = !keep && scholar
+  function unavailable(reason, backup) {
+    const warning = reason + '. Global Zotero retained. Cutover skipped.'
+    if (required) throw Error(warning)
+    return {zoteroMigrated:false,warning,backup,archive:[],update:[]}
+  }
+  if (!keep && !scholar && required) return unavailable('Scholar bot absent')
   const changes = new Map()
   function edit(id, update) {
     const data = json(targets[id])
@@ -65,28 +75,27 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'}}, (flag
   if (toml !== before) changes.set('toml',toml)
 
   const archive = legacy.filter(id => existsSync(targets[id]))
-  const attach = migrate && scholar && (!apply || !hasTool(tools()))
+  let attach = migrate
+  if (apply && migrate) {
+    try { attach = !hasTool(tools()) }
+    catch (error) { return unavailable(error.message) }
+  }
   const report = {archive,update:[...changes.keys()].map(id => targets[id]),
-    zotero:!migrate ? 'keep global' : !scholar ? 'scholar absent; global Zotero will be disabled, set up scholar first' :
-      attach ? 'ensure scholar has zotero-mcp' : 'already attached'}
+    zoteroMigrated:!!(apply && migrate && !attach),
+    warning:!keep && !scholar ? 'Scholar bot absent. Global Zotero retained.' : undefined,
+    zotero:!migrate ? 'keep global' : attach ? 'ensure scholar has zotero-mcp' : 'already attached'}
   if (!apply || (!changes.size && !archive.length && !attach)) return report
 
-  const original = {guard:null}
-  const ids = [...changes.keys(),...archive,'guard','lead']
-  for (const name of ['lead','scholar']) {
-    const save = join(baseline,name)
-    if (existsSync(save)) original[name] = save
-    else if (existsSync(save + '.absent')) original[name] = null
-    else continue
-    if (!ids.includes(name)) ids.push(name)
-  }
-  const {dir,manifest} = snapshot(ids,original)
+  const {dir,manifest} = snapshot([...changes.keys(),...archive,'guard','lead'])
   if (attach) {
-    if (!/^https?:\/\//i.test(url)) throw Error('Set ZOTERO_MCP_URL to the scholar endpoint')
-    orca('bot','tools','add',url,'--name','zotero-mcp','--bot','scholar')
-    manifest.addedZotero = true
-    write(manifestPath(dir),serialize(manifest))
-    if (!hasTool(tools())) throw Error('Cannot verify scholar Zotero attachment. Global configuration retained.')
+    try {
+      if (!/^https?:\/\//i.test(url)) throw Error('Set ZOTERO_MCP_URL to the scholar endpoint')
+      orca('bot','tools','add',url,'--name','zotero-mcp','--bot','scholar')
+      manifest.addedZotero = true
+      write(manifestPath(dir),serialize(manifest))
+      if (!hasTool(tools())) throw Error('Cannot verify scholar Zotero attachment')
+    } catch (error) { return unavailable(error.message,dir) }
+    report.zoteroMigrated = true
   }
   for (const [id,data] of changes) write(targets[id],data)
   for (const id of archive) rmSync(targets[id],{recursive:true})

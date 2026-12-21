@@ -70,19 +70,27 @@ function metadata(prompt: string) {
   let reading = false
   let front = false
   let start = true
+  let yamlIndent = -1
   for (const raw of prompt.split(/\r?\n/)) {
     const line = raw.trim()
     if (!line) continue
+    // A scalar or nested value can contain even a complete marker as text.
+    // Keep reading past its body until the next sibling field.
+    const indent = raw.length - raw.trimStart().length
+    if (yamlIndent >= 0 && indent > yamlIndent) continue
+    yamlIndent = -1
     const yaml = yamlField.test(line)
     const marker = yaml && (reading || front) ? -1 : line.search(/\[triad-wf\b[^\]]*\]/i)
     if (marker >= 0) {
       tagged = reading = true
       fields.push(line.slice(marker))
+      if (yamlField.test(line.slice(marker).replace(/^\[triad-wf\]\s*/i, ''))) yamlIndent = indent
     } else if ((start || reading || front) && /^(?:---|\x60{3}(?:ya?ml)?)$/i.test(line)) {
       front = !front
       reading = false
     } else if (front || (reading && (yaml || /^(?:#|READ-ONLY\b|[\w.-]+\s*=)/i.test(line)))) {
-      if (!line.startsWith('#')) fields.push(line)
+      if (yaml) yamlIndent = indent
+      if (!line.startsWith('#')) fields.push(raw.trimEnd())
     } else {
       reading = false
     }
@@ -105,7 +113,7 @@ function hasReadOnlyDirective(header: string) {
     if (!/^(?:\[triad-wf\b|[\w.-]+\s*=)/i.test(line)) continue
     const fields = /(?:^|\s)(?:([\w.-]+)\s*[:=]\s*)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s\]]+)(?=\s|\]|$)/g
     for (const [, key, value] of line.matchAll(fields)) {
-      if (key ? directive(key, value) : value === 'READ-ONLY') return true
+      if (key ? directive(key, value) : /^\[triad-wf\b/i.test(line) && value === 'READ-ONLY') return true
     }
   }
   return false
