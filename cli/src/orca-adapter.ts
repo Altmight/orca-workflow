@@ -29,8 +29,8 @@ export function currentWorktree(call: Adapter): string[] {
       selectors.add(tree)
       continue
     }
-    for (const value of [tree.path, tree.worktreePath, tree.selector, tree.worktreeSelector, tree.id, tree.worktreeId,
-      tree.identity, tree.worktreeIdentity]) {
+    for (const value of [tree.path, tree.worktreePath, tree.git?.path, tree.selector, tree.worktreeSelector,
+      tree.address?.worktree, tree.id, tree.worktreeId, tree.identity, tree.identity?.key, tree.worktreeIdentity]) {
       if (typeof value === 'string' && value) selectors.add(value)
     }
   }

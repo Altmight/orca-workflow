@@ -14,7 +14,8 @@ export default async function activate(orca: OrcaWorkerApi) {
     const path = target.id.split('::').at(-1)
     const id = path && path !== target.id && !config.workspacePaths[target.id] &&
       !config.workspaceModes[target.id] ? workspaceKey(path) : target.id
-    return resolveMode(config, id, target.bot)
+    const resolvedBot = target.bot ?? botName(config.workspacePaths[target.id]) ?? botName(id)
+    return resolveMode(config, id, resolvedBot)
   }
   const label = () => 'Triad: ' + modeOf(active).toUpperCase()
   async function refresh() {
@@ -54,6 +55,7 @@ export default async function activate(orca: OrcaWorkerApi) {
           }
         }
       })
+      active.bot ??= botName(loadConfig().workspacePaths[id])
     }
     await refresh()
   }
@@ -90,7 +92,11 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   orca.hooks.on('agent.launch.before', (event, next) => {
     const id = event.workspaceId ?? active.id
-    const target = { id, bot: botName(event.env.ORCA_BOT_NAME) ?? botName(id) ?? (id === active.id ? active.bot : undefined) }
+    const mapped = loadConfig().workspacePaths[id]
+    const target = {
+      id,
+      bot: botName(event.env.ORCA_BOT_NAME) ?? botName(id) ?? botName(mapped) ?? (id === active.id ? active.bot : undefined)
+    }
     const mode = modeOf(target)
     if (mode === 'duo' && event.agent === 'codex' && taggedLaunch(event.command, event.env)) {
       return { deny: 'DUO orchestration requires a dsh worker. Switch to TEAM for Codex.' }

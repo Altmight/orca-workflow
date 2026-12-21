@@ -63,8 +63,10 @@ export function execute(argv: string[], call: Adapter = orca) {
   const context = workspaceKey(o.workspace || envId || process.cwd())
   const workspace = config.workspacePaths[context] ?? context
   const modeFor = (cwd: string) => {
-    const bot = botName(process.env.ORCA_BOT_NAME) ?? botName(envId)
-    if (bot && !o.workspace && (o['from-bot'] || cwd === workspace || cwd === workspaceKey(process.cwd()))) {
+    const bot = botName(o.bot) ?? botName(process.env.ORCA_BOT_NAME) ?? botName(envId) ??
+      botName(config.workspacePaths[envId ?? '']) ?? botName(process.cwd())
+    if (bot && !o.workspace && (o['from-bot'] || config.workspaceModes[cwd] === undefined ||
+        cwd === workspace || cwd === workspaceKey(process.cwd()))) {
       return resolveMode(config,cwd,bot)
     }
     if (envId && config.workspaceModes[envId] && workspaceKey(process.cwd()) === cwd &&

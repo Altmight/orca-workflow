@@ -42,7 +42,10 @@ export function fromSettings(settings: Record<string, unknown> = {}): RuntimeCon
 }
 
 export function botName(value?: string | null): Bot | undefined {
-  return /^(?:bot[:/ -]|@)?(lead|scholar)$/i.exec(value?.trim() ?? '')?.[1].toLowerCase() as Bot | undefined
+  const text = value?.trim() ?? ''
+  const match = /^(?:bot[:/ -]|@)?(lead|scholar)$/i.exec(text) ??
+    /(?:^|[\\/])\.orca[\\/]bots[\\/](lead|scholar)(?:[\\/]|$)/i.exec(text)
+  return match?.[1].toLowerCase() as Bot | undefined
 }
 
 export function resolveMode(config: RuntimeConfig, workspace: string, bot?: Bot): Mode {
