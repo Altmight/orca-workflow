@@ -29,6 +29,16 @@ On stop use `orca-wf stop <id>`. Unverifiable exit freezes ownership. Reconcile
 with `orca orchestration worker-list` before unfreezing. Once settled use
 `orca-wf checkpoint --cwd <abs> --summary <state> --next <checks>`.
 
+## Bot collaboration (`lead` <-> `scholar`)
+
+- Keep paper-coupled experiments/plots inside `scholar`. Hand off shared skill,
+  tooling or external engineering fixes (`ccfa-skills`, `orca-workflow`, `tokless`,
+  hooks) from `scholar` to `bot:lead` with `--type handoff` and a minimal anonymized
+  repro + acceptance criteria.
+- Use `orca orchestration send --environment local --to bot:<name> --type question`
+  for cross-domain clarification, and `orca orchestration reply --environment local --id <msg_id> --body '<answer>'`
+  to return results (no ack/thanks-only mail; never bounce a `handoff` back).
+
 ## Codex
 
 Dev edits only assigned paths. In team, auto permits useful research and

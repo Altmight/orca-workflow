@@ -109,10 +109,13 @@ test('bootstrap previews, stages absent scholar, syncs assets and never approves
   put('orca/bots/scholar/MEMORY.md','private')
   run('bootstrap','--apply')
   assert.match(read('orca/bots/scholar/SOUL.md'),/ccfa-skills/)
+  assert.match(read('orca/bots/scholar/SOUL.md'),/--to bot:lead --type handoff/)
   assert.equal(read('orca/bots/scholar/MEMORY.md'),'private')
   assert.equal(read('orca/bots/lead/MEMORY.md'),'memo')
   assert.equal(read('wf/before-bootstrap/lead'),'old')
   assert.match(read('orca/bots/lead/SOUL.md'),/orca-wf dispatch review/)
+  assert.match(read('orca/bots/lead/SOUL.md'),/--to bot:scholar --type question/)
+  assert.match(read('agents/skills/orca-triad-workflow/SKILL.md'),/Bot collaboration/)
   assert.ok(exists('agy/plugins/triad-local-guard/hooks.json'))
   for (const name of ['context-governance','tokless-shared','orca-triad-workflow']) {
     assert.ok(exists('agents/skills/'+name+'/SKILL.md'))

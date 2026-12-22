@@ -55,10 +55,16 @@ models and effort in Orca settings or leave them empty to inherit defaults.
 
 ## Bots and shared skills
 
-- [lead](assets/bots/lead/SOUL.md) owns engineering coordination and acceptance.
+- [lead](assets/bots/lead/SOUL.md) owns engineering coordination, shared skill/tooling
+  fixes and acceptance.
 - [scholar](assets/bots/scholar/SOUL.md) owns research, citation verification,
-  experiment reproduction and paper writing. Provide ccfa-skills,
+  paper-coupled experiment reproduction and paper writing. Provide ccfa-skills,
   aigc-humanizer-skill and a running Zotero MCP endpoint for this bot.
+- **Bot-to-bot collaboration**: `scholar` hands off shared skill/tooling/external repo
+  fixes (such as `ccfa-skills` or `orca-workflow` defects) to `bot:lead` via
+  `orca orchestration send --to bot:lead --type handoff`, and both bots use
+  `--type question` / `orca orchestration reply` for bidirectional clarification
+  without polluting paper context or bouncing handoffs.
 
 Both use antigravity and default to team. Bootstrap updates lead's SOUL.md,
 stages `templates/scholar/SOUL.md` under the workflow home, and updates
