@@ -30,6 +30,8 @@ export type Task = {
   maxRework: number
   verdict?: string
   summary?: string
+  checks?: string[]
+  violations?: string[]
   gateId?: string
   note?: string
 }

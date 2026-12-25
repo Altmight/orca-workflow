@@ -90,7 +90,12 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
     '\nCriteria: ' + (o.criteria || 'Correctness, scope, tests and regressions.') : required('goal')
   const header = review ? reviewHeader : '[triad-wf role=' + role + ' delegation=' + delegation + (dev ? '' : ' READ-ONLY') + ']'
   const spec = [header, 'Task: ' + id, goal, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',
-    review ? 'Return pass, fail or blocked with concise evidence and file:line references.' :
+    review ? [
+      'End your final assistant reply with this fenced block. Choose one verdict and omit violations if empty.',
+      '```ORCA_WF_REVIEW_JSON',
+      '{"verdict":"pass|fail|blocked","summary":"<concise evidence with file:line and checks>","checks":["<check>"],"violations":["<defect or omit if empty>"]}',
+      '```'
+    ].join('\n') :
       'Return a compact brief: outcome, evidence (file:line), checks, blockers. Omit raw logs.'].join('\n')
 
   const explicitWorktree = !review && !sub && Boolean(o.worktree && o.worktree !== 'current')

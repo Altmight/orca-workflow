@@ -13,12 +13,12 @@ node ./cli/bin/orca-wf.mjs --help
 orca-wf mode set team --workspace "$PWD"
 orca-wf dispatch dev --cwd "$PWD" --task example --goal "Fix the parser" --writable src tests
 orca-wf dispatch review --dev-task example --criteria "Check missing inputs"
+# Wait for the reviewer to settle.
+orca-wf finish example --json
 orca-wf status --full --json
 ```
 
-Wait for the developer before dispatching review. Use the returned review ID
-and the independent reviewer's actual verdict with review-result. A passing
-team review is checked against the worktree again at accept. Before rework,
+Wait for the developer before dispatching review. Before rework,
 settle every linked review or use `orca-wf stop <review-id>` to confirm its
 exit. A third rework request opens a human gate. Duo uses dsh and forbids
 nested delegation.
@@ -40,6 +40,39 @@ reason after reconciling it. This resumes tracking the task and preserves
 its lease until accepted or stopped. An unknown launch with no dispatch ID
 is retired by explicit unfreeze. Checkpoint refuses active or frozen work.
 
+## Finish a team review
+
+`orca-wf finish <dev-task> [--review-task id] [--auto-rework] [--note text] [--report-file path]`
+requires the latest active independent review. The reviewer must end its
+final assistant reply with a fenced block like this one.
+
+```ORCA_WF_REVIEW_JSON
+{"verdict":"fail","summary":"src/parser.ts:42 accepts an empty ID","checks":["npm test"],"violations":["Reject empty IDs"]}
+```
+
+Use exactly one of `pass`, `fail` or `blocked`. Supply a nonempty summary of
+up to 4000 characters. Optional `checks` and `violations` contain nonempty
+strings. A pass must omit violations or use an empty array.
+
+After `worker-show` confirms settlement without conflicting activity, `finish`
+reads assistant text via `worker-read`. Missing or invalid final blocks stop
+the command. If the transcript is unavailable, use `--report-file path` with
+a trusted UTF-8 copy of the reviewer's fenced reply outside the reviewed
+workspace. This replaces only the transcript read. Settlement, identity
+and baseline checks still apply.
+
+- A pass accepts the dev task and releases its lease after scope and
+  verification checks. The acceptance note defaults to the review summary.
+- A failure leaves the dev task active. Use `--auto-rework` on the initial
+  finish to send feedback and invalidate the review, or follow a recorded
+  failure with `orca-wf rework <dev-task> --feedback <text>`. Review again
+  after changes. The rework limit opens a human gate.
+- A blocked review leaves the dev task active even with `--auto-rework`.
+  Resolve the blocker and request a fresh review.
+
+For a manual workflow, record the actual verdict with `review-result` and
+run `accept` separately. A completed review cannot be consumed twice.
+
 ## Dispatch and verification
 
 Use `--goal-file path` in place of `--goal text` for UTF-8 instructions.
@@ -55,7 +88,7 @@ orca-wf sync --workspace "$PWD" --json
 Use `orca-wf sync` to reconcile active research and sub-research with Orca.
 `status` and `checkpoint` also reconcile automatically. Unreachable workers
 remain active. Dev, review and frozen tasks require explicit handling.
-`worker-show` and `worktree` queries time out after 10 seconds. All other
+`worker-show`, `worker-read` and `worktree` queries time out after 10 seconds. All other
 Orca calls, including worker startup, default to 60 seconds. Set
 `ORCA_CLI_TIMEOUT_MS` to a positive integer in milliseconds to override both.
 

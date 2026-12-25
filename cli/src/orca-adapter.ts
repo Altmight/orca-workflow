@@ -6,7 +6,7 @@ export type Adapter = (args: string[], cwd: string) => Record<string, any>
 export function orcaTimeoutMs(args: string[]) {
   const limit = Number(process.env.ORCA_CLI_TIMEOUT_MS)
   if (Number.isSafeInteger(limit) && limit > 0) return limit
-  return args[0] === 'worker-show' || args[0] === 'worktree' ? 10000 : 60000
+  return ['worker-show','worker-read','worktree'].includes(args[0]) ? 10000 : 60000
 }
 
 export const orca: Adapter = (args, cwd) => {
@@ -70,12 +70,15 @@ function evidence(report: Report) {
   const released = settled && records.some(r => r.terminalState === 'released')
   const live = records.filter(r => Object.hasOwn(r,'liveness')).map(r => r.liveness?.verdict ?? r.liveness)
   const active = ['live','active','running','ready','input_accepted','starting','working','busy','pending','waiting','queued']
-  const conflict = invalid || live.some(v => v !== 'exited') || records.some(r =>
-    [r.status,r.state,r.stage,r.terminalState,r.verdict,r.activity].some(value => active.includes(value)))
+  // Nested liveness.verdict values are already accounted for in live.
+  const activeWorker = records.some(r =>
+    [r.status,r.state,r.stage,r.terminalState,r.activity].some(value => active.includes(value)) ||
+    (active.includes(r.verdict) && !records.some(parent => parent.liveness === r)))
+  const conflict = invalid || activeWorker || live.some(v => v !== 'exited')
   const exited = released || live.includes('exited') || records.some(r => r.observation?.status === 'exited')
   const reclaimable = live.includes('live') || records.some(r => r.terminalState === 'reclaimable')
   const canRelease = reclaimable && (records.some(r => r.stage === 'settled') || (state && state !== 'released'))
-  return {records, invalid, conflict, exited, settled, state, canRelease:Boolean(canRelease)}
+  return {records, invalid, conflict, activeWorker, live, exited, settled, state, canRelease:Boolean(canRelease)}
 }
 
 export function requireRelease(report: Report) {
@@ -103,6 +106,19 @@ export function isSettledReclaimable(stop: Report, show: Report) {
 export function settledState(show: Report): string | undefined {
   const current = evidence(show)
   if (!current.invalid && (current.settled || exitConfirmed(show,show))) return current.state ?? 'settled'
+}
+
+export function reviewSettled(show: Report): boolean {
+  const current = evidence(show)
+  if (current.invalid || current.activeWorker) return false
+  if (current.records.some(r => r.state === 'unsettled' || r.stage === 'unsettled')) return false
+  if (!current.settled) return current.exited && !current.conflict
+  if (!current.conflict) return true
+  // Orca keeps the terminal live briefly after worker_done. Only a settled,
+  // reclaimable terminal permits reading the verdict before confirmed exit.
+  return current.records.some(r => r.stage === 'settled') &&
+    current.records.some(r => r.terminalState === 'reclaimable') &&
+    current.live.every(value => value === 'live' || value === 'exited')
 }
 
 export function selectorPath(selector: string) {

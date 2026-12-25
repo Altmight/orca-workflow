@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execute } from '../src/commands.ts'
+import { extractReviewVerdict, parseReviewVerdict, readReviewPages } from '../src/finish.ts'
 import { assertWritableScope, baseline, gitRoot, changedPathsSinceDev } from '../src/workspace.ts'
 import { checkCodexPreflight, checkDshPreflight } from '../src/preflight.ts'
 import { runtimePaths, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
@@ -934,10 +935,348 @@ test('legacy non-Git tasks omit unavailable history, legacy Git tasks check dirt
   assert.throws(()=>assertWritableScope(legacy),/outside --writable scope: outside/)
 })
 
+const fence = (value: unknown) => '```ORCA_WF_REVIEW_JSON\n' + JSON.stringify(value) + '\n```'
+const pass = fence({verdict:'pass',summary:'src/a:1 checked',checks:['unit tests']})
+const fail = fence({verdict:'fail',summary:'src/a:2 unsafe',checks:['lint'],violations:['missing guard']})
+const assistant = (text: string) => ({role:'assistant',blocks:[{type:'text',text}]})
+
+test('review parser validates the final fence, trims strings and rejects contradictions',() => {
+  assert.equal(parseReviewVerdict('pass'),undefined)
+  assert.deepEqual(parseReviewVerdict(pass),{verdict:'pass',summary:'src/a:1 checked',checks:['unit tests'],violations:[]})
+  assert.deepEqual(parseReviewVerdict(pass + '\n' + fail.replaceAll('\n','\r\n')),
+    {verdict:'fail',summary:'src/a:2 unsafe',checks:['lint'],violations:['missing guard']})
+  assert.deepEqual(parseReviewVerdict(fence({verdict:'blocked',summary:'  waiting  '})),
+    {verdict:'blocked',summary:'waiting',checks:[],violations:[]})
+  const valid = {verdict:'pass',summary:'ok'}
+  for (const invalid of [null,[],42,{...valid,verdict:'PASS'},{...valid,verdict:'pass|fail|blocked'},
+    {...valid,summary:1},{...valid,summary:'  '},{...valid,summary:'x'.repeat(4001)},
+    ...[null,'ok',{},[2],[' ']].flatMap(bad => [{...valid,checks:bad},{...valid,violations:bad}])]) {
+    assert.throws(() => parseReviewVerdict(pass + '\n' + fence(invalid)),/Invalid review/)
+  }
+  assert.throws(() => parseReviewVerdict(pass + '\n' + fence({...valid,violations:['bug']})),
+    /Contradictory review verdict: pass with non-empty violations/)
+  assert.throws(() => parseReviewVerdict(pass + '\n```ORCA_WF_REVIEW_JSON\n{\n```'),/Invalid JSON/)
+})
+
+test('review extraction trusts only assistant text and never falls back beyond malformed output',() => {
+  const fake = [{role:'user',text:pass},{role:'system',content:pass},{role:'tool',text:pass},
+    {role:'assistant',type:'tool-result',text:pass},{role:'assistant',type:'tool-call',content:pass},
+    {...assistant(pass),blocks:[{type:'tool-call',text:pass},{type:'tool-result',text:pass}]}]
+  assert.throws(() => extractReviewVerdict([{messages:fake}]),/Missing ORCA_WF_REVIEW_JSON block in review output/)
+  const earlier = {transcript:{messages:[assistant(pass)]}}
+  const latest = {messages:[{role:'assistant',blocks:[...assistant(pass).blocks,...assistant(fail).blocks]},...fake]}
+  assert.equal(extractReviewVerdict([earlier,latest]).verdict,'fail')
+  for (const field of ['text','content']) {
+    const extract = (text:string) => extractReviewVerdict([earlier,{messages:[{role:'assistant',[field]:text}]}])
+    assert.equal(extract(fail).verdict,'fail')
+    assert.throws(() => extract('```ORCA_WF_REVIEW_JSON\nbad\n```'),/Invalid JSON/)
+    assert.throws(() => extract(fence({verdict:'pass'})),/summary/)
+    assert.throws(() => extract('```ORCA_WF_REVIEW_JSON\nunfinished'),/Malformed/)
+  }
+})
+
+test('worker-read follows cursors across transcript and message pages with bounded termination',t => {
+  const {dev,review,mode,calls} = setup(t)
+  mode('team')
+  dev()
+  const r = review()
+  const spec = flag(calls.at(-1)!,'--spec')!
+  assert.match(spec,/```ORCA_WF_REVIEW_JSON\n.*"pass\|fail\|blocked"/)
+  assert.throws(() => parseReviewVerdict(spec),/Invalid review verdict/)
+  const base = ['worker-read','--dispatch',r.dispatchId,'--source','auto','--limit','50']
+  let n = 0
+  const pages = readReviewPages((args,cwd) => {
+    assert.equal(cwd,r.cwd)
+    assert.deepEqual(args,n ? [...base,'--cursor','next'] : base)
+    if (n++ === 0) return {transcript:{messages:[assistant(pass)]},cursor:'next'}
+    return {messages:[assistant(fail)],cursor:'next'}
+  },r)
+  assert.equal(n,2)
+  assert.equal(extractReviewVerdict(pages).verdict,'fail')
+  assert.equal(readReviewPages(() => ({messages:[],cursor:'next'}),r).length,1)
+  assert.equal(readReviewPages(() => ({messages:[assistant(pass)]}),r).length,1)
+  assert.equal(readReviewPages(() => ({messages:[assistant(pass)],cursor:String(n++)}),r).length,20)
+})
+
+function finishFixture(t: TestContext, text = pass) {
+  const f = setup(t)
+  f.mode('team')
+  const dev = f.dev()
+  const review = f.review()
+  const call: Adapter = (args,cwd) => {
+    if (['worker-show','worker-read'].includes(args[0])) {
+      assert.equal(existsSync(runtimePaths().state + '.lock'),false)
+      assert.equal(flag(args,'--dispatch'),review.dispatchId)
+      assert.equal(cwd,review.cwd)
+    }
+    if (args[0] === 'worker-read') {
+      f.calls.push(args)
+      return {transcript:{messages:[assistant(text)]}}
+    }
+    return f.adapter(args,cwd)
+  }
+  const finish = (...options:string[]) => execute(['finish',dev.id,...options],call) as any
+  return {...f,dev,review,finish,call}
+}
+
+test('finish reads an idle settled review before Orca releases its live terminal',t => {
+  const {mock,finish,calls} = finishFixture(t)
+  const settled = {state:'succeeded',stage:'settled',liveness:'live',activity:'idle',terminalState:'reclaimable'}
+  assert.equal(exitConfirmed({},settled),false)
+  assert.equal(exitConfirmed({}, {...settled,observation:{status:'exited'}}),false)
+  for (const signal of [
+    {activity:'working'}, {terminalState:'active'}, {stage:'input_accepted'}, {state:'running'},
+    {worker:{activity:'busy'}}, {liveness:'unknown'}
+  ]) {
+    mock.showReport = {...settled,...signal}
+    assert.throws(() => finish(),/not settled yet/,JSON.stringify(signal))
+  }
+  assert.ok(!calls.some(args => args[0] === 'worker-read'))
+  mock.showReport = settled
+  assert.equal(finish().action,'accepted')
+  assert.ok(!calls.some(args => args[0] === 'worker-release'))
+})
+
+for (const field of ['state','stage']) {
+  test('finish rejects contradictory ' + field + '=unsettled before worker-read',t => {
+    const {mock,finish,calls,state,review} = finishFixture(t)
+    const conflict = {[field]:'unsettled'}
+    for (const report of [
+      {state:'succeeded',stage:'settled',liveness:'exited',...conflict},
+      {stage:'settled',terminalState:'reclaimable',activity:'idle',liveness:'live',worker:{dispatch:conflict}}
+    ]) {
+      mock.showReport = report
+      assert.throws(() => finish(),/not settled yet/)
+    }
+    assert.ok(!calls.some(args => args[0] === 'worker-read'))
+    assert.equal(state().tasks[review.id].status,'active')
+    assert.equal(state().tasks.dev.status,'active')
+  })
+}
+
+test('finish requires settled, non-conflicting worker-show evidence even with a report file',t => {
+  const {mock,finish,state,review,root,calls} = finishFixture(t)
+  const file = join(root,'review.md')
+  writeFileSync(file,pass)
+  for (const report of [{},{state:'running'},{stage:'settled',liveness:'live'},
+    {state:'succeeded',activity:'working'},{state:'succeeded',ok:false}]) {
+    mock.showReport = report
+    assert.throws(() => finish('--report-file',file),new RegExp('Review worker ' + review.id + ' is not settled yet'))
+  }
+  assert.throws(() => execute(['finish','dev'],() => {throw Error('offline')}),/not settled yet/)
+  mock.showReport = {stage:'settled',terminalState:'released'}
+  writeFileSync(file,'no verdict')
+  assert.throws(() => finish('--report-file',file),/Missing ORCA_WF_REVIEW_JSON/)
+  assert.equal(state().tasks[review.id].status,'active')
+  writeFileSync(file,'\uFEFF' + pass)
+  assert.equal(finish('--report-file',file,'--review-task',review.id,'--note','approved').action,'accepted')
+  assert.equal(state().tasks.dev.note,'approved')
+  assert.ok(!calls.some(args => args[0] === 'worker-read'))
+})
+
+test('finish revalidates the latest active pair after off-lock worker reads',t => {
+  const {call,run,state,review} = finishFixture(t)
+  const next = () => run('dispatch','review','--dev-task','dev') as Task
+  assert.throws(() => execute(['finish','dev'],(args,cwd) => {
+    if (args[0] === 'worker-read') next()
+    return call(args,cwd)
+  }),/stale independent review/)
+  assert.throws(() => run('finish','dev','--review-task',review.id),/stale independent review/)
+  assert.throws(() => run('finish',review.id),/Expected active dev/)
+  assert.equal(state().tasks.dev.status,'active')
+  assert.equal(state().tasks[review.id].status,'active')
+  run('stop',state().tasks.dev.latestReview!)
+  assert.throws(() => run('finish','dev'),/settled or stale/)
+})
+
+test('finish records review evidence, accepts and releases only the passing developer',t => {
+  const {finish,state,review,cwd} = finishFixture(t)
+  assert.equal(state().locks[cwd],'dev')
+  const outcome = finish('--auto-rework')
+  assert.equal(outcome.action,'accepted')
+  assert.equal(outcome.reviewTask,review.id)
+  assert.equal(outcome.status,'accepted')
+  const {tasks,locks,audit} = state()
+  assert.equal(tasks.dev.note,'src/a:1 checked')
+  assert.equal(tasks.dev.status,'accepted')
+  assert.equal(tasks[review.id].status,'completed')
+  assert.equal(tasks[review.id].verdict,'pass')
+  assert.deepEqual(tasks[review.id].checks,['unit tests'])
+  assert.deepEqual(tasks[review.id].violations,[])
+  assert.deepEqual(locks,{})
+  assert.equal(audit.at(-1)?.action,'finish-accept')
+  assert.equal(audit.at(-1)?.reason,outcome.summary)
+  assert.throws(() => finish(),/Expected active dev/)
+})
+
+test('finish persists review staleness on workspace drift and retains the path lease',t => {
+  const {cwd,finish,review,state} = finishFixture(t)
+  writeFileSync(join(cwd,'src'),'changed')
+  assert.throws(() => finish(),/Workspace drift: review is stale/)
+  assert.equal(state().tasks[review.id].status,'stale')
+  assert.equal(state().tasks.dev.status,'active')
+  assert.equal(state().locks[cwd],'dev')
+})
+
+test('finish persists drift even when an unauthorized edit also fails verification preflight',t => {
+  const {mode,dev,review,root,cwd,run,state} = setup(t)
+  mode('team')
+  dev('dev','--verify-cmd','echo checked')
+  const r = review()
+  writeFileSync(join(cwd,'outside'),'changed')
+  const file = join(root,'review.md')
+  writeFileSync(file,pass)
+  assert.throws(() => run('finish','dev','--report-file',file),/Workspace drift: review is stale/)
+  assert.equal(state().tasks[r.id].status,'stale')
+  assert.equal(state().tasks.dev.status,'active')
+})
+
+test('finish rechecks writable scope on the reviewed baseline',t => {
+  const {cwd,root,state,mode,dev,review,run} = setup(t)
+  mode('team')
+  dev()
+  writeFileSync(join(cwd,'src'),'change')
+  review()
+  const file = join(root,'review.md')
+  writeFileSync(file,pass)
+  const finish = () => run('finish','dev','--report-file',file)
+  const data = state()
+  data.tasks.dev.writable = ['other']
+  writeFileSync(runtimePaths().state,JSON.stringify(data))
+  assert.throws(() => finish(),/outside --writable scope: src/)
+  assert.equal(state().tasks.dev.status,'active')
+})
+
+for (const exit of [0,9]) {
+  test('finish binds off-lock verification to the review baseline with exit ' + exit,t => {
+    const {cwd,root,mode,state,dev,review,run} = setup(t)
+    mode('team')
+    writeFileSync(join(cwd,'verify.cjs'),[
+      "const fs = require('node:fs')",
+      "if (fs.existsSync(process.env.ORCA_WF_HOME + '/state.json.lock')) process.exit(2)",
+      "fs.appendFileSync('../runs','x')",
+      "if (fs.existsSync('../retry')) process.exit(" + exit + ")"
+    ].join('\n'))
+    dev('dev','--verify-cmd','"' + process.execPath + '" verify.cjs')
+    const r = review()
+    const data = state()
+    delete data.tasks.dev.verifyResult // Simulate a review without a cached verification.
+    writeFileSync(runtimePaths().state,JSON.stringify(data))
+    const file = join(root,'review.md')
+    writeFileSync(file,pass)
+    writeFileSync(join(root,'retry'),'')
+    const finish = () => run('finish','dev','--report-file',file)
+    if (exit) assert.throws(finish,/Verification failed \(exit 9\)/)
+    else finish()
+    const {tasks,locks} = state()
+    assert.equal(tasks.dev.status,exit ? 'active' : 'accepted')
+    assert.equal(tasks.dev.verifyResult?.ok,!exit)
+    assert.equal(tasks.dev.verifyResult?.baselineSha,r.baseline!.sha256)
+    assert.equal(locks[cwd],exit ? 'dev' : undefined)
+    assert.equal(readFileSync(join(root,'runs'),'utf8'),'xx')
+  })
+}
+
+test('finish records fail without requesting rework by default',t => {
+  const {finish,state,review,calls} = finishFixture(t,fail)
+  const result = finish()
+  assert.equal(result.action,'review-failed')
+  assert.equal(result.reworkRemaining,2)
+  assert.equal(state().tasks.dev.status,'active')
+  assert.equal(state().tasks[review.id].status,'completed')
+  assert.equal(state().tasks[review.id].verdict,'fail')
+  assert.deepEqual(state().tasks[review.id].violations,['missing guard'])
+  assert.equal(state().audit.at(-1)?.action,'finish-fail')
+  assert.ok(!calls.some(args => args[0] === 'send'))
+  assert.throws(() => finish('--auto-rework'),/settled or stale/)
+})
+
+test('finish auto-rework sends evidence to the developer and invalidates the failed review',t => {
+  const {dev,review,finish,state,calls} = finishFixture(t,fail)
+  const result = finish('--auto-rework')
+  assert.equal(result.action,'rework-dispatched')
+  assert.equal(result.verdict,'fail')
+  assert.equal(result.reworkUsed,1)
+  assert.equal(result.reworkRemaining,1)
+  assert.equal(state().tasks.dev.reworkUsed,1)
+  assert.equal(state().tasks[review.id].status,'stale')
+  assert.equal(state().tasks[review.id].verdict,undefined)
+  assert.equal(state().audit.at(-1)?.action,'finish-rework')
+  const send = calls.at(-1)!
+  assert.equal(flag(send,'--to'),'dispatch:' + dev.dispatchId)
+  assert.equal(flag(send,'--type'),'handoff')
+  assert.equal(flag(send,'--body'),'src/a:2 unsafe\n- missing guard')
+})
+
+test('finish at the rework limit persists both the gate and failed review',t => {
+  const {mode,dev,run,review,state,calls,root} = setup(t)
+  mode('team')
+  dev()
+  for (let i = 0; i < 2; i++) run('rework','dev','--feedback','again')
+  const r = review()
+  const file = join(root,'review.md')
+  writeFileSync(file,fail)
+  assert.throws(() => run('finish','dev','--auto-rework','--report-file',file),/Rework limit reached. Human gate gate-42/)
+  assert.equal(state().tasks.dev.gateId,'gate-42')
+  assert.equal(state().tasks.dev.reworkUsed,2)
+  assert.equal(state().tasks[r.id].status,'completed')
+  assert.equal(state().tasks[r.id].verdict,'fail')
+  assert.throws(() => run('rework','dev','--feedback','retry'),/gate-42/)
+  assert.equal(calls.filter(args => args[0] === 'gate-create').length,1)
+})
+
+test('finish never accepts or reworks a blocked verdict',t => {
+  const {finish,state,review,calls} = finishFixture(t,fence({verdict:'blocked',summary:'missing test data'}))
+  assert.equal(finish('--auto-rework').action,'blocked')
+  assert.equal(state().tasks.dev.status,'active')
+  assert.equal(state().tasks.dev.reworkUsed,0)
+  assert.equal(state().tasks[review.id].verdict,'blocked')
+  assert.equal(state().audit.at(-1)?.action,'finish-blocked')
+  assert.ok(!calls.some(args => ['send','gate-create'].includes(args[0])))
+})
+
+test('finish refuses a workspace frozen during the transcript read',t => {
+  const {call,run,mock,cwd,state,review} = finishFixture(t)
+  assert.throws(() => execute(['finish','dev'],(args,dir) => {
+    if (args[0] === 'worker-read') {
+      mock.liveness = 'live'
+      assert.throws(() => run('stop','dev'),/FROZEN/)
+    }
+    return call(args,dir)
+  }),/FROZEN workspace/)
+  assert.equal(state().locks[cwd],'dev')
+  assert.equal(state().tasks[review.id].status,'active')
+  assert.throws(() => run('finish','dev'),/FROZEN workspace/)
+})
+
+test('finish CLI prints the action as text or a single JSON result',t => {
+  const {cwd,mode,dev,review,bin} = setup(t)
+  mode('team')
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(cwd,'orchestration'),[
+    "const op = process.argv[2]",
+    "if (op === 'worker-show') console.log(JSON.stringify({state:'succeeded'}))",
+    "else if (op === 'worker-read') console.log(JSON.stringify(" + JSON.stringify({messages:[assistant(fail)]}) + "))",
+    "else process.exit(1)"
+  ].join('\n'))
+  dev()
+  const first = review()
+  const plain = spawnSync(process.execPath,[resolve(import.meta.dirname,'../bin/orca-wf.mjs'),'finish','dev'],{cwd,encoding:'utf8'})
+  assert.equal(plain.status,0,plain.stderr)
+  assert.equal(plain.stdout.trim(),'dev review-failed (' + first.id + ') src/a:2 unsafe')
+  const second = review()
+  const json = bin('finish','dev')
+  assert.equal(json.status,0,json.stdout)
+  const result = JSON.parse(json.stdout)
+  assert.equal(result.reviewTask,second.id)
+  assert.equal(result.action,'review-failed')
+  assert.deepEqual(result.violations,['missing guard'])
+})
+
 test('Orca limits fast queries to 10s and allows 60s for lifecycle commands unless overridden',t => {
   setup(t)
   delete process.env.ORCA_CLI_TIMEOUT_MS
-  const reads = ['worker-show','worktree']
+  const reads = ['worker-show','worker-read','worktree']
   const lifecycle = ['worker-start','worker-stop','worker-release','send','gate-create']
   for (const op of reads) assert.equal(orcaTimeoutMs([op]),10000,op)
   for (const op of lifecycle) assert.equal(orcaTimeoutMs([op]),60000,op)

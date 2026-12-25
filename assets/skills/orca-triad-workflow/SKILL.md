@@ -16,15 +16,19 @@ local. Assign unique task IDs and disjoint ownership. For example, in a POSIX sh
 
 ```sh
 orca-wf dispatch research --cwd "$PWD" --task facts --goal "Locate parser tests"
-orca-wf dispatch dev --cwd "$PWD" --task parser --goal "Fix parser" --writable src tests --delegation auto
+orca-wf sync --workspace "$PWD"
+orca-wf dispatch dev --cwd "$PWD" --task parser --goal-file goal.md --writable src tests --verify-cmd "npm test"
 # Wait for completion and inspect the diff before starting fresh Codex review.
 orca-wf dispatch review --dev-task parser --criteria "Check bounds and regressions"
-orca-wf review-result --dev-task parser --review-task "$review" --verdict "$verdict" --summary "$evidence"
+# Wait for review settlement.
+orca-wf finish parser --json
 ```
 
-Use returned IDs and actual pass/fail/blocked evidence. Accept a fresh pass
-with `orca-wf accept parser`. For failure use `orca-wf rework parser --feedback <text>`,
-then review again. After two reworks per revision defer to the Orca gate.
+Use `orca-wf sync` for research. Supply UTF-8 goals and trusted verification commands.
+`orca-wf finish <dev-task> [--auto-rework]` accepts a verified fresh pass.
+On failure, opt into automatic feedback or run `orca-wf rework <id> --feedback <text>`.
+Review again after changes. Resolve blocked reviews manually.
+After two reworks per revision defer to the Orca gate.
 On stop use `orca-wf stop <id>`. Unverifiable exit freezes ownership. Reconcile
 with `orca orchestration worker-list` before unfreezing. Once settled use
 `orca-wf checkpoint --cwd <abs> --summary <state> --next <checks>`.
@@ -45,8 +49,13 @@ Dev edits only assigned paths. In team, auto permits useful research and
 required mandates it. Run `orca-wf dispatch sub-research --parent-task <id> --goal <question>`
 using the active dev task ID. Verify returned evidence. Report blockers if
 required research fails. Never delegate in review, duo or forbidden mode.
-A fresh review is READ-ONLY. Inspect the actual changes and return verdict,
-file:line evidence, checks and remaining risk.
+A fresh review is READ-ONLY. Inspect the changes and report remaining risk.
+End the final assistant reply with this fenced block. Choose one verdict,
+include file:line evidence and checks, and omit violations when empty.
+
+```ORCA_WF_REVIEW_JSON
+{"verdict":"pass|fail|blocked","summary":"<evidence>","checks":["<check>"],"violations":["<defect>"]}
+```
 
 ## DSH
 

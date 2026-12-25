@@ -434,6 +434,23 @@ for (const manager of ['pnpm','npm']) test('doctor detects partial hooks and rep
   assert.ok(installs[1].includes('dsh-hooks-claude-code@'+(version[1] || '2.3.4')))
 })
 
+test('doctor flags even disabled dsh-baton MCP entries without modifying the config',t => {
+  const {put,path,read,run} = fixture(t)
+  put('dsh/install.json','{"version":"7.8.9"}')
+  const file = 'agy/mcp_config.json'
+  const inspect = () => run('doctor').checks.find(c => c.name === 'idle dsh-baton mcp')
+  assert.equal(inspect().ok,true)
+  const config = '{"mcpServers":{"dsh-baton":{"disabled":true}}}'
+  put(file,config)
+  const issue = inspect()
+  assert.equal(issue.ok,false)
+  assert.equal(issue.path,path(file))
+  assert.match(issue.detail,/disabled:true/)
+  assert.equal(read(file),config)
+  put(file,'{"mcpServers":{"other":{}}}')
+  assert.equal(inspect().ok,true)
+})
+
 test('doctor statically reports missing hosts and route credentials without exposing values',t => {
   const {put,run} = fixture(t)
   put('dsh/install.json','{"version":"7.8.9"}')

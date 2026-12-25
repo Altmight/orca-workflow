@@ -9,8 +9,9 @@ try {
   else {
     const result = execute(args)
     if (json || args.includes('--full')) console.log(JSON.stringify(result, null, json ? 0 : 2))
+    else if (result.text) console.log(result.text)
     else if (result.id) console.log([result.id, result.role, result.status, result.verdict, result.dispatchId].filter(Boolean).join(' '))
-    else console.log(result.text ?? result.file ?? result.mode)
+    else console.log(result.file ?? result.mode)
   }
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error)

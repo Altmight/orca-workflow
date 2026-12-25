@@ -3,16 +3,21 @@ import { botName, isMode, resolveMode, type Bot } from '../../plugin/src/policy.
 import { atomicWrite, loadConfig, locked, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
 import { parse } from './arguments.ts'
 import { dispatch } from './dispatch.ts'
+import { readSettledVerdict } from './finish.ts'
 import { exitConfirmed, isSettledReclaimable, orca, requireRelease, settledState, type Adapter } from './orca-adapter.ts'
 import { enforceGates, prepareVerification } from './verification.ts'
 import { checkFrozen, freeze, inWorkspace, release, task, transaction, type State, type Task } from './state.ts'
 import { baseline, directory, type Baseline } from './workspace.ts'
 
-function verifyReview(dev: Task, review: Task, checked?: Baseline) {
+function assertIndependentReview(dev: Task, review: Task) {
   if (review.role !== 'review' || review.parent !== dev.id || dev.latestReview !== review.id ||
       review.agent !== 'codex' || review.dispatchId === dev.dispatchId || review.orcaTaskId === dev.orcaTaskId ||
       review.cwd !== dev.cwd || review.worktree !== dev.worktree ||
       review.status === 'stale' || review.status === 'stopped') throw new Error('Missing or stale independent review')
+}
+
+function verifyReview(dev: Task, review: Task, checked?: Baseline) {
+  assertIndependentReview(dev,review)
   let current
   try { current = checked ?? baseline(dev.cwd) }
   catch (error) {
@@ -86,6 +91,96 @@ function summary(tasks: Task[], mode: string) {
   return {mode, active:active.length, pendingReviews:pending, reworkRemaining:remaining, frozen, text}
 }
 
+function dispatchRework(state: State, t: Task, review: Task | undefined, call: Adapter, feedback: string, criteria?: string) {
+  const running = Object.values(state.tasks).find(child =>
+    child.role === 'review' && child.status === 'active' &&
+    (child.parent === t.id || t.children.includes(child.id) || child.id === t.latestReview))
+  if (running) {
+    throw new Error('Active review ' + running.id + '. Wait for its result or run orca-wf stop ' +
+      running.id + ' before rework.')
+  }
+  if (t.reworkUsed >= t.maxRework) {
+    if (!t.gateId) {
+      const result = call(['gate-create','--task',t.orcaTaskId,'--question',
+        'Rework limit reached for ' + t.id + '. Decide next revision: ' + feedback],t.cwd)
+      const id = result.gateId ?? result.gate?.id ?? result.gate?.gateId ?? result.id
+      if (!id) throw new Error('Gate created without an ID')
+      t.gateId = id
+    }
+    throw new Error('Rework limit reached. Human gate ' + t.gateId)
+  }
+  call(['send','--to','dispatch:' + t.dispatchId,'--type','handoff','--subject','Rework ' + t.id,
+    '--body',feedback + (criteria ? '\nCriteria: ' + criteria : '')],t.cwd)
+  t.reworkUsed++
+  if (review?.status === 'completed') {
+    review.status = 'stale'
+    delete review.verdict
+  }
+}
+
+function finishPair(state: State, id: string, reviewId?: string) {
+  const dev = task(state,id)
+  checkFrozen(state,dev.workspace,dev.cwd)
+  if (dev.status !== 'active' || dev.role !== 'dev') throw new Error('Expected active dev task')
+  const latest = reviewId || dev.latestReview
+  if (!latest) throw new Error('Missing or stale independent review')
+  const review = task(state,latest)
+  if (review.status !== 'active') throw new Error('Review already settled or stale')
+  assertIndependentReview(dev,review)
+  return {dev,review}
+}
+
+function finish(id: string, options: Record<string,string>, call: Adapter) {
+  const snapshot = transaction(state => finishPair(state,id,options['review-task']))
+  const parsed = readSettledVerdict(call,snapshot.review,options['report-file'])
+  function currentPair(state: State) {
+    const {dev,review} = finishPair(state,id,snapshot.review.id)
+    if (dev.dispatchId !== snapshot.dev.dispatchId || review.dispatchId !== snapshot.review.dispatchId) {
+      throw new Error('Dispatch changed during finish')
+    }
+    verifyReview(dev,review)
+    return {dev,review}
+  }
+  let pending: ReturnType<typeof prepareVerification>
+  if (parsed.verdict === 'pass') {
+    try { pending = prepareVerification(id) }
+    catch (error) {
+      // An out-of-scope edit can fail verification preflight before the final transaction.
+      // Still persist staleness if the reviewed workspace has changed.
+      transaction(currentPair)
+      throw error
+    }
+  }
+
+  return transaction(state => {
+    const {dev,review} = currentPair(state)
+    Object.assign(review,parsed)
+    review.status = 'completed'
+
+    const result = (action: string, audit: string) => {
+      state.audit.push({task:id,at:new Date().toISOString(),action:audit,reason:parsed.summary.slice(0,200)})
+      return {id,role:dev.role,status:dev.status,action,reviewTask:review.id,...parsed,
+        text:id + ' ' + action + ' (' + review.id + ') ' + parsed.summary}
+    }
+    if (parsed.verdict === 'pass') {
+      // Bind acceptance to the exact snapshot used for scope and verification.
+      verifyReview(dev,review,enforceGates(dev,pending))
+      dev.status = 'accepted'
+      dev.note = options.note || parsed.summary
+      release(state,dev)
+      return result('accepted','finish-accept')
+    }
+    if (parsed.verdict === 'blocked') return result('blocked','finish-blocked')
+
+    if (options['auto-rework']) {
+      const feedback = [parsed.summary,...parsed.violations.map(item => '- ' + item)].join('\n')
+      dispatchRework(state,dev,review,call,feedback)
+    }
+    const outcome = options['auto-rework'] ? result('rework-dispatched','finish-rework') : result('review-failed','finish-fail')
+    return {...outcome,reworkUsed:dev.reworkUsed,reworkRemaining:dev.maxRework - dev.reworkUsed}
+  })
+}
+
 export function execute(argv: string[], call: Adapter = orca) {
   const input = parse(argv)
   const {positionals:[command, arg, value], options:o, required} = input
@@ -121,6 +216,7 @@ export function execute(argv: string[], call: Adapter = orca) {
     if (arg && arg !== 'show') throw new Error('Expected mode show or set')
     return {workspace,bot,mode:bot ? resolveMode(config,workspace,bot) : modeFor(workspace)}
   }
+  if (command === 'finish') return finish(arg,o,call)
   const gateId = command === 'accept' ? arg :
     command === 'dispatch' && arg === 'review' ? required('dev-task') : undefined
   const pending = gateId ? prepareVerification(gateId) : undefined
@@ -189,30 +285,7 @@ export function execute(argv: string[], call: Adapter = orca) {
     }
     if (command !== 'rework') throw new Error('Cannot stop inactive task')
     const feedback = required('feedback')
-    const running = Object.values(state.tasks).find(child =>
-      child.role === 'review' && child.status === 'active' &&
-      (child.parent === t.id || t.children.includes(child.id) || child.id === t.latestReview))
-    if (running) {
-      throw new Error('Active review ' + running.id + '. Wait for its result or run orca-wf stop ' +
-        running.id + ' before rework.')
-    }
-    if (t.reworkUsed >= t.maxRework) {
-      if (!t.gateId) {
-        const result = call(['gate-create','--task',t.orcaTaskId,'--question',
-          'Rework limit reached for ' + t.id + '. Decide next revision: ' + feedback],t.cwd)
-        const id = result.gateId ?? result.gate?.id ?? result.gate?.gateId ?? result.id
-        if (!id) throw new Error('Gate created without an ID')
-        t.gateId = id
-      }
-      throw new Error('Rework limit reached. Human gate ' + t.gateId)
-    }
-    call(['send','--to','dispatch:' + t.dispatchId,'--type','handoff','--subject','Rework ' + t.id,
-      '--body',feedback + (o.criteria ? '\nCriteria: ' + o.criteria : '')],t.cwd)
-    t.reworkUsed++
-    if (review?.status === 'completed') {
-      review.status = 'stale'
-      delete review.verdict
-    }
+    dispatchRework(state,t,review,call,feedback,o.criteria)
     return t
   })
 }

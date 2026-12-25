@@ -105,6 +105,11 @@ await main({fix:{type:'boolean'},'dsh-version':{type:'string'}}, async (flags,fi
     return {ok:!missing.length,missing}
   })
   check('dsh profiles',() => inspectProfiles(flags,fix,installed,check))
+  check('idle dsh-baton mcp',() => {
+    if (!Object.hasOwn(json(targets.mcp).mcpServers ?? {},'dsh-baton')) return {ok:true}
+    return {ok:false,path:targets.mcp,
+      detail:'dsh-baton MCP entry still present in mcp_config.json (AGY spawns it even when disabled:true); remove entry to stop idle Electron processes.'}
+  })
   check('codex host binary',() => checkCodexPreflight())
   check('dsh acp route',() => existsSync(join(dsh,'profiles','acp')) ? checkDshPreflight() :
     {skipped:true,detail:'No DSH ACP profile installed'})
