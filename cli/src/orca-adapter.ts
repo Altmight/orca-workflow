@@ -1,12 +1,27 @@
 import { spawnSync } from 'node:child_process'
+import { isAbsolute } from 'node:path'
 
 export type Adapter = (args: string[], cwd: string) => Record<string, any>
 
+export function orcaTimeoutMs(args: string[]) {
+  const limit = Number(process.env.ORCA_CLI_TIMEOUT_MS)
+  if (Number.isSafeInteger(limit) && limit > 0) return limit
+  return args[0] === 'worker-show' || args[0] === 'worktree' ? 10000 : 60000
+}
+
 export const orca: Adapter = (args, cwd) => {
   const command = args[0] === 'worktree' ? args : ['orchestration', ...args]
+  const timeout = orcaTimeoutMs(args)
+  let input: string | undefined
+  const spec = command.indexOf('--spec')
+  if (args[0] === 'worker-start' && spec >= 0 && command[spec+1].length > 7000) {
+    input = command[spec+1]
+    command.splice(spec,2,'--spec-file','-')
+  }
   const run = spawnSync(process.env.ORCA_CLI_COMMAND || 'orca',
     [...command, '--environment', 'local', '--json'],
-    {cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024})
+    {cwd, input, timeout, encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024})
+  if (run.error?.code === 'ETIMEDOUT') throw new Error('outcome_unknown: Orca timed out: ' + args[0])
   if (run.error) throw run.error
   let json
   try { json = JSON.parse(run.stdout) }
@@ -37,23 +52,63 @@ export function currentWorktree(call: Adapter): string[] {
   return [...selectors]
 }
 
-// Require worker-show to confirm exit even when worker-stop closed the terminal.
-export function exitConfirmed(stop: ReturnType<Adapter>, show: ReturnType<Adapter>) {
-  function verified(report: ReturnType<Adapter>, requireLiveness: boolean) {
-    let confirmed = false
-    const records = [report, report.worker, report.dispatch, report.worker?.dispatch, report.stop]
-    for (const record of records) {
-      for (const part of [record, record?.observation]) {
-        if (!part) continue
-        if (part.ok === false || part.error || Object.values(part).includes('stop_unknown')) return false
-        if (!Object.hasOwn(part,'liveness')) continue
-        if (part.liveness !== 'exited') return false
-        confirmed = true
-      }
+type Report = ReturnType<Adapter> | undefined
+
+function evidence(report: Report) {
+  const parts = new Set<ReturnType<Adapter>>()
+  if (report && typeof report === 'object') parts.add(report)
+  for (const part of parts) {
+    for (const key of ['worker','dispatch','stop','release','projection','observation','liveness','terminal']) {
+      if (part[key] && typeof part[key] === 'object') parts.add(part[key])
     }
-    return confirmed || !requireLiveness
   }
-  return verified(stop,false) && verified(show,true)
+  const records = [...parts]
+  const invalid = !records.length || records.some(r => r.ok === false || r.error ||
+    Object.values(r).some(v => v === 'stop_unknown' || v === 'release_unknown'))
+  const state = records.find(r => ['succeeded','stopped','failed','released'].includes(r.state))?.state
+  const settled = Boolean(state) || records.some(r => r.stage === 'settled')
+  const released = settled && records.some(r => r.terminalState === 'released')
+  const live = records.filter(r => Object.hasOwn(r,'liveness')).map(r => r.liveness?.verdict ?? r.liveness)
+  const active = ['live','active','running','ready','input_accepted','starting','working','busy','pending','waiting','queued']
+  const conflict = invalid || live.some(v => v !== 'exited') || records.some(r =>
+    [r.status,r.state,r.stage,r.terminalState,r.verdict,r.activity].some(value => active.includes(value)))
+  const exited = released || live.includes('exited') || records.some(r => r.observation?.status === 'exited')
+  const reclaimable = live.includes('live') || records.some(r => r.terminalState === 'reclaimable')
+  const canRelease = reclaimable && (records.some(r => r.stage === 'settled') || (state && state !== 'released'))
+  return {records, invalid, conflict, exited, settled, state, canRelease:Boolean(canRelease)}
+}
+
+export function requireRelease(report: Report) {
+  const {records,invalid} = evidence(report)
+  // A failed task can still be released successfully. Only release.state describes the release.
+  const failed = ['failed','error']
+  if (invalid || records.some(r => r.released === false || failed.includes(r.status) ||
+      failed.includes(r.release?.state) || (r.exitCode != null && r.exitCode !== 0))) {
+    throw new Error('worker-release failed or returned release_unknown')
+  }
+  return report
+}
+
+// Only fresh worker-show evidence can confirm an exit.
+export function exitConfirmed(stop: Report, show: Report) {
+  const current = evidence(show)
+  return !evidence(stop).conflict && !current.conflict && current.exited
+}
+
+export function isSettledReclaimable(stop: Report, show: Report) {
+  const current = evidence(show)
+  return stop?.alreadySettled === true || (!current.invalid && current.canRelease)
+}
+
+export function settledState(show: Report): string | undefined {
+  const current = evidence(show)
+  if (!current.invalid && (current.settled || exitConfirmed(show,show))) return current.state ?? 'settled'
+}
+
+export function selectorPath(selector: string) {
+  if (isAbsolute(selector)) return selector
+  const path = selector.startsWith('path:') ? selector.slice(5) : /^(?:id:)?[^:]+::(.+)$/.exec(selector)?.[1]
+  return path && isAbsolute(path) ? path : undefined
 }
 
 export function receipt(result: ReturnType<Adapter>) {
@@ -64,11 +119,12 @@ export function receipt(result: ReturnType<Adapter>) {
   const dispatchId = result.dispatchId ?? dispatch.dispatchId ?? dispatch.id ??
     (typeof dispatch === 'string' ? dispatch : undefined)
   const treeId = tree?.id ?? tree?.worktreeId ?? result.worktreeId ?? dispatch.worktreeId
+    ?? (typeof tree === 'string' && !tree.startsWith('path:') && !isAbsolute(tree) ? tree : undefined)
   if (!taskId || !dispatchId) throw new Error('Orca did not return task and dispatch IDs')
   return {
     taskId: String(taskId), dispatchId: String(dispatchId),
     path: tree?.path ?? result.worktreePath ?? dispatch.worktreePath ?? result.workspacePath ??
-      (typeof tree === 'string' ? tree.replace(/^path:/,'') : undefined),
+      (typeof tree === 'string' ? selectorPath(tree) : undefined),
     worktreeId: treeId ? String(treeId).replace(/^id:/,'') : undefined
   }
 }

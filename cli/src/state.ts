@@ -21,6 +21,10 @@ export type Task = {
   children: string[]
   latestReview?: string
   baseline?: Baseline
+  initialHead?: string
+  manifest?: Record<string, string>
+  verifyCmd?: string
+  verifyResult?: { ok: boolean; exitCode: number | null; baselineSha: string; at: string; summary: string }
   rev: number
   reworkUsed: number
   maxRework: number

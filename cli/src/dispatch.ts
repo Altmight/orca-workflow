@@ -1,25 +1,25 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { reviewHeader, type RuntimeConfig, type Mode } from '../../plugin/src/policy.ts'
 import type { parse } from './arguments.ts'
-import { type Adapter, currentWorktree, receipt } from './orca-adapter.ts'
+import { type Adapter, currentWorktree, orca, receipt, selectorPath } from './orca-adapter.ts'
+import { checkCodexPreflight, checkDshPreflight } from './preflight.ts'
+import { enforceGates, type prepareVerification } from './verification.ts'
 import { checkFrozen, freeze, task, type Task, type State } from './state.ts'
-import { baseline, directory, gitRoot, overlaps } from './workspace.ts'
+import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.ts'
 
 function sanitize(value: string) {
   return value.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0,60).replace(/^-+|-+$/g,'') || 'triad-' + randomUUID().slice(0,8)
 }
 
-function selectorPath(selector: string) {
-  if (isAbsolute(selector)) return selector
-  if (selector.startsWith('path:')) return selector.slice(5)
-  // Only worktree IDs encode a path. A name or branch containing "::" is opaque.
-  return /^(?:id:)?[^:]+::(.+)$/.exec(selector)?.[1]
+function createsWorktree(selector: string) {
+  return selector === 'new-child' || selector === 'new-top-level'
 }
 
 function preflightSelector(state: State, config: RuntimeConfig, selector: string, call: Adapter) {
-  if (selector === 'new-child' || selector === 'new-top-level') return
+  if (createsWorktree(selector)) return
   const frozen = Object.keys(state.frozen)
   let targets = [selector]
   if (selector === 'current') {
@@ -49,7 +49,7 @@ function preflightSelector(state: State, config: RuntimeConfig, selector: string
 }
 
 export function dispatch(state: State, input: ReturnType<typeof parse>, config: RuntimeConfig,
-  modeFor: (cwd: string) => Mode, call: Adapter) {
+  modeFor: (cwd: string) => Mode, call: Adapter, pending?: ReturnType<typeof prepareVerification>) {
   const {positionals, options: o, required, writable} = input
   const role = positionals[1]
   if (role !== 'dev' && role !== 'research' && role !== 'sub-research' && role !== 'review') {
@@ -82,6 +82,10 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
   const effort = o.effort ?? profile?.effort
   const item = parent?.item ?? o.item
   if (item && !/^\d+$/.test(item)) throw new Error('Invalid --item')
+  if (o['goal-file']) {
+    if (review) throw new Error('Use --criteria for review')
+    o.goal = readFileSync(o['goal-file'],'utf8').replace(/^\uFEFF/,'')
+  }
   const goal = review ? 'Independently review ' + parent!.id + '. Goal: ' + parent!.goal +
     '\nCriteria: ' + (o.criteria || 'Correctness, scope, tests and regressions.') : required('goal')
   const header = review ? reviewHeader : '[triad-wf role=' + role + ' delegation=' + delegation + (dev ? '' : ' READ-ONLY') + ']'
@@ -89,10 +93,14 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
     review ? 'Return pass, fail or blocked with concise evidence and file:line references.' :
       'Return a compact brief: outcome, evidence (file:line), checks, blockers. Omit raw logs.'].join('\n')
 
+  const explicitWorktree = !review && !sub && Boolean(o.worktree && o.worktree !== 'current')
   let selector = review ? parent!.worktree : sub ? 'current' : o.worktree || 'current'
   const root = gitRoot(cwd)
   if (root) checkFrozen(state,root)
   const requested = preflightSelector(state,config,selector,call)
+  if (dev && root && explicitWorktree && !createsWorktree(selector) && !requested) {
+    throw new Error('Cannot resolve --worktree before launch. Use path:<abs> or id:<repo>::<abs>.')
+  }
   if (selector === 'current' && requested) {
     if (requested !== cwd && requested !== root) {
       throw new Error('Coordinator worktree does not match --cwd. Use an explicit path selector.')
@@ -101,14 +109,15 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
     selector = 'path:' + requested
   }
   if (dev && root) {
+    const target = requested ?? root
     const busy = Object.values(state.tasks).some(t => t.role === 'dev' && t.status === 'active' &&
-      (overlaps(root,t.workspace) || overlaps(root,t.cwd) || (requested && overlaps(requested,t.cwd))))
-    if (busy || o.isolate || o['high-risk'] || o['from-bot']) selector = 'new-child'
+      (overlaps(target,t.workspace) || overlaps(target,t.cwd)))
+    if (busy || o.isolate || o['high-risk'] || (o['from-bot'] && !explicitWorktree)) selector = 'new-child'
   }
   if (dev && !root && Object.keys(state.locks).some(path => overlaps(path,cwd))) {
     throw new Error('Exclusive path write lock already held')
   }
-  const creating = ['new-child','new-top-level'].includes(selector)
+  const creating = createsWorktree(selector)
   if (dev && !root && creating) throw new Error('New worktree requires Git')
   if (dev && !root && requested && workspaceKey(requested) !== cwd) {
     throw new Error('Non-Git worktree must match the locked directory')
@@ -120,13 +129,31 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
   if (model?.trim()) args.push('--model',model.trim())
   if (effort?.trim()) args.push('--effort',effort.trim())
 
+  if ((call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1') {
+    const check = agent === 'codex' ? checkCodexPreflight() : checkDshPreflight(process.env,model)
+    if (!check.ok) throw new Error('Preflight failed: ' + check.detail)
+  }
+
   // The state lock covers preflight, snapshot, launch and acquisition of the durable path lease.
-  const snapshot = review || (dev && !root) ? baseline(cwd) : undefined
+  const snapshot = review ? enforceGates(parent!,pending) : dev && !root ? baseline(cwd) : undefined
   const record: Task = {
     id, role, agent, mode, delegation, goal, writable: dev ? writable : [], item, workspace, cwd,
-    worktree: selector, dispatchId: '', orcaTaskId: '',
+    worktree: selector, dispatchId: '', orcaTaskId: '', verifyCmd:o['verify-cmd'],
     status:'active', parent:parent?.id, children:[], baseline:snapshot, rev:1, reworkUsed:0, maxRework:2
   }
+  function snapshotDev(path: string) {
+    const base = gitRoot(path)
+    record.initialHead = base ? gitHead(base) : undefined
+    record.manifest = baselineManifest(path,base)
+    return base ?? path
+  }
+  // A worker can write or advance HEAD before its receipt arrives. Only the
+  // parent's pre-launch HEAD and a clean tree are trusted for new worktrees.
+  let captured
+  if (dev && creating) {
+    record.initialHead = gitHead(root!)
+    record.manifest = {}
+  } else if (dev) captured = snapshotDev(requested ?? cwd)
   let received = false
   try {
     const result = call(args,cwd)
@@ -150,6 +177,9 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
     if (dev && !root && record.cwd !== cwd) throw new Error('Non-Git worker started outside its lock')
     const actualRoot = dev && root ? gitRoot(record.cwd) : undefined
     if (dev && creating && (!actualRoot || actualRoot === root)) throw new Error('Orca did not isolate the worker')
+    if (dev && !creating && captured !== (actualRoot ?? record.cwd)) {
+      throw new Error('Worker worktree does not match the pre-launch snapshot')
+    }
     if (selector === 'current' && record.cwd !== cwd &&
         (!root || (dev ? actualRoot : gitRoot(record.cwd)) !== root)) {
       throw new Error('Orca started in a different worktree')

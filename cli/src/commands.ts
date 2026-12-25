@@ -3,17 +3,18 @@ import { botName, isMode, resolveMode, type Bot } from '../../plugin/src/policy.
 import { atomicWrite, loadConfig, locked, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
 import { parse } from './arguments.ts'
 import { dispatch } from './dispatch.ts'
-import { exitConfirmed, orca, type Adapter } from './orca-adapter.ts'
+import { exitConfirmed, isSettledReclaimable, orca, requireRelease, settledState, type Adapter } from './orca-adapter.ts'
+import { enforceGates, prepareVerification } from './verification.ts'
 import { checkFrozen, freeze, inWorkspace, release, task, transaction, type State, type Task } from './state.ts'
-import { baseline, directory } from './workspace.ts'
+import { baseline, directory, type Baseline } from './workspace.ts'
 
-function verifyReview(dev: Task, review: Task) {
+function verifyReview(dev: Task, review: Task, checked?: Baseline) {
   if (review.role !== 'review' || review.parent !== dev.id || dev.latestReview !== review.id ||
       review.agent !== 'codex' || review.dispatchId === dev.dispatchId || review.orcaTaskId === dev.orcaTaskId ||
       review.cwd !== dev.cwd || review.worktree !== dev.worktree ||
       review.status === 'stale' || review.status === 'stopped') throw new Error('Missing or stale independent review')
   let current
-  try { current = baseline(dev.cwd) }
+  try { current = checked ?? baseline(dev.cwd) }
   catch (error) {
     review.status = 'stale'
     delete review.verdict
@@ -34,7 +35,18 @@ function stop(state: State, t: Task, call: Adapter, reason: string) {
   }
   const stopped = request('worker-stop')
   const shown = request('worker-show')
-  if (!stopped || !shown || !exitConfirmed(stopped,shown)) {
+  let confirmed = exitConfirmed(stopped,shown)
+  if (!confirmed && isSettledReclaimable(stopped,shown)) {
+    try {
+      const released = requireRelease(call(['worker-release',...args],t.cwd))
+      confirmed = exitConfirmed(released,request('worker-show'))
+    } catch (error) {
+      const detail = 'worker-release failed for ' + t.id + ': ' + String(error)
+      freeze(state,t,detail)
+      throw new Error('FROZEN: ' + detail)
+    }
+  }
+  if (!confirmed) {
     freeze(state, t, reason || 'Stop unverifiable')
     throw new Error('FROZEN: stop unverifiable for ' + t.id + '. Check the worker before unfreezing.')
   }
@@ -42,6 +54,26 @@ function stop(state: State, t: Task, call: Adapter, reason: string) {
   t.note = reason
   release(state,t)
   return t
+}
+
+export function reconcileActiveResearch(state: State, call: Adapter, workspaceFilter?: string) {
+  let checked = 0, synced = 0
+  for (const t of Object.values(state.tasks)) {
+    if (t.status !== 'active' || !['research','sub-research'].includes(t.role) || !t.dispatchId?.trim() ||
+        (workspaceFilter && !inWorkspace(t,workspaceFilter))) continue
+    checked++
+    let outcome
+    try { outcome = settledState(call(['worker-show','--dispatch',t.dispatchId],t.cwd)) }
+    catch { continue }
+    if (!outcome) continue
+    const reason = 'Synced: Orca worker ' + outcome
+    t.status = outcome === 'stopped' ? 'stopped' : 'completed'
+    t.note ||= reason
+    release(state,t)
+    state.audit.push({task:t.id,at:new Date().toISOString(),action:'sync',reason})
+    synced++
+  }
+  return {synced,checked,text:'Synced ' + synced + ' of ' + checked + ' research workers'}
 }
 
 function summary(tasks: Task[], mode: string) {
@@ -89,16 +121,22 @@ export function execute(argv: string[], call: Adapter = orca) {
     if (arg && arg !== 'show') throw new Error('Expected mode show or set')
     return {workspace,bot,mode:bot ? resolveMode(config,workspace,bot) : modeFor(workspace)}
   }
+  const gateId = command === 'accept' ? arg :
+    command === 'dispatch' && arg === 'review' ? required('dev-task') : undefined
+  const pending = gateId ? prepareVerification(gateId) : undefined
   return transaction(state => {
-    if (command === 'status') {
+    if (command === 'status' || command === 'sync') {
+      const result = reconcileActiveResearch(state,call,o.workspace ? workspace : undefined)
+      if (command === 'sync') return result
       const tasks = Object.values(state.tasks).filter(t => !o.workspace || inWorkspace(t,workspace))
       const info = summary(tasks,modeFor(workspace))
       return o.full ? {...info,...state,tasks} : info
     }
-    if (command === 'dispatch') return dispatch(state,input,config,modeFor,call)
+    if (command === 'dispatch') return dispatch(state,input,config,modeFor,call,pending)
     if (command === 'checkpoint') {
       const cwd = directory(required('cwd'))
       checkFrozen(state,cwd)
+      reconcileActiveResearch(state,call,cwd)
       if (Object.values(state.tasks).some(t => t.status === 'active' && inWorkspace(t,cwd))) {
         throw new Error('Active worker: cannot transfer write authority')
       }
@@ -137,11 +175,12 @@ export function execute(argv: string[], call: Adapter = orca) {
     }
     const review = t.latestReview ? task(state,t.latestReview) : undefined
     if (command === 'accept') {
+      const current = enforceGates(t,pending)
       if (t.mode === 'team' || modeFor(t.workspace) === 'team') {
         if (!review || review.verdict !== 'pass' || review.status !== 'completed') {
           throw new Error('Latest independent review must pass')
         }
-        verifyReview(t,review)
+        verifyReview(t,review,current)
       }
       t.status = 'accepted'
       t.note = o.note

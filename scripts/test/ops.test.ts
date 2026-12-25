@@ -433,3 +433,19 @@ for (const manager of ['pnpm','npm']) test('doctor detects partial hooks and rep
   assert.ok(!installs[1].includes('dsh-hook-protocol'))
   assert.ok(installs[1].includes('dsh-hooks-claude-code@'+(version[1] || '2.3.4')))
 })
+
+test('doctor statically reports missing hosts and route credentials without exposing values',t => {
+  const {put,run} = fixture(t)
+  put('dsh/install.json','{"version":"7.8.9"}')
+  const inspect = () => run('doctor').checks
+  const minimal = inspect()
+  assert.ok(minimal.find(c=>c.name==='dsh acp route').skipped)
+  assert.ok(minimal.find(c=>c.name==='codex host binary').ok)
+  put('codex/.sandbox-bin/codex.exe','')
+  put('dsh/profiles/acp/cordis.patch.yml','- id: acp\n  provider: deepseek-account')
+  put('dsh/.credentials.yaml','refs:\n  DEEPSEEK_API_KEY: do-not-print')
+  const report = inspect()
+  assert.equal(report.find(c=>c.name==='codex host binary').ok,process.platform !== 'win32')
+  assert.equal(report.find(c=>c.name==='dsh acp route').ok,false)
+  assert.doesNotMatch(JSON.stringify(report),/do-not-print/)
+})

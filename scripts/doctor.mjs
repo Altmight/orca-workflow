@@ -1,4 +1,5 @@
 import { existsSync, readdirSync } from 'node:fs'
+import { checkCodexPreflight, checkDshPreflight } from '../cli/src/preflight.ts'
 import { join } from 'node:path'
 import { agents, bot, cli, dsh, plugin, skills, targets, zotero } from './lib/paths.mjs'
 import { hasTool, json, main, orca, run, tools } from './lib/io.mjs'
@@ -104,6 +105,9 @@ await main({fix:{type:'boolean'},'dsh-version':{type:'string'}}, async (flags,fi
     return {ok:!missing.length,missing}
   })
   check('dsh profiles',() => inspectProfiles(flags,fix,installed,check))
+  check('codex host binary',() => checkCodexPreflight())
+  check('dsh acp route',() => existsSync(join(dsh,'profiles','acp')) ? checkDshPreflight() :
+    {skipped:true,detail:'No DSH ACP profile installed'})
   check('orca agent hooks status',() => {
     const report = orca('agent','hooks','status')
     const rows = records(report,'dsh')
