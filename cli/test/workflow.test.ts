@@ -3,12 +3,15 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { normalizeProfile, presetProfile } from '../../plugin/src/collaboration.ts'
+import { dispatch } from '../src/dispatch.ts'
+import { parse } from '../src/arguments.ts'
 import { execute } from '../src/commands.ts'
 import { extractReviewVerdict, parseReviewVerdict, readReviewPages } from '../src/finish.ts'
 import { assertWritableScope, baseline, gitRoot, changedPathsSinceDev } from '../src/workspace.ts'
-import { checkCodexPreflight, checkDshPreflight } from '../src/preflight.ts'
-import { runtimePaths, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
-import { exitConfirmed, orcaTimeoutMs, receipt, selectorPath, type Adapter } from '../src/orca-adapter.ts'
+import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from '../src/preflight.ts'
+import { loadConfig, runtimePaths, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
+import { exitConfirmed, hostRows, orcaCli, orcaTimeoutMs, receipt, selectorPath, type Adapter } from '../src/orca-adapter.ts'
 import type { State, Task } from '../src/state.ts'
 
 const flag = (args: string[], name: string) => args.includes(name) ? args[args.indexOf(name)+1] : undefined
@@ -63,6 +66,670 @@ function setup(t: TestContext) {
   const bin = (...args:string[]) => spawnSync(process.execPath,[resolve(import.meta.dirname,'../bin/orca-wf.mjs'),...args,'--json'],{cwd,encoding:'utf8'})
   return {cwd,root,calls,run,bin,state,start,dev,review,verdict,sub,mode,mock,init,child,adapter}
 }
+
+const custom = normalizeProfile({
+  ...presetProfile('team'), preset:'custom', delegation:'required',
+  roles:{leader:'codex', dev:'antigravity', review:'antigravity', research:'codex'}
+})
+
+test('legacy modes and custom workspace aliases reconcile against authoritative mode changes', t => {
+  const {cwd,run,mode,bin} = setup(t)
+  mode('team')
+  const show = () => JSON.parse(bin('mode','show','--workspace','ws').stdout)
+  assert.deepEqual((run('mode','show','--workspace',cwd) as any).collaboration,
+    {...presetProfile('team'),source:'global'})
+  updateConfig(config => {
+    config.workspacePaths.ws = cwd
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{ws:custom}}
+  })
+  assert.deepEqual(show(),{workspace:cwd,mode:'team',collaboration:{...custom,source:'workspace'}})
+  mode('off')
+  assert.deepEqual(show().collaboration,{...custom,enabled:false,source:'workspace'})
+  mode('duo')
+  assert.deepEqual(show().collaboration,{...presetProfile('duo'),source:'workspace'})
+  mode('team')
+  updateConfig(config => {config.collaboration!.workspaces[cwd] = presetProfile('team')})
+  assert.deepEqual(show().collaboration,{...presetProfile('team'),source:'workspace'})
+})
+
+test('custom dispatch uses workspace roles, delegation and independent AGY review through advance', t => {
+  const {cwd,mode,dev,sub,start,calls,run,state,verdict} = setup(t)
+  mode('team')
+  updateConfig(config => {
+    config.workspacePaths.project = cwd
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{project:custom}}
+  })
+  process.env.TRIAD_WF_WORKSPACE = 'project'
+  const task = dev()
+  assert.equal(task.agent,'antigravity')
+  assert.equal(task.delegation,'required')
+  assert.equal(sub(task.id).agent,'codex')
+  assert.equal(start('research','facts').agent,'codex')
+  const advanced = run('advance',task.id,'--allow-empty') as any
+  const reviewer = state().tasks[advanced.reviewTask]
+  assert.equal(reviewer.agent,'antigravity')
+  assert.notEqual(reviewer.dispatchId,task.dispatchId)
+  assert.deepEqual(calls.filter(c => c[0] === 'worker-start').map(c => flag(c,'--agent')),
+    ['antigravity','codex','codex','antigravity'])
+  const tampered = state()
+  tampered.tasks[reviewer.id].agent = 'dsh'
+  writeFileSync(runtimePaths().state,JSON.stringify(tampered))
+  assert.throws(() => verdict(reviewer),/independent review/)
+  tampered.tasks[reviewer.id].agent = 'antigravity'
+  writeFileSync(runtimePaths().state,JSON.stringify(tampered))
+  verdict(reviewer)
+  run('accept',task.id)
+})
+
+test('bot targets use their own profile and --delegation overrides team defaults', t => {
+  const {dev,run,calls,review} = setup(t)
+  updateConfig(config => {
+    config.workspacePaths.lead = 'bot-home'
+    config.collaboration = {version:1,global:custom,workspaces:{
+      'bot-home':normalizeProfile({...custom,roles:{...custom.roles,dev:'dsh',review:'codex'}})
+    }}
+  })
+  process.env.ORCA_BOT_NAME = 'lead'
+  const task = dev('dev','--delegation','forbidden')
+  assert.equal(task.agent,'dsh')
+  assert.equal(task.delegation,'forbidden')
+  assert.equal(flag(calls[0],'--agent'),'dsh')
+  assert.equal((run('mode','show','--bot','lead') as any).collaboration.roles.dev,'dsh')
+  assert.equal(review().agent,'codex')
+})
+
+test('disabled roles and DSH review guard prevent any unauthorized worker start', t => {
+  const {mode,dev,start,review,calls,adapter} = setup(t)
+  mode('team')
+  updateConfig(config => {
+    config.collaboration = {version:1,global:normalizeProfile({...custom,
+      roles:{leader:'none',dev:'none',review:'none',research:'none'}}),workspaces:{}}
+  })
+  assert.throws(() => dev(),/Disabled role: dev/)
+  assert.throws(() => start('research','facts'),/Disabled role: research/)
+  assert.equal(calls.length,0)
+  updateConfig(config => {config.collaboration!.global.roles.dev = 'antigravity'})
+  dev()
+  assert.throws(() => review(),/Disabled role: review/)
+  const invalid = {...custom,roles:{...custom.roles,review:'dsh' as const}}
+  assert.throws(() => dispatch(parse(['dispatch','review','--dev-task','dev']),loadConfig(),
+    () => ({mode:'team',profile:invalid,source:'global',hasWorkspaceOverride:false}),adapter),/DSH cannot review/)
+  assert.equal(calls.length,1)
+})
+
+test('AGY preflight checks only installed agents and fails closed before launch', t => {
+  const {mode,adapter,cwd,calls} = setup(t)
+  mode('team')
+  updateConfig(config => {config.collaboration = {version:1,global:custom,workspaces:{}}})
+  delete process.env.DEEPSEEK_API_KEY
+  delete process.env.ORCA_WF_SKIP_PREFLIGHT
+  process.env.ORCA_WF_PREFLIGHT = '1'
+  const missing = () => ({result:{agents:[{id:'codex'}]}})
+  assert.equal(checkAntigravityPreflight(missing).reason,'missing-agent')
+  const args = ['dispatch','dev','--cwd',cwd,'--task','dev','--goal','build','--writable','src']
+  assert.throws(() => execute(args,adapter,{},missing),/Install antigravity/)
+  assert.equal(calls.length,0)
+  execute(args,adapter,{},query => {
+    assert.deepEqual(query,['agent','installed'])
+    return {ok:true,result:{agents:[{id:'antigravity',default:true}]}}
+  })
+  assert.equal(flag(calls[0],'--agent'),'antigravity')
+})
+
+for (const agent of ['antigravity','dsh'] as const) {
+  test('fresh rework retains original ' + agent + ' after configuration changes',t => {
+    const {dev,run,mode,calls,state} = setup(t)
+    mode(agent === 'dsh' ? 'duo' : 'team')
+    updateConfig(config => {config.collaboration = {version:1,global:custom,workspaces:{}}})
+    assert.equal(dev().agent,agent)
+    updateConfig(config => {config.collaboration!.global = presetProfile('team')})
+    mode('team')
+    run('rework','dev','--feedback','Fix tests','--fresh')
+    assert.equal(flag(calls.at(-1)!,'--agent'),agent)
+    assert.equal(state().tasks.dev.agent,agent)
+  })
+}
+
+test('sync-orca previews local bot drift, compares the global default and applies only selected changes', t => {
+  const {adapter} = setup(t)
+  const calls:string[][] = []
+  const host = (args:string[]) => {
+    calls.push(args)
+    if (args[0] === 'agent') return {ok:true,result:{agents:[{id:'codex'}, {id:'antigravity',default:true}]}}
+    if (args[1] === 'list') return {ok:true,result:{bots:[
+      {name:'lead',agent:'antigravity'}, {name:'scholar',agent:'antigravity'}
+    ]}}
+    return {ok:true,result:{bot:{name:'lead',agent:'codex'}}}
+  }
+  updateConfig(config => {
+    config.defaultWorkspaceMode = 'team'
+    config.collaboration = {version:1,global:custom,workspaces:{'bot:scholar':presetProfile('team')}}
+  })
+  const sync = (...options:string[]):any => execute(['sync-orca',...options],adapter,{},host)
+  const before = readFileSync(runtimePaths().config,'utf8')
+  const preview = sync('--json')
+  assert.equal(preview.dryRun,true)
+  assert.match(preview.text,/clears .*model and options/)
+  assert.equal(preview.cliDispatch.status,'synced')
+  assert.equal(preview.pluginHooks.status,'synced')
+  assert.equal(preview.globalDefaultAgent.status,'drift')
+  assert.equal(preview.globalDefaultAgent.writable,false)
+  assert.deepEqual(preview.bots.map((b:any) => [b.bot,b.status,b.applied]),
+    [['lead','drift',false],['scholar','in_sync',false]])
+  assert.deepEqual(calls,[['bot','list'],['agent','installed']])
+  assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+  assert.equal(existsSync(runtimePaths().state),false)
+  const applied = sync('--apply','--bot','lead')
+  assert.equal(applied.bots.length,1)
+  assert.equal(applied.bots[0].status,'synced')
+  assert.equal(applied.bots[0].applied,true)
+  assert.deepEqual(calls.slice(2),[['bot','list'],['agent','installed'],['bot','set','--bot','lead','--agent','codex']])
+  assert.equal(sync('--apply','--bot','scholar').bots[0].status,'in_sync')
+  assert.equal(calls.length,7)
+  assert.throws(() => sync('--bot','other'),/Unknown bot/)
+  assert.throws(() => sync('extra'),/Unexpected argument/)
+  assert.throws(() => sync('--apply','--dry-run'),/Expected sync-orca/)
+  assert.equal(calls.length,7)
+})
+
+test('sync-orca skips off and unassigned leaders, leaves missing bots alone and fails on host errors', t => {
+  const {adapter} = setup(t)
+  const calls:string[][] = []
+  let agents:unknown = {antigravity:{default:true}}
+  let setResult:Record<string,unknown> = {ok:false,error:'denied'}
+  const host = (args:string[]) => {
+    calls.push(args)
+    if (args[0] === 'agent') return {agents}
+    if (args[1] === 'list') return [{name:'lead',agent:'antigravity'}]
+    return setResult
+  }
+  const sync = ():any => execute(['sync-orca','--apply'],adapter,{},host)
+  updateConfig(config => {
+    config.botOverrides.lead = 'off'
+    config.collaboration = {version:1,global:custom,workspaces:{'bot:lead':custom}}
+  })
+  const result = sync()
+  assert.deepEqual(result.bots.map((b:any) => b.status),['skipped','missing'])
+  assert.equal(result.globalDefaultAgent.current,'antigravity')
+  updateConfig(config => {
+    config.botOverrides.lead = 'team'
+    config.collaboration!.workspaces['bot:lead'].roles.leader = 'none'
+  })
+  assert.equal(sync().bots[0].status,'skipped')
+  updateConfig(config => {config.collaboration!.workspaces['bot:lead'].roles.leader = 'codex'})
+  assert.throws(sync,/not installed/)
+  assert.equal(calls.some(c => c[1] === 'set'),false)
+  agents = ['codex']
+  assert.throws(sync,/denied/)
+  setResult = {ok:true,result:{status:'failed'}}
+  assert.throws(sync,/Invalid Orca response/)
+  setResult = {ok:true,result:{bot:{name:'lead',agent:'antigravity'}}}
+  assert.throws(sync,/did not confirm/)
+  setResult = {ok:true,result:{updated:true}}
+  assert.throws(sync,/did not confirm/)
+  assert.deepEqual(calls.at(-1),['bot','list'])
+  assert.throws(() => execute(['sync-orca'],adapter,{},() => ({result:{ok:false,error:'offline'}})),/offline/)
+})
+
+function botUpdateFixture(t: TestContext, desired: 'codex' | 'antigravity' = 'codex') {
+  const {adapter} = setup(t)
+  updateConfig(config => {
+    config.collaboration = {version:1,global:desired === 'codex' ? custom : presetProfile('team'),workspaces:{}}
+  })
+  const calls:string[][] = []
+  const original = {name:'lead',agent:desired === 'codex' ? 'antigravity' : 'codex'}
+  const updated = {name:'lead',agent:desired}
+  type Response = Record<string,unknown>
+  function apply(report:Response, readback:Response = {result:{bots:[updated]}},
+    initial:Response = {result:{bots:[original]}}, installed:Response = {agents:[desired]}) {
+    calls.length = 0
+    const result = execute(['sync-orca','--apply','--bot','lead'],adapter,{},args => {
+      calls.push(args)
+      if (args[0] === 'agent') return installed
+      if (args[1] === 'list') return calls.length === 1 ? initial : readback
+      assert.deepEqual(args,['bot','set','--bot','lead','--agent',desired])
+      return report
+    }) as any
+    return result.bots[0]
+  }
+  function rejectBotList(initial:Response, readback:Response = initial) {
+    calls.length = 0
+    assert.throws(() => execute(['sync-orca','--bot','lead'],adapter,{},args => {
+      calls.push(args)
+      return initial
+    }),/Invalid Orca bots list/,JSON.stringify(initial))
+    assert.deepEqual(calls,[['bot','list']])
+    assert.throws(() => apply(updated,undefined,initial),/Invalid Orca bots list/,JSON.stringify(initial))
+    assert.deepEqual(calls,[['bot','list']])
+    assert.throws(() => apply({ok:true,result:{}},readback),/Invalid Orca bots list/,JSON.stringify(readback))
+    assert.deepEqual(calls,[['bot','list'],['agent','installed'],['bot','set','--bot','lead','--agent',desired],['bot','list']])
+  }
+  return {apply,calls,original,updated,rejectBotList}
+}
+
+test('sync-orca rejects negative signals and conflicting identities even with a successful envelope', t => {
+  const {apply,calls,updated} = botUpdateFixture(t)
+  for (const report of [
+    {ok:true,result:{updated:false}},
+    {ok:true,result:{status:'denied'}},
+    {ok:true,result:{name:'scholar',agent:'codex'}},
+    {ok:true,result:{bot:updated,botName:'scholar'}},
+    {ok:true,result:{bot:updated,agent:'antigravity'}},
+    {ok:true,result:{...updated,bot:{name:'scholar'}}},
+    {ok:true,result:{...updated,bot:{agent:'antigravity'}}}
+  ]) {
+    assert.throws(() => apply(report),/did not confirm/)
+    assert.equal(calls.length,3)
+  }
+  for (const negative of [
+    {ok:false},{success:false},{updated:false},{changed:false},{applied:false},{error:'denied'},
+    ...['failed','error','rejected','denied','skipped','unchanged','unexpected'].map(status => ({status}))
+  ]) {
+    for (const report of [
+      {...negative,result:updated},
+      {ok:true,result:{...negative,bot:updated}},
+      {ok:true,result:{bot:{...updated,...negative}}}
+    ]) {
+      assert.throws(() => apply(report),/did not confirm|Invalid Orca response|"ok":false|denied/,JSON.stringify(report))
+      assert.equal(calls.length,3)
+    }
+  }
+  assert.equal(apply({ok:true,result:{botName:'lead',agent:'codex',status:'updated'}}).status,'synced')
+  assert.equal(calls.length,3)
+})
+
+test('sync-orca reads back ambiguous updates and requires exactly one matching bot with the desired agent', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t)
+  for (const result of [{},{agent:'codex'},{name:'lead'},{updated:true}]) {
+    const report = {ok:true,result}
+    const bot = apply(report)
+    assert.equal(bot.status,'synced')
+    assert.equal(bot.applied,true)
+    assert.deepEqual(calls.slice(3),[['bot','list']])
+    for (const rows of [[original],[],[updated,updated],[{name:'scholar',agent:'codex'}]]) {
+      assert.throws(() => apply(report,{result:{bots:rows}}),/did not confirm/)
+      assert.deepEqual(calls.slice(3),[['bot','list']])
+    }
+  }
+})
+
+test('sync-orca rejects contradictory string bot identities and malformed bot records before readback', t => {
+  const {apply,calls,updated} = botUpdateFixture(t,'antigravity')
+  for (const conflict of [
+    {bot:'scholar'}, {botName:'scholar'}, {name:'scholar'}, {defaultAgent:'codex'}, {agent:'codex'},
+    {errors:['denied']}, {status:'ready'}, {status:'running'}, {unreachable:['lead']},
+    {name:' '}, {botName:' '}, {bot:' '}, {agent:' '}, {defaultAgent:' '}, {defaultAgent:123}, {defaultAgent:null},
+    ...[null,false,0,'',[],new Date()].map(bot => ({bot}))
+  ]) {
+    for (const report of [
+      {ok:true,result:{...updated,...conflict}},
+      {ok:true,...conflict,result:updated},
+      {ok:true,result:{...updated,bot:conflict}},
+      {ok:true,bot:conflict,result:updated}
+    ]) {
+      assert.throws(() => apply(report),/did not confirm/,JSON.stringify(report))
+      assert.equal(calls.length,3)
+    }
+  }
+  for (const bot of ['lead',{botName:'lead'},{name:'lead',bot:'lead'}]) {
+    assert.equal(apply({ok:true,result:{bot,agent:'antigravity'}}).status,'synced')
+    assert.equal(calls.length,3)
+  }
+})
+
+const negativeReads = [
+  {ok:false},{success:false},{updated:false},{changed:false},{applied:false},{error:'denied'},{errors:['denied']},
+  ...['denied','failed','error','rejected','blocked','skipped','unchanged','unexpected'].map(status => ({status}))
+]
+
+test('sync-orca rejects failed bot list and installed-agent envelopes before attempting a write', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t,'antigravity')
+  for (const negative of negativeReads) {
+    const rejectedAgent = {agents:[{id:'antigravity',...negative}]}
+    assert.throws(() => apply(updated,undefined,undefined,rejectedAgent),/Invalid Orca installed agent/)
+    assert.equal(calls.some(args => args[1] === 'set'),false)
+    for (const data of [{bots:[original]}, {agents:['antigravity']}]) {
+      for (const report of [{ok:true,result:{...negative,...data}}, {...negative,result:data}]) {
+        const initial = 'bots' in data ? report : undefined
+        const installed = 'agents' in data ? report : undefined
+        assert.throws(() => apply(updated,undefined,initial,installed),Error,JSON.stringify(report))
+        assert.equal(calls.some(args => args[1] === 'set'),false)
+      }
+    }
+  }
+})
+
+test('sync-orca rejects failed readback envelopes even when the bot appears updated', t => {
+  const {apply,calls,updated} = botUpdateFixture(t,'antigravity')
+  const empty = {ok:true,result:{}}
+  for (const negative of negativeReads) {
+    for (const report of [
+      {ok:true,result:{...negative,bots:[updated]}},
+      {...negative,result:{bots:[updated]}}
+    ]) {
+      assert.throws(() => apply(empty,report),Error,JSON.stringify(report))
+      assert.deepEqual(calls.slice(3),[['bot','list']])
+    }
+  }
+})
+
+test('sync-orca validates matched bot rows on initial list and readback, allowing positive read statuses', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t,'antigravity')
+  const empty = {ok:true,result:{}}
+  for (const negative of [...negativeReads,{botName:'scholar'},{bot:'scholar'},{bot:{name:'scholar'}}]) {
+    const initial = {ok:true,result:{bots:[{...original,...negative}]}}
+    assert.throws(() => apply(updated,undefined,initial),/Invalid Orca bots list/,JSON.stringify(initial))
+    assert.equal(calls.some(args => args[1] === 'set'),false)
+    const readback = {ok:true,result:{bots:[{...updated,...negative}]}}
+    assert.throws(() => apply(empty,readback),/Invalid Orca bots list/,JSON.stringify(readback))
+    assert.deepEqual(calls.slice(3),[['bot','list']])
+  }
+  for (const status of ['ok','ready','active','idle','running','synced','updated','applied','succeeded']) {
+    const row = {...updated,status,errors:[],bot:'lead',botName:'lead'}
+    const readback = {ok:true,status,result:{status,bots:[row]}}
+    assert.equal(apply(empty,readback).status,'synced')
+    assert.deepEqual(calls.slice(3),[['bot','list']])
+  }
+})
+
+test('sync-orca counts every alias of the requested bot before accepting a list or readback', t => {
+  const {apply,calls,original,updated,rejectBotList} = botUpdateFixture(t,'antigravity')
+  for (const alias of [{botName:'lead',ok:false},{name:'scholar',bot:{bot:'lead'}},{botName:'lead',bot:{name:'scholar'}}]) {
+    const invalid = {...alias,agent:'codex'}
+    rejectBotList({bots:[original,invalid]},{bots:[updated,invalid]})
+  }
+  for (const alias of [{botName:'lead'}, {bot:{name:'lead'}}, {bot:'lead'}, {bot:{bot:{botName:'lead'}}}]) {
+    const duplicate = {...alias,agent:'codex'}
+    assert.throws(() => apply(updated,undefined,{bots:[original,duplicate]}),/Ambiguous Orca bot: lead/)
+    assert.equal(calls.some(args => args[1] === 'set'),false)
+    assert.throws(() => apply({ok:true},{result:{bots:[updated,duplicate]}}),/did not confirm/)
+    assert.deepEqual(calls.slice(3),[['bot','list']])
+  }
+  for (const alias of [{botName:'lead'}, {bot:'lead'}, {bot:{bot:{name:'lead'}}}]) {
+    const readback = {bots:[{...alias,agent:'antigravity'}]}
+    assert.equal(apply({ok:true},readback,{bots:[{...alias,agent:'codex'}]}).status,'synced')
+    assert.throws(() => apply({ok:true},{bots:[{...alias,agent:'antigravity',ok:false}]}),/Invalid Orca bots list/)
+    assert.throws(() => apply({ok:true},{bots:[alias]}),/Invalid Orca bots list/)
+  }
+})
+
+test('sync-orca rejects scoped lists and conflicting single-bot envelopes', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t,'antigravity')
+  for (const scope of [
+    {name:'scholar'}, {botName:'scholar'}, {bot:'scholar'}, {bot:{bot:{botName:'scholar'}}}
+  ]) {
+    for (const report of [
+      {ok:true,...scope,result:{bots:[updated]}}, {ok:true,result:{...scope,bots:[updated]}},
+      {ok:true,...scope,result:[updated]}, {ok:true,...scope,result:updated},
+      {ok:true,...scope,result:{botName:'lead',agent:updated.agent}}
+    ]) {
+      assert.throws(() => apply({ok:true,result:{}},report),/Invalid Orca bots list/,JSON.stringify(report))
+      assert.deepEqual(calls.slice(3),[['bot','list']])
+    }
+    assert.throws(() => apply(updated,undefined,{...scope,result:{bots:[original]}}),/Invalid Orca bots list/)
+    assert.equal(calls.length,1)
+  }
+  assert.throws(() => apply({},{bot:'lead',result:{bots:[updated]}}),/Invalid Orca bots list/)
+  assert.equal(apply({},{bot:{name:'lead'},result:updated}).status,'synced')
+})
+
+test('sync-orca rejects map entries that contradict their bot name or installed agent id', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t,'antigravity')
+  for (const alias of [
+    {name:'lead'}, {botName:'lead'}, {bot:'lead'}, {bot:{name:'lead'}},
+    {bot:{botName:'lead'}}, {bot:{bot:{bot:'lead'}}}
+  ]) {
+    const map = {scholar:{...alias,agent:'antigravity'}}
+    for (const report of [{result:{bots:map}},{result:map}]) {
+      assert.throws(() => apply({ok:true,result:{}},report),/Invalid Orca bots list/)
+      assert.deepEqual(calls.slice(3),[['bot','list']])
+    }
+    assert.throws(() => apply(updated,undefined,{bots:{lead:original,...map}}),/Invalid Orca bots list/)
+    assert.equal(calls.length,1)
+  }
+  const installed = {agents:{codex:{id:'antigravity',default:true}}}
+  assert.throws(() => apply(updated,undefined,undefined,installed),/Invalid Orca agents list/)
+  assert.equal(calls.length,2)
+  const readback = {bots:{lead:{...updated,botName:'lead',bot:{bot:'lead'}}}}
+  assert.equal(apply({},readback,{bots:{lead:'codex'}},{agents:{antigravity:{id:'antigravity'}}}).status,'synced')
+})
+
+test('sync-orca fails closed on malformed list rows, map entries and cyclic bot chains', t => {
+  const {apply,calls,updated} = botUpdateFixture(t,'antigravity')
+  for (const value of [null, false, 1, [], new Date(), Object.create({name:'lead'})]) {
+    for (const report of [{bots:[updated,value]}, {bots:{lead:updated,scholar:value}}]) {
+      assert.throws(() => apply({},report),/Invalid Orca bots list/)
+      assert.deepEqual(calls.slice(3),[['bot','list']])
+    }
+    assert.throws(() => hostRows({agents:[value]},'agents'),/Invalid Orca agents list/)
+    assert.throws(() => hostRows({agents:{codex:value}},'agents'),/Invalid Orca agents list/)
+  }
+  assert.throws(() => apply({},{bots:[updated,'lead']}),/Invalid Orca bots list/)
+  const cycle:Record<string,unknown> = {}
+  cycle.bot = {bot:cycle}
+  for (const bot of [cycle, null, false, 0, [], new Date(), {botName:1}]) {
+    assert.throws(() => apply({},{bots:[updated,{bot}]}),/Invalid Orca bots list/)
+    assert.throws(() => apply({},{bots:{lead:{agent:updated.agent,bot}}}),/Invalid Orca bots list/)
+  }
+})
+
+test('sync-orca refuses unreachable targets on the initial list and on readback', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t,'antigravity')
+  for (const entry of ['lead',{name:'lead'},{botName:'lead'},{bot:{bot:'lead'}}]) {
+    const unreachable = [entry]
+    assert.throws(() => apply(updated,undefined,{result:{bots:[original],unreachable}}),/Invalid Orca bots list/)
+    assert.equal(calls.length,1)
+    for (const report of [{result:{bots:[updated],unreachable}}, {unreachable,result:{bots:[updated]}}]) {
+      assert.throws(() => apply({},report),/Invalid Orca bots list/)
+      assert.deepEqual(calls.slice(3),[['bot','list']])
+    }
+  }
+  assert.equal(apply({},{bots:[updated],unreachable:['scholar']}).status,'synced')
+})
+
+test('sync-orca requires an identity on every bot row before writing or confirming', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t,'antigravity')
+  for (const extra of [{},{agent:'codex'},{bot:{agent:'antigravity'}}]) {
+    assert.throws(() => apply(updated,undefined,{bots:[original,extra]}),/Invalid Orca bots list/)
+    assert.deepEqual(calls,[['bot','list']])
+    assert.throws(() => apply({ok:true},{bots:[updated,extra]}),/Invalid Orca bots list/)
+    assert.deepEqual(calls.slice(3),[['bot','list']])
+  }
+})
+
+test('sync-orca rejects unreachable targets and negative installation flags at every step', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t,'antigravity')
+  for (const flags of [{unreachable:true},{reachable:false},{installed:false}]) {
+    for (const fields of [flags,{bot:{bot:flags}}]) {
+      assert.throws(() => apply(updated,undefined,{bots:[{...original,...fields}]}),/Invalid Orca bots list/)
+      assert.equal(calls.some(args => args[1] === 'set'),false)
+      assert.throws(() => apply({...updated,...fields}),/did not confirm/)
+      assert.equal(calls.length,3)
+      assert.throws(() => apply({ok:true},{bots:[{...updated,...fields}]}),/Invalid Orca bots list/)
+      assert.deepEqual(calls.slice(3),[['bot','list']])
+    }
+    const installed = {agents:[{id:'antigravity',...flags}]}
+    assert.throws(() => apply(updated,undefined,undefined,installed),/Invalid Orca installed agent/)
+    assert.equal(calls.length,2)
+  }
+})
+
+test('sync-orca checks every nested envelope around a single bot on preview, apply and readback', t => {
+  const {apply,original,updated,rejectBotList} = botUpdateFixture(t,'antigravity')
+  for (const fields of [
+    {reachable:false}, {status:'denied'}, {ok:false}, {unreachable:true}, {unreachable:'lead'},
+    {unreachable:[{}]}, {unreachable:['lead']}, {unreachable:[{bot:{name:'lead'}}]},
+    {agent:'codex'}, {agent:' '}, {agent:12}, {defaultAgent:'codex'}, {defaultAgent:' '}, {defaultAgent:null}
+  ]) {
+    rejectBotList({ok:true,bot:{name:'lead',...fields},result:updated})
+    rejectBotList({ok:true,bot:{name:'lead',bot:{bot:fields}},result:updated})
+    rejectBotList({ok:true,result:{...updated,bot:{bot:fields}}})
+  }
+  rejectBotList({ok:true,agent:updated.agent,result:original},{ok:true,agent:original.agent,result:updated})
+  rejectBotList({ok:true,defaultAgent:123,result:updated})
+  assert.equal(apply({}, {ok:true,bot:{...updated,unreachable:['other']},result:updated}).status,'synced')
+})
+
+test('sync-orca validates every bot map entry and agent string before writing or confirming', t => {
+  const {original,updated,rejectBotList} = botUpdateFixture(t,'antigravity')
+  for (const entry of [{}, '', '   ', {agent:'  '}, {agent:123}, {agent:'codex',bot:{defaultAgent:'dsh'}}]) {
+    rejectBotList({bots:{lead:entry}})
+    rejectBotList({result:{lead:{agent:original.agent},other:entry}},{result:{lead:{agent:updated.agent},other:entry}})
+  }
+  for (const id of ['', '  ']) {
+    rejectBotList({bots:{lead:original,[id]:'codex'}},{bots:{lead:updated,[id]:'codex'}})
+  }
+  rejectBotList({bots:[{name:'lead',agent:'   '}]})
+})
+
+test('sync-orca rejects padded bot names and agents on preview, apply and readback', t => {
+  const {rejectBotList,apply,calls,updated} = botUpdateFixture(t,'antigravity')
+  for (const agent of [' antigravity ', ' antigravity', 'antigravity\t', 'antigravity\n']) {
+    rejectBotList({bots:[{name:'lead',agent}]})
+    rejectBotList({result:{lead:agent}})
+    rejectBotList({bots:{lead:{agent}}})
+    rejectBotList({bots:[updated,{name:'other',agent}]})
+    for (const fields of [{agent},{defaultAgent:agent}]) {
+      rejectBotList({bot:fields,result:updated})
+      rejectBotList({bots:[{...updated,bot:fields}]})
+      assert.throws(() => apply({result:{...updated,bot:fields}}),/did not confirm/)
+      assert.equal(calls.length,3)
+    }
+  }
+  rejectBotList({bots:{' lead ':{agent:'antigravity'}}})
+  for (const fields of [{name:' lead '},{botName:'lead '},{bot:' lead'}]) {
+    rejectBotList({bots:[{...updated,...fields}]})
+  }
+})
+
+test('sync-orca rejects padded installed agent IDs before any bot update', t => {
+  const {adapter} = setup(t)
+  updateConfig(config => {
+    config.collaboration = {version:1,global:custom,workspaces:{}}
+  })
+  for (const agents of [
+    [{id:'codex'},{id:' codex '}], ['codex',' codex '], {' codex ':{default:false}},
+    {codex:{},' codex ':{default:false}}, ['codex','other '], [{id:'codex'},{id:' other'}]
+  ]) {
+    for (const flags of [[],['--apply']]) {
+      const calls:string[][] = []
+      assert.throws(() => execute(['sync-orca','--bot','lead',...flags],adapter,{},args => {
+        calls.push(args)
+        return args[0] === 'agent' ? {result:{agents}} : {bots:[{name:'lead',agent:'antigravity'}]}
+      }),/Invalid Orca agents list/,JSON.stringify(agents))
+      assert.deepEqual(calls,[['bot','list'],['agent','installed']])
+    }
+  }
+})
+
+test('sync-orca rejects malformed non-target bot rows even alongside an otherwise valid match', t => {
+  const {original,updated,rejectBotList} = botUpdateFixture(t,'antigravity')
+  for (const row of [
+    {name:'other',agent:123}, {name:'other',agent:'   '}, {name:'other',ok:false},
+    {name:' ',agent:'codex'}, {name:'lead',botName:'scholar',agent:'codex'},
+    {name:'other',agent:'codex',bot:{bot:{agent:'dsh'}}},
+    ...[{ok:false},{status:'denied'},{unreachable:true},{reachable:false},{botName:' '},{bot:' '},
+      {defaultAgent:123},{defaultAgent:' '},{defaultAgent:'dsh'},{agent:' '},{agent:123}]
+      .flatMap(fields => [{name:'other',agent:'codex',...fields},{name:'other',agent:'codex',bot:{bot:fields}}])
+  ]) {
+    rejectBotList({result:{bots:[original,row]}},{result:{bots:[updated,row]}})
+  }
+})
+
+test('sync-orca validates all installed agent ids and a unique boolean default before any write', t => {
+  const {apply,calls,updated} = botUpdateFixture(t,'antigravity')
+  const valid = {id:'antigravity',default:true}
+  for (const agents of [
+    ...[123,null,{},false,'','  '].map(id => ['antigravity',{id,default:true}]),
+    ...['true',1,null,{}].map(value => [valid,{id:'codex',default:value}]),
+    [valid,{}], [valid,' '], [valid,{id:'codex',default:true}],
+    {antigravity:valid,codex:{default:true}}, {antigravity:valid,other:123},
+    {antigravity:valid,'':{}}, {antigravity:valid,'   ':{}}, {antigravity:valid,codex:{id:'other'}},
+    {antigravity:valid,other:'other'}, [valid,{id:'antigravity'}], [valid,'other',{id:'other'}]
+  ]) {
+    assert.throws(() => apply(updated,undefined,undefined,{result:{agents}}),/Invalid Orca agents list/)
+    assert.deepEqual(calls,[['bot','list'],['agent','installed']])
+  }
+  for (const agents of [[valid,{id:'other',ok:false}],{antigravity:valid,other:{ok:false}}]) {
+    assert.throws(() => apply(updated,undefined,undefined,{result:{agents}}),/Invalid Orca installed agent: other/)
+    assert.deepEqual(calls,[['bot','list'],['agent','installed']])
+  }
+  assert.throws(() => hostRows({agents:{id:' ',default:true}},'agents'),/Invalid Orca agents list/)
+  assert.throws(() => hostRows({agents:{id:'codex',default:'true'}},'agents'),/Invalid Orca agents list/)
+  assert.equal(apply(updated,undefined,undefined,{agents:[valid,{id:'codex',default:false}]}).status,'synced')
+})
+
+test('sync-orca accepts Orca 1.4.323 bot list and installed agent envelopes', t => {
+  const {apply,calls,original,updated} = botUpdateFixture(t,'antigravity')
+  const envelope = (result:object) => ({id:'rpc-id',ok:true,result,_meta:{runtimeId:'runtime-id'}})
+  const list = (lead:typeof original) => envelope({bots:[
+    {id:'lead-id',...lead,paused:false,linked:['GitHub'],specialty:'Engineering',chats:{count:8,home:true}},
+    {id:'scholar-id',name:'scholar',agent:'antigravity',paused:false,linked:[],specialty:'Research',chats:{count:4,home:true}}
+  ],unreachable:[]})
+  const installed = envelope({agents:[
+    {id:'codex',name:'Codex',default:false}, {id:'antigravity',name:'Antigravity',default:true},
+    {id:'dsh',name:'DeepSeek Harness',default:false}
+  ]})
+  assert.equal(apply({},list(updated),list(original),installed).status,'synced')
+  assert.deepEqual(calls.slice(3),[['bot','list']])
+  assert.equal(apply({},undefined,list(updated),installed).status,'in_sync')
+  assert.deepEqual(calls,[['bot','list'],['agent','installed']])
+})
+
+test('orcaCli preserves RPC metadata for callers but parses only the inner bot and agent maps', t => {
+  const {cwd} = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const bots = {lead:{agent:'antigravity'},scholar:{agent:'antigravity'}}
+  const agents = {antigravity:{default:true}}
+  const rpcBots = {id:'rpc-uuid-1',ok:true,result:bots,_meta:{runtimeId:'r1'}}
+  const rpcAgents = {id:'rpc-uuid-2',ok:true,result:agents,_meta:{}}
+  writeFileSync(join(cwd,'bot'),'console.log(JSON.stringify(' + JSON.stringify(rpcBots) + '))')
+  writeFileSync(join(cwd,'agent'),'console.log(JSON.stringify(' + JSON.stringify(rpcAgents) + '))')
+  const botList = orcaCli(['bot','list'],cwd)
+  const agentList = orcaCli(['agent','installed'],cwd)
+  assert.deepEqual(botList,{...bots,id:rpcBots.id,ok:true,_meta:rpcBots._meta})
+  assert.deepEqual(agentList,{...agents,id:rpcAgents.id,ok:true,_meta:{}})
+  for (const report of [rpcBots,botList]) {
+    assert.deepEqual(hostRows(report,'bots'),[{name:'lead',agent:'antigravity'},{name:'scholar',agent:'antigravity'}])
+  }
+  for (const report of [rpcAgents,agentList]) {
+    assert.deepEqual(hostRows(report,'agents'),[{id:'antigravity',default:true}])
+    assert.equal(checkAntigravityPreflight(() => report).ok,true)
+  }
+})
+
+test('hostRows checks the retained outer envelope when Orca merges conflicting fields', t => {
+  const {cwd} = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const updated = {name:'lead',agent:'antigravity'}
+  for (const report of [
+    {ok:true,name:'scholar',result:updated},
+    {ok:true,bot:{name:'lead',reachable:false},result:updated},
+    {ok:true,bot:{name:'lead',agent:'codex'},result:updated},
+    {ok:true,unreachable:['lead'],result:{bots:[updated],unreachable:[]}},
+    {ok:true,success:false,result:{bots:[updated],success:true}},
+    {ok:true,reachable:false,result:{bots:[updated],reachable:true}},
+    {ok:true,reachable:true,result:{bots:[updated],reachable:false}}
+  ]) {
+    writeFileSync(join(cwd,'bot'),'console.log(JSON.stringify(' + JSON.stringify(report) + '))')
+    const merged = orcaCli(['bot','list'],cwd)
+    const expected = report.success === false ? /Invalid Orca response/ : /Invalid Orca bots list/
+    assert.throws(() => hostRows(merged,'bots',['lead']),expected)
+  }
+})
+
+test('sync-orca skips disabled global collaboration even with a remembered leader', t => {
+  const {adapter} = setup(t)
+  updateConfig(config => {
+    config.collaboration = {version:1,global:{...custom,enabled:false},workspaces:{}}
+  })
+  const result = execute(['sync-orca'],adapter,{},args => args[0] === 'agent'
+    ? {agents:[{id:'antigravity',default:true}]} : {bots:[]}) as any
+  assert.equal(result.globalDefaultAgent.current,'antigravity')
+  assert.equal(result.globalDefaultAgent.desired,null)
+  assert.equal(result.globalDefaultAgent.status,'skipped')
+  assert.equal(result.globalDefaultAgent.writable,false)
+})
 
 test('mode defaults, overrides, config profiles and explicit flags', t => {
   const {cwd,run,mode,start,calls,bin} = setup(t)

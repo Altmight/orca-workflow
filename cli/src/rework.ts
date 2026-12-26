@@ -83,7 +83,7 @@ function humanGate(dev: Task, call: Adapter, summary: string): never {
 const REJECTION_FIELDS = new Set(['error','message','code','reason','detail','details','result','data','payload'])
 const META_FIELDS = new Set(['runtimeId','timestamp','at','version','host'])
 const ID_FIELDS = new Set(['id','runtimeId','dispatchId','taskId','runId','sessionId','recipient','target','to'])
-const PROVIDERS = new Set(['codex','dsh','antigravity','claude','local'])
+const PROVIDERS = new Set(['codex','dsh','antigravity','local'])
 const COMMANDS = new Set(['orca','orca.exe','orca.cmd','orca-wf','orca-wf.cmd'])
 const INLINE_FLAGS = new Set(['--to','--environment','--item','--from','--type'])
 const VALUE_FLAGS = new Set([...INLINE_FLAGS,'--subject','--body','--body-file','--pairing-code'])
@@ -271,6 +271,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
     return reserve(current,'rework')
   })
   if (!reserved) return humanGate(dev,call,advice.summary)
+  const freshAgent = dev.agent
   const model = o.model ?? dev.model, effort = o.effort ?? dev.effort
   let freshReason = o.fresh ? 'flag' : dev.nextReworkFresh ? 'new_revision' :
     model !== dev.model || effort !== dev.effort ? 'model_or_effort_changed' :
@@ -299,7 +300,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       else uncertain = false
     }
     if (freshReason) {
-      preflight('codex',call,model)
+      preflight(freshAgent,call,model)
       if (dev.dispatchId) {
         const show = showWorker(call,dev)
         if (!reviewSettled(show)) throw new Error('Prior worker is still active or unverifiable: ' + dev.dispatchId)
@@ -313,7 +314,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       }
       const spec = ['[triad-wf role=dev delegation=' + dev.delegation + ']','Task: ' + id,dev.goal,
         'Writable paths only: ' + JSON.stringify(dev.writable),dev.verifyCmd && 'Verify: ' + dev.verifyCmd,subject,body].filter(Boolean).join('\n')
-      const args = ['worker-start','--agent','codex','--worktree',dev.worktree,'--spec',spec,'--task-title',subject]
+      const args = ['worker-start','--agent',freshAgent,'--worktree',dev.worktree,'--spec',spec,'--task-title',subject]
       if (model) args.push('--model',model)
       if (effort) args.push('--effort',effort)
       if (dev.item) args.push('--item',dev.item)
@@ -342,7 +343,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
         if (t.dispatchId) (t.previousDispatchIds ??= []).push(t.dispatchId)
         t.dispatchId = started.dispatchId
         t.orcaTaskId = started.taskId
-        Object.assign(t,{agent:'codex',model,effort})
+        Object.assign(t,{agent:freshAgent,model,effort})
       }
       clearReservation(t)
       delete t.pendingGateId

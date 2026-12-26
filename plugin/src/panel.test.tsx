@@ -58,7 +58,14 @@ test('edits all roster and role controls and saves the exact workspace profile',
     await ui.select(preset, 'custom')
     await ui.toggle({ label: 'Codex' })
     await ui.toggle({ label: 'DSH (DeepSeek Harness)' })
-    await ui.toggle({ label: 'Claude' })
+    assert.equal(ui.find({ label: 'Claude' }), null)
+    await ui.toggle({ label: 'AGY (Antigravity)' })
+    assert.equal(ui.valueOf({ label: '领袖 / 计划者 (Leader / Planner)' }), 'none')
+    await ui.select({ label: '领袖 / 计划者 (Leader / Planner)' }, 'antigravity')
+    assert.equal(ui.valueOf({ label: 'AGY (Antigravity)' }), true)
+    assert.ok(ui.find({ type: 'Text', text: /TRIAD_WF_.*runtime-config.json/ }))
+    assert.ok(ui.find({ type: 'Text', text: /sync-orca --apply.*orca bot set/ }))
+    assert.ok(ui.find({ type: 'Text', text: /新标签默认代理.*Orca 设置/ }))
     await ui.select({ label: '开发协作者 (Dev)' }, 'codex')
     await ui.select({ label: '独立审阅协作者 (Review)' }, 'none')
     await ui.select({ label: '只读调研协作者 (Research)' }, 'codex')
@@ -68,8 +75,8 @@ test('edits all roster and role controls and saves the exact workspace profile',
     assert.deepEqual(calls, [{
       scope: 'workspace', workspaceKey: 'demo',
       profile: {
-        enabled: true, preset: 'custom', collaborators: ['codex', 'claude'],
-        roles: { dev: 'codex', review: 'none', research: 'codex' }, delegation: 'required'
+        enabled: true, preset: 'custom', collaborators: ['antigravity', 'codex'],
+        roles: { leader: 'antigravity', dev: 'codex', review: 'none', research: 'codex' }, delegation: 'required'
       }
     }])
     assert.ok(ui.find({ type: 'Text', text: '已保存并同步状态栏' }))

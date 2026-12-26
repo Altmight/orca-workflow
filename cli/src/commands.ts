@@ -1,10 +1,12 @@
 import { join } from 'node:path'
 import { botName, isMode, resolveMode, type Bot } from '../../plugin/src/policy.ts'
 import { loadConfig, locked, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
+import { resolveRuntimeCollaboration, type RuntimeContext } from '../../plugin/src/collaboration.ts'
+import { syncOrca } from './sync-orca.ts'
 import { parse } from './arguments.ts'
 import { dispatch } from './dispatch.ts'
 import { advance, type Timing } from './advance.ts'
-import { exitConfirmed, isSettledReclaimable, orca, requireRelease, settledState, showWorker, type Adapter } from './orca-adapter.ts'
+import { exitConfirmed, isSettledReclaimable, orca, orcaCli, requireRelease, settledState, showWorker, type Adapter } from './orca-adapter.ts'
 import { assertUnchanged, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, release, reserve, task, transaction, type Task } from './state.ts'
 import { authorize, manualRework } from './rework.ts'
 import { accept, finish, recordVerdict } from './review.ts'
@@ -90,27 +92,33 @@ function summary(tasks: Task[], mode: string) {
   return {mode, active:active.length, pendingReviews:pending, reworkRemaining:remaining, frozen, text}
 }
 
-export function execute(argv: string[], call: Adapter = orca, timing: Timing = {}) {
+export function execute(argv: string[], call: Adapter = orca, timing: Timing = {}, hostCall = orcaCli) {
   const input = parse(argv)
   const {positionals:[command, arg, value], options:o, required} = input
   const config = loadConfig()
+  if (command === 'sync-orca') return syncOrca(config,{bot:o.bot as Bot | undefined, apply:!!o.apply},hostCall)
   const envId = process.env.ORCA_WF_WORKSPACE || process.env.TRIAD_WF_WORKSPACE
   const envMode = process.env.ORCA_WF_MODE || process.env.TRIAD_WF_MODE
   const context = workspaceKey(o.workspace || envId || process.cwd())
   const workspace = config.workspacePaths[context] ?? context
-  const modeFor = (cwd: string) => {
+  const contextFor = (cwd: string): RuntimeContext => {
+    const workspaceId = cwd === workspace || (envId && cwd === workspaceKey(process.cwd())) ? context : undefined
     const bot = botName(o.bot) ?? botName(process.env.ORCA_BOT_NAME) ?? botName(envId) ??
       botName(config.workspacePaths[envId ?? '']) ?? botName(process.cwd())
     if (bot && !o.workspace && (o['from-bot'] || config.workspaceModes[cwd] === undefined ||
         cwd === workspace || cwd === workspaceKey(process.cwd()))) {
-      return resolveMode(config,cwd,bot)
+      return {workspace:cwd, bot, mode:resolveMode(config,cwd,bot)}
     }
     if (envId && config.workspaceModes[envId] && workspaceKey(process.cwd()) === cwd &&
-        !config.workspaceModes[cwd]) return resolveMode(config,envId)
+        !config.workspaceModes[cwd]) return {workspace:cwd, workspaceId:envId, mode:resolveMode(config,envId)}
     if (!o.workspace && envId && isMode(envMode) && config.workspaceModes[cwd] === undefined &&
-        config.workspaceModes[envId] === undefined && (config.workspacePaths[envId] ?? workspaceKey(process.cwd())) === cwd) return envMode
-    return resolveMode(config,cwd)
+        config.workspaceModes[envId] === undefined && (config.workspacePaths[envId] ?? workspaceKey(process.cwd())) === cwd) {
+      return {workspace:cwd, workspaceId:envId, mode:envMode}
+    }
+    return {workspace:cwd, workspaceId, mode:resolveMode(config,cwd)}
   }
+  const modeFor = (cwd: string) => contextFor(cwd).mode
+  const collaborationFor = (cwd: string) => resolveRuntimeCollaboration(config,contextFor(cwd))
   if (command === 'mode') {
     const bot = o.bot as Bot | undefined
     if (bot && bot !== 'lead' && bot !== 'scholar') throw new Error('Unknown bot')
@@ -123,11 +131,14 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
       return {workspace,bot,mode:value}
     }
     if (arg && arg !== 'show') throw new Error('Expected mode show or set')
-    return {workspace,bot,mode:bot ? resolveMode(config,workspace,bot) : modeFor(workspace)}
+    const {mode,profile,source} = bot
+      ? resolveRuntimeCollaboration(config,{workspace,bot,mode:resolveMode(config,workspace,bot)})
+      : collaborationFor(workspace)
+    return {workspace,bot,mode,collaboration:{...profile,source}}
   }
   if (command === 'prune') return prune(o,timing.now?.())
-  if (command === 'advance') return advance(input,config,modeFor,call,timing)
-  if (command === 'dispatch') return dispatch(input,config,modeFor,call)
+  if (command === 'advance') return advance(input,config,collaborationFor,call,timing,hostCall)
+  if (command === 'dispatch') return dispatch(input,config,collaborationFor,call,hostCall)
   if (command === 'finish') return finish(arg,o,call)
   if (command === 'rework') return manualRework(arg,o,call)
   if (command === 'authorize-rework') return authorize(arg,required('gate'),required('reason'))

@@ -72,7 +72,7 @@ test('mode defaults, workspace changes, commands and runtime mirror', () => fixt
   for (const id of ['lead','scholar']) {
     await worker.emit('workspace.changed', {context: context(id)})
     assert.equal(last().id, 'triad-mode')
-    assert.equal(last().text, 'Triad: TEAM · Codex+DSH')
+    assert.equal(last().text, 'Triad: TEAM · AGY+Codex+DSH')
     assert.equal(last().tone, 'accent')
   }
   await worker.emit('workspace.changed', {context: context('project')})
@@ -97,7 +97,7 @@ test('launch tags, terminal context and review constraints', () => fixture(async
   const result = await worker.hooks.fire('agent.launch.before', launch)
   assert.deepEqual(worker.logs, [])
   assert.deepEqual(result, {
-    kind:'continue', event:{...launch,env:{ TRIAD_WF_MODE:'duo', TRIAD_WF_WORKSPACE:'project' }}
+    kind:'continue', event:{...launch,env:{ TRIAD_WF_MODE:'duo', TRIAD_WF_WORKSPACE:'project', TRIAD_WF_LEADER:'antigravity', TRIAD_WF_COLLABORATORS:'antigravity,dsh' }}
   })
   await worker.emit('workspace.changed', {context:context('other')})
   const text = '[triad-wf role=review] check'
@@ -207,8 +207,8 @@ test('only a read-only directive can satisfy review policy, never the task name'
 }))
 
 const custom = normalizeProfile({
-  ...presetProfile('team'), preset: 'custom', collaborators: ['claude', 'codex'],
-  roles: { dev: 'claude', review: 'codex', research: 'claude' }, delegation: 'required'
+  ...presetProfile('team'), preset: 'custom', collaborators: ['antigravity', 'codex'],
+  roles: { leader: 'codex', dev: 'antigravity', review: 'codex', research: 'antigravity' }, delegation: 'required'
 })
 
 function runtimeStore() {
@@ -257,9 +257,9 @@ test('global and canonical workspace saves persist both stores, post snapshots a
   assert.equal(loadConfig().workspaceModes.project, undefined)
   assert.deepEqual(worker.posts.at(-1), { event: 'triad.state.changed', payload: state })
   const status = worker.host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string; tone: string }
-  assert.equal(status.text, 'Triad: TEAM · Codex+Claude')
+  assert.equal(status.text, 'Triad: TEAM · AGY+Codex')
   assert.equal(status.tone, 'accent')
-  assert.match(status.tooltip, /Workspace override.*custom.*Dev: Claude.*Review: Codex.*Research: Claude/)
+  assert.match(status.tooltip, /Workspace override.*custom.*Leader: Codex.*Dev: AGY.*Review: Codex.*Research: AGY/)
   const reset = await worker.request('triad.workspace.reset', { workspaceKey: key })
   assert.equal(reset.effective.mode, 'duo')
   assert.equal(reset.workspaceOverride, null)
@@ -333,11 +333,15 @@ test('stale workspace writes are rejected and global saves work without focus', 
 
 test('custom role addendum preserves the review guard and skips non-orchestration prompts', () => fixture(async worker => {
   await worker.request('triad.config.save', { scope: 'workspace', profile: custom })
+  const started = await worker.hooks.fire('agent.launch.before', launch)
+  assert.equal(started.kind, 'continue')
+  assert.equal(started.event.env.TRIAD_WF_LEADER, 'codex')
+  assert.equal(started.event.env.TRIAD_WF_COLLABORATORS, 'antigravity,codex')
   const text = '[triad-wf role=review] inspect'
   const review = await worker.hooks.fire('agent.prompt.before', prompt(text))
   assert.equal(review.kind, 'continue')
   assert.ok(review.event.prompt.startsWith(reviewHeader + '\n' + text + '\n'))
-  assert.match(review.event.prompt, /codex\+claude.*dev=claude.*review=codex.*research=claude.*required/)
+  assert.match(review.event.prompt, /leader=codex collaborators=antigravity\+codex.*dev=antigravity.*review=codex.*research=antigravity.*required/)
   assert.equal((await worker.hooks.fire('agent.prompt.before', prompt(text + ' write=true'))).kind, 'deny')
   const driving = { ...prompt(text), inputKind: 'driving' as const }
   assert.deepEqual(await worker.hooks.fire('agent.prompt.before', driving), { kind: 'continue', event: driving })
@@ -401,7 +405,7 @@ test('memory-only checks never read or overwrite runtime files, including settin
     assert.deepEqual(saved.workspaceOverride, custom)
     assert.equal((await worker.hooks.fire('agent.launch.before', { ...launch, workspaceId: 'other' })).kind, 'continue')
     assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('inspect'))).kind, 'continue')
-    assert.match(String(await worker.command('triad.status')), /Codex\+Claude/)
+    assert.match(String(await worker.command('triad.status')), /AGY\+Codex/)
     const reset = await worker.request('triad.workspace.reset', { workspaceKey: '/demo' })
     assert.equal(reset.workspaceOverride, null)
     assert.deepEqual(worker.logs, [])
@@ -521,7 +525,7 @@ test('a structured short bot override wins over a legacy canonical path on resto
     results: { 'workspace.readContext': context('opaque'), 'workspace.list': leadList }
   }))
 
-test('a custom Claude roster survives canonical focus, disable, re-enable and reset via either alias', () =>
+test('a custom AGY roster survives canonical focus, disable, re-enable and reset via either alias', () =>
   fixture(async worker => {
     worker.host.respond('workspace.list', leadList)
     await worker.emit('workspace.changed', { context: context('opaque') })
@@ -742,7 +746,8 @@ test('read-only status, launch and prompt honor botOverrides off when a locked c
     const tagged = { ...launch, workspaceId: 'lead', command: 'codex --orchestration' }
     assert.deepEqual(await worker.hooks.fire('agent.launch.before', tagged), {
       kind: 'continue',
-      event: { ...tagged, env: { TRIAD_WF_MODE: 'off', TRIAD_WF_WORKSPACE: 'lead' } }
+      event: { ...tagged, env: { TRIAD_WF_MODE: 'off', TRIAD_WF_WORKSPACE: 'lead',
+        TRIAD_WF_LEADER: 'antigravity', TRIAD_WF_COLLABORATORS: 'antigravity,dsh' } }
     })
     assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev]'))).kind, 'deny')
     unlinkSync(lock)
@@ -762,7 +767,8 @@ test('read-only status, launch and prompt honor botOverrides duo when a locked c
     const untagged = { ...launch, workspaceId: 'lead' }
     assert.deepEqual(await worker.hooks.fire('agent.launch.before', untagged), {
       kind: 'continue',
-      event: { ...untagged, env: { TRIAD_WF_MODE: 'duo', TRIAD_WF_WORKSPACE: 'lead' } }
+      event: { ...untagged, env: { TRIAD_WF_MODE: 'duo', TRIAD_WF_WORKSPACE: 'lead',
+        TRIAD_WF_LEADER: 'antigravity', TRIAD_WF_COLLABORATORS: 'antigravity,dsh' } }
     })
     assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev]'))).kind, 'continue')
     unlinkSync(lock)

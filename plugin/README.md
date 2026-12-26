@@ -9,15 +9,32 @@ Lead and scholar default to team. Ordinary workspaces start off.
 
 Open **Triad Collaboration** in the right sidebar. Choose **全局默认** for
 the global default or **当前工作区** to override the focused workspace.
-Select Team, Duo, or a custom roster and assign development, independent
-review, research and research delegation. Save to update the status bar.
+Team assigns Leader / Planner to AGY (Antigravity), development and independent
+review to Codex, and research to DSH (DeepSeek Harness). Duo pairs AGY leadership
+with DSH development and research, disables review and forbids delegation.
+Choose Custom to edit all four roles and the research delegation policy.
+AGY and Codex can fill any role. DSH can develop or research. Save to update
+the status bar. Older custom profiles without a leader gain AGY on upgrade.
+An explicit **无** keeps the role disabled.
 Turning collaboration off preserves the roster for the next time you enable it.
 
 Workspace profiles take precedence, followed by legacy CLI workspace or bot
 overrides, the saved global profile and finally Orca Settings. Use
 **恢复继承全局默认** to remove both local overrides. Mode commands update the
 focused workspace. Custom roles are included in orchestration prompts.
-The CLI continues to use the derived team, duo or off mode.
+The CLI reads role assignments for each dispatch, including review from
+`advance` and delegated research. Check the effective profile with
+`orca-wf mode show --json`.
+
+## Orca configuration sync
+
+`orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]` compares each bot's
+current agent with its Leader / Planner. Preview is read-only. Add `--apply`
+to update differing agents via `orca bot set`. Switching an agent clears the
+bot's previous model and options. Missing bots, disabled collaboration
+and unassigned leaders cause no bot changes. Saving the panel does not run this
+command. Change Orca's global and new-tab default agent in Settings. There is
+no public plugin or CLI write API for it.
 
 When reloading the plugin, Orca may ask you to approve the trusted worker
 again. The panel uses the same five capabilities.
@@ -32,8 +49,9 @@ Orca defaults. The installed Orca CLI requires a model when passing effort.
 
 Orca 1.4.316 requires a kebab-case status item ID, so triad-mode invokes
 triad.mode.cycle. Its launch hook rejects ORCA_* environment additions.
-The worker supplies TRIAD_WF_MODE and TRIAD_WF_WORKSPACE instead. The CLI
-reads those aliases and also accepts ORCA_WF_MODE and ORCA_WF_WORKSPACE.
+The worker supplies `TRIAD_WF_MODE`, `TRIAD_WF_WORKSPACE`, `TRIAD_WF_LEADER`
+and comma-separated `TRIAD_WF_COLLABORATORS`. The CLI reads the mode and
+workspace aliases and also accepts ORCA_WF_MODE and ORCA_WF_WORKSPACE.
 
 The launch event has no inputKind. Duo refuses Codex when the command contains
 a workflow or orchestration marker or the environment has a TRIAD_WF tag.

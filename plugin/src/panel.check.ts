@@ -4,8 +4,8 @@ import { normalizeProfile, presetProfile, type CollaborationProfile } from './co
 const team = presetProfile('team')
 const duo = presetProfile('duo')
 const custom = normalizeProfile({
-  ...team, preset: 'custom', collaborators: ['codex', 'claude'],
-  roles: { dev: 'claude', review: 'codex', research: 'claude' }, delegation: 'required'
+  ...team, preset: 'custom', collaborators: ['antigravity', 'codex'],
+  roles: { leader: 'codex', dev: 'antigravity', review: 'codex', research: 'antigravity' }, delegation: 'required'
 })
 
 function scenario(global: CollaborationProfile, override?: CollaborationProfile, focused = true) {
@@ -19,7 +19,7 @@ function scenario(global: CollaborationProfile, override?: CollaborationProfile,
       'workspace.readContext': focused ? { workspaceId, displayName: 'Elephantfish', branch: 'main', terminals: [] } : null,
       'workspace.list': { workspaces: [], truncated: false },
       'agents.list': { agents: focused ? [
-        { terminalId: 'dev', title: 'Dev', agent: 'codex', state: 'working', stateStartedAt: 1 }
+        { terminalId: 'dev', title: 'Dev', agent: (override ?? global).roles.dev, state: 'working', stateStartedAt: 1 }
       ] : [] },
       'statusBar.update': { ok: true }
     }

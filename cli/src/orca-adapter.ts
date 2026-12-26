@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path'
 export type Adapter = (args: string[], cwd: string) => Record<string, any>
 
 const OUTER_ENVELOPES = new WeakMap<object, Record<string,any>>()
+const RAW_RESULTS = new WeakMap<object, Record<string,any>>()
 const MAX_NODES = 10000
 
 function parsedOutput(stdout: unknown) {
@@ -95,6 +96,7 @@ function unwrapResult(json: Record<string,any>) {
   // Keep every outer envelope field (including ones that conflict with inner
   // result keys) out-of-band so JSON keys can never collide with or mask it.
   OUTER_ENVELOPES.set(merged,outer)
+  RAW_RESULTS.set(merged,inner)
   return merged
 }
 
@@ -111,6 +113,159 @@ export function orcaTimeoutMs(args: string[]) {
 
 export const orca: Adapter = (args, cwd) => {
   const command = args[0] === 'worktree' ? args : ['orchestration', ...args]
+  return runOrca(command,args,cwd)
+}
+
+export function orcaCli(args: string[], cwd = process.cwd()) {
+  return runOrca(args,args,cwd)
+}
+
+// Accept the raw CLI envelope as well as an already-unwrapped adapter response.
+export function hostResult(report: Record<string,any>) {
+  checked(report)
+  const outer = getOuterEnvelope(report)
+  if (outer) checked(outer)
+  // RPC metadata such as id belongs to the transport, not to a direct result map.
+  const data = checked(RAW_RESULTS.get(report) ?? (Object.hasOwn(report,'result') ? report.result : report))
+  if (typeof data !== 'object' || [outer ?? report,report,data].some(row => row.success === false ||
+      ['error','failed','rejected'].includes(row.status))) {
+    throw new Error('Invalid Orca response')
+  }
+  return data
+}
+
+const writeStatuses = new Set(['ok','updated','synced','applied','succeeded'])
+const readStatuses = new Set([...writeStatuses,'ready','active','idle','running'])
+
+export function hostRejected(row: Record<string,any>, operation: 'read' | 'write') {
+  const statuses = operation === 'read' ? readStatuses : writeStatuses
+  return row.ok === false || row.success === false || row.updated === false || row.applied === false ||
+    row.unreachable === true || row.reachable === false || row.installed === false ||
+    row.changed === false || !!row.error || (Array.isArray(row.errors) ? row.errors.length > 0 : !!row.errors) ||
+    (typeof row.status === 'string' && !statuses.has(row.status))
+}
+
+function plainRecord(value: unknown): value is Record<string,any> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === null || prototype === Object.prototype
+}
+
+export function exactToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value === value.trim()
+}
+
+// All consumers must follow the same nested bot chain, including map entries
+// and rows whose only identity is an alias.
+export function* botChain(row: Record<string,any>, failure: Error) {
+  const seen = new Set<object>()
+  while (true) {
+    if (!plainRecord(row) || seen.has(row)) throw failure
+    seen.add(row)
+    yield row
+    if (row.bot === undefined || typeof row.bot === 'string') return
+    row = row.bot
+  }
+}
+
+export function collectBotIdentities(row: Record<string,any>, failure: Error) {
+  const names = new Set<string>()
+  for (const layer of botChain(row,failure)) {
+    for (const name of [layer.name,layer.botName,typeof layer.bot === 'string' ? layer.bot : undefined]) {
+      if (name === undefined) continue
+      if (!exactToken(name)) throw failure
+      names.add(name)
+    }
+  }
+  return names
+}
+
+export function checkBotChain(layer: Record<string,any>, operation: 'read' | 'write',
+  targets: readonly string[] | undefined, expectedAgent: string | undefined, invalid: Error) {
+  if (expectedAgent !== undefined && !exactToken(expectedAgent)) throw invalid
+  for (const node of botChain(layer,invalid)) {
+    if (hostRejected(node,operation)) throw invalid
+    for (const agent of [node.agent,node.defaultAgent]) {
+      if (agent === undefined) continue
+      if (!exactToken(agent) || (expectedAgent !== undefined && agent !== expectedAgent)) throw invalid
+    }
+    if (node.unreachable === undefined) continue
+    if (!Array.isArray(node.unreachable)) throw invalid
+    for (const entry of node.unreachable) {
+      const names = collectBotIdentities(typeof entry === 'string' ? {name:entry} : entry,invalid)
+      if (names.size !== 1 || !targets || targets.some(bot => names.has(bot))) throw invalid
+    }
+  }
+}
+
+function checkBotEnvelope(layer: Record<string,any>, single: Record<string,any> | undefined,
+  targets: readonly string[] | undefined, invalid: Error) {
+  checkBotChain(layer,'read',targets,single?.agent,invalid)
+  if (layer === single || !['name','botName','bot'].some(key => Object.hasOwn(layer,key))) return
+  // A list must never be scoped to one bot. A single result may repeat its identity.
+  if (!single) throw invalid
+  const names = collectBotIdentities(single,invalid)
+  for (const name of collectBotIdentities(layer,invalid)) names.add(name)
+  if (names.size !== 1) throw invalid
+}
+
+function normalizeHostRows(rows: unknown, key: 'agents' | 'bots', singleBot: boolean, invalid: Error): Record<string,any>[] {
+  const identity = key === 'bots' ? 'name' : 'id'
+  if (Array.isArray(rows)) return Array.from(rows,row => {
+    if (key !== 'agents' || typeof row !== 'string') return row
+    if (!exactToken(row)) throw invalid
+    return {id:row}
+  })
+  if (!plainRecord(rows)) throw invalid
+  if (singleBot || (key === 'agents' && Object.hasOwn(rows,'id'))) return [rows]
+  return Object.entries(rows).map(([id,entry]) => {
+    if (!exactToken(id)) throw invalid
+    if (key === 'bots' && typeof entry === 'string') {
+      if (!exactToken(entry)) throw invalid
+      return {name:id,agent:entry}
+    }
+    if (!plainRecord(entry)) throw invalid
+    if (key === 'bots') {
+      for (const name of collectBotIdentities(entry,invalid)) if (name !== id) throw invalid
+    } else if (Object.hasOwn(entry,'id') && entry.id !== id) throw invalid
+    return { ...entry, [identity]:id }
+  })
+}
+
+export function hostRows(report: Record<string,any>, key: 'agents' | 'bots', targets?: readonly string[]): Record<string,any>[] {
+  const data = hostResult(report)
+  const invalid = new Error('Invalid Orca ' + key + ' list response')
+  const rows = Object.hasOwn(data,key) ? data[key] : data
+  const singleBot = key === 'bots' && plainRecord(rows) && Object.hasOwn(rows,'agent') &&
+    ['name','botName','bot'].some(field => Object.hasOwn(rows,field))
+  // Validate the two original layers independently, including conflicting fields.
+  for (const layer of new Set([getOuterEnvelope(report) ?? report,data])) {
+    if (key === 'bots' && !Array.isArray(layer)) checkBotEnvelope(layer,singleBot ? rows : undefined,targets,invalid)
+    else if (hostRejected(layer,'read')) throw invalid
+  }
+  const records = normalizeHostRows(rows,key,singleBot,invalid)
+  const agentIds = new Set<string>()
+  let hasDefault = false
+  for (const row of records) {
+    if (!plainRecord(row)) throw invalid
+    if (key === 'bots') {
+      if (collectBotIdentities(row,invalid).size !== 1 || !exactToken(row.agent)) throw invalid
+      checkBotChain(row,'read',targets,row.agent,invalid)
+      continue
+    }
+    if (!exactToken(row.id) || agentIds.has(row.id) ||
+        (row.default !== undefined && typeof row.default !== 'boolean')) throw invalid
+    agentIds.add(row.id)
+    if (row.default === true) {
+      if (hasDefault) throw invalid
+      hasDefault = true
+    }
+    if (hostRejected(row,'read')) throw new Error('Invalid Orca installed agent: ' + row.id)
+  }
+  return records
+}
+
+function runOrca(command: string[], args: string[], cwd: string) {
   const timeout = orcaTimeoutMs(args)
   let input: string | undefined
   const flag = args[0] === 'send' ? '--body' : '--spec'

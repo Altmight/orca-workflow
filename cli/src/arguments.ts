@@ -19,6 +19,7 @@ export const help = [
   '  status [--full] [--workspace path] [--active] [--limit n]',
   '  prune [--older-than 7d|24h|30m] [--all] [--dry-run] [--keep-audit n]',
   '  sync [--workspace path]',
+  '  sync-orca [--bot lead|scholar] [--apply] [--json] (read-only unless --apply)',
   '  checkpoint --cwd abs --summary text [--next text]',
   '',
   'advance waits for one stage only (--timeout defaults to 1800 seconds).',
@@ -31,7 +32,7 @@ export function parse(args: string[]) {
   const positionals: string[] = []
   const options: Record<string, string> = Object.create(null)
   const writable: string[] = []
-  const booleans = ['isolate','high-risk','from-bot','full','json','auto-rework','wait','allow-empty','fresh','all','active','dry-run']
+  const booleans = ['isolate','high-risk','from-bot','full','json','auto-rework','wait','allow-empty','fresh','all','active','dry-run','apply']
   const values = 'workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
@@ -51,6 +52,13 @@ export function parse(args: string[]) {
     return options[key]
   }
   if (positionals.length > (positionals[0] === 'mode' ? 3 : 2)) throw new Error('Unexpected argument')
+  if (positionals[0] === 'sync-orca') {
+    if (positionals.length !== 1) throw new Error('Unexpected argument')
+    if (options.bot && !['lead','scholar'].includes(options.bot)) throw new Error('Unknown bot')
+    if (writable.length || Object.keys(options).some(key => !['bot','apply','json'].includes(key))) {
+      throw new Error('Expected sync-orca [--bot lead|scholar] [--apply] [--json]')
+    }
+  } else if (options.apply) throw new Error('--apply requires sync-orca')
   if (options['verify-cmd'] && (positionals[0] !== 'dispatch' || positionals[1] !== 'dev')) {
     throw new Error('--verify-cmd requires dispatch dev')
   }

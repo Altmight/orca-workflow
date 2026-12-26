@@ -1,8 +1,11 @@
+import type { CollaborationStore } from './collaboration.ts'
+
 export const modes = ['off', 'team', 'duo'] as const
 export type Mode = typeof modes[number]
 export type Bot = 'lead' | 'scholar'
 export type Profile = { model?: string; effort?: string }
 export type RuntimeConfig = {
+  collaboration?: CollaborationStore
   defaultWorkspaceMode: Mode
   leadBotMode: Mode
   scholarBotMode: Mode

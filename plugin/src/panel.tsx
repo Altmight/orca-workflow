@@ -56,10 +56,13 @@ function discard(key: string) {
 }
 
 const presetLabels = { team: 'Team', duo: 'Duo', custom: 'Custom' }
+const labels = { ...names, antigravity: 'AGY (Antigravity)' }
 const descriptions = {
-  codex: '代码实现与独立只读审阅', dsh: '只读源码调研 / 轻量开发', claude: '可选代码开发或审阅协作者'
+  antigravity: '领袖 / 计划者，统筹决策与验收（亦可参与开发或调研）',
+  codex: '代码实现、独立审阅或规划协作',
+  dsh: '只读源码调研 / 轻量开发（不负责领袖与审阅）'
 }
-const roleLabels = { dev: '开发协作者 (Dev)', review: '独立审阅协作者 (Review)', research: '只读调研协作者 (Research)' }
+const roleLabels = { leader: '领袖 / 计划者 (Leader / Planner)', dev: '开发协作者 (Dev)', review: '独立审阅协作者 (Review)', research: '只读调研协作者 (Research)' }
 
 function form(snapshot: PanelStateSnapshot, target: Scope) {
   const local = target === 'workspace'
@@ -120,17 +123,16 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
           ? presetProfile(value) : { ...profile, preset: 'custom' })} />
         <Stack gap="sm">
           <Text weight="semibold">选择参与协作者</Text>
-          {collaborators.map(id => <Checkbox key={id} label={id === 'dsh' ? 'DSH (DeepSeek Harness)' : names[id]}
+          {collaborators.map(id => <Checkbox key={id} label={id === 'dsh' ? 'DSH (DeepSeek Harness)' : labels[id]}
             description={descriptions[id]} checked={profile.collaborators.includes(id)} disabled={busy}
             onChange={checked => edit(applyCollaboratorToggle(profile, id, checked))} />)}
         </Stack>
         <Collapsible title="角色分工明细" open={read(details) ?? profile.preset === 'custom'}
           onChange={open => set(details, open)}>
           <Stack gap="sm">
-            <Text muted size="sm">协调者 · Antigravity</Text>
-            {(['dev', 'review', 'research'] as const).map(role =>
+            {(['leader', 'dev', 'review', 'research'] as const).map(role =>
               <Select key={role} label={roleLabels[role]} value={profile.roles[role]} disabled={busy}
-                options={[...eligible[role].map(value => ({ value, label: names[value] })), { value: 'none', label: '无' }]}
+                options={[...eligible[role].map(value => ({ value, label: labels[value] })), { value: 'none', label: '无' }]}
                 onChange={value => edit(applyRoleChange(profile, role, value as RoleAgent))} />)}
             <Select label="调研委派策略 (Delegation)" value={profile.delegation} disabled={busy} options={[
               { value: 'auto', label: '自动 (auto)' }, { value: 'required', label: '必须 (required)' },
@@ -189,6 +191,13 @@ export default function Panel() {
         <Tab value="workspace" label="当前工作区" disabled={read(saving)}>{target === 'workspace' && form(snapshot, target)}</Tab>
         <Tab value="global" label="全局默认" disabled={read(saving)}>{target === 'global' && form(snapshot, target)}</Tab>
       </Tabs>
+      <Card title="Orca 配置同步">
+        <Stack gap="xs">
+          <Text size="sm">实时同步：保存后，Orca 状态栏、启动与提示词钩子（TRIAD_WF_*）和 orca-wf 命令行角色派发共用 ~/.orca-workflow/runtime-config.json。</Text>
+          <Text size="sm">按需同步：终端运行 orca-wf sync-orca 预览，运行 orca-wf sync-orca --apply 可通过官方 orca bot set 将 lead / scholar 对齐各自的领袖角色。切换代理会清除该机器人原有的模型和选项。</Text>
+          <Text muted size="sm">平台边界：Orca 全局和新标签默认代理无插件写入接口，请在 Orca 设置中修改。</Text>
+        </Stack>
+      </Card>
     </Stack> : !read(error) && <Spinner label="正在加载协作配置" />}
   </Stack>
 }

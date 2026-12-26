@@ -45,6 +45,37 @@ reason after reconciling it. This resumes tracking the task and preserves
 its lease until accepted or stopped. An unknown launch with no dispatch ID
 is retired by explicit unfreeze. Checkpoint refuses active or frozen work.
 
+## Roles and Orca settings
+
+Run `orca-wf mode show --json` to inspect the effective profile, including its
+source, roster, roles and delegation. Select `--workspace path|id` or
+`--bot lead|scholar` to inspect a specific target. The plugin and CLI share
+`runtime-config.json` in `ORCA_WF_HOME` (default `~/.orca-workflow`).
+A compatible mode preserves custom roles. A different mode uses its preset.
+Turning collaboration off blocks dispatch.
+
+Team defaults to AGY (Antigravity) as Leader / Planner, Codex for development
+and independent review, and DSH (DeepSeek Harness) for read-only research.
+Duo defaults to AGY leadership and DSH development and research. In Custom,
+AGY and Codex can fill all roles. DSH can only develop or research.
+`dispatch` selects each configured role, including research for sub-research
+and review for `advance`. An unassigned role blocks that dispatch.
+Team dev inherits research delegation unless you pass `--delegation`.
+
+```sh
+orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]
+```
+
+By default this reads `orca bot list` and `orca agent installed` and reports
+both bots. JSON includes CLI dispatch, plugin hooks, bot comparisons and the
+global default. The first two describe the shared configuration path. They
+do not probe plugin activation. Only `--apply` calls `orca bot set` for drift
+from the effective Leader / Planner. Switching agents clears the bot's old model
+and options for future chats and automations. Missing bots, disabled collaboration and
+unassigned leaders are left alone. Install the target agent before applying.
+Orca exposes no public plugin or CLI write API for the global and new-tab
+default agent. Change it in Orca Settings.
+
 ## Advance one team stage
 
 ```sh
@@ -86,7 +117,7 @@ orca-wf authorize-rework parser --gate gate_ID --reason "Approved another revisi
 Supply either `--feedback text` or a UTF-8 `--feedback-file path`. Rework
 normally sends structured findings to the existing dispatch to reuse
 the session and prompt cache. Long messages travel over stdin. Use
-`--fresh` to start a clean Codex session on the same worktree. Changing
+`--fresh` to start a clean session with the original developer agent on the same worktree. Changing
 `--model` or `--effort`, authorizing a revision, or a confirmed unusable
 session also selects a fresh start. These options apply to automatic
 rework from `finish` and `advance` too. The prior worker must be settled
@@ -185,8 +216,8 @@ CLI also rechecks the workspace digest inside the final transaction.
 Orca calls, including worker startup, default to 60 seconds. Set
 `ORCA_CLI_TIMEOUT_MS` to a positive integer in milliseconds to override both.
 
-Dispatch checks local Codex binaries on Windows and the configured DSH ACP
-route and credential keys. Run `node scripts/doctor.mjs --json` to diagnose
+Dispatch checks the selected agent. AGY requires `antigravity` in `orca agent installed --json`.
+Codex checks local binaries on Windows. DSH checks its ACP route and credential keys. Run `node scripts/doctor.mjs --json` to diagnose
 configuration. `ORCA_WF_PREFLIGHT=1` enables checks for mock adapters too.
 `ORCA_WF_SKIP_PREFLIGHT=1` explicitly skips dispatch checks and takes precedence.
 

@@ -1,18 +1,15 @@
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { botName, fromSettings, isMode, modes, promptPolicy, taggedLaunch, type Bot, type RuntimeConfig } from './policy.ts'
+import { botName, fromSettings, isMode, modes, promptPolicy, resolveMode, taggedLaunch, type Bot, type RuntimeConfig as Config } from './policy.ts'
 import { loadConfig as loadRuntime, readJson, runtimePaths, updateConfig, workspaceKey as canonicalPath } from './runtime.ts'
 import {
   deriveMode, formatPromptPolicyAddendum, formatStatusBar, normalizeProfile, normalizeStore, profileFromMode,
-  resolveCollaboration, type CollaborationProfile, type CollaborationStore, type Mode
+  resolveRuntimeCollaboration, type CollaborationProfile, type CollaborationStore, type Mode
 } from './collaboration.ts'
 import type { PanelStateSnapshot, Scope } from './protocol'
 
 type Context = PluginEvents['workspace.changed']['context']
 type Target = { id: string; bot?: Bot }
-// Until the first global save, lead and scholar still inherit their own Settings defaults.
-type Store = CollaborationStore & { globalSaved?: false }
-type Config = RuntimeConfig & { collaboration?: Store }
-type ModeMaps = Pick<RuntimeConfig, 'workspaceModes' | 'botOverrides'>
+type ModeMaps = Pick<Config, 'workspaceModes' | 'botOverrides'>
 
 function busyLock(error: unknown) {
   return error instanceof Error && error.message.startsWith('Busy lock:')
@@ -236,11 +233,8 @@ export default async function activate(orca: OrcaWorkerApi) {
   function resolve(config: Config, target: Target) {
     const key = keyFor(config, target.bot ?? target.id)
     const bot = target.bot ?? botName(key)
-    const fallbackMode = bot ? config[bot === 'lead' ? 'leadBotMode' : 'scholarBotMode'] : config.defaultWorkspaceMode
-    const store: Store = config.collaboration ?? normalizeStore(null, fallbackMode)
-    return resolveCollaboration({
-      store: bot && store.globalSaved === false ? { ...store, global: profileFromMode(fallbackMode) } : store,
-      workspaceKey: key, fallbackMode
+    return resolveRuntimeCollaboration(config, {
+      workspace: key, workspaceId: target.id, bot, mode: resolveMode(config, key, bot)
     })
   }
 
@@ -298,7 +292,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     await writeConfig(current => {
       if (!last) {
         const input = saved ?? current.collaboration
-        const restored: Store = normalizeStore(input, defaults.defaultWorkspaceMode)
+        const restored = normalizeStore(input, defaults.defaultWorkspaceMode)
         if (saved && current.collaboration) {
           const previous = normalizeStore(current.collaboration, defaults.defaultWorkspaceMode)
           restored.workspaces = { ...previous.workspaces, ...restored.workspaces }
@@ -410,14 +404,17 @@ export default async function activate(orca: OrcaWorkerApi) {
       bot: botName(event.env.ORCA_BOT_NAME) ?? botName(id) ?? botName(config.workspacePaths[id]) ??
         (id === active.id ? active.bot : undefined)
     }
-    const { mode } = resolve(config, target)
+    const { mode, profile } = resolve(config, target)
     if (mode === 'duo' && event.agent === 'codex' && taggedLaunch(event.command, event.env)) {
       return { deny: 'DUO orchestration requires a dsh worker. Switch to TEAM for Codex.' }
     }
     if (event.terminalId) terminals.set(event.terminalId, target)
     // Orca reserves ORCA_* in hook env. Pass a portable alias and the opaque
     // workspace identity, avoiding injection of local paths into WSL/SSH.
-    return next({ ...event, env: { ...event.env, TRIAD_WF_MODE: mode, TRIAD_WF_WORKSPACE: id } })
+    return next({ ...event, env: {
+      ...event.env, TRIAD_WF_MODE: mode, TRIAD_WF_WORKSPACE: id,
+      TRIAD_WF_LEADER: profile.roles.leader, TRIAD_WF_COLLABORATORS: profile.collaborators.join(',')
+    } })
   })
   orca.hooks.on('agent.prompt.before', (event, next) => {
     if (event.inputKind !== 'orchestration') return

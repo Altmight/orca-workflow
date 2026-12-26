@@ -22,7 +22,7 @@ export function atomicWrite(file: string, text: string) {
 export type Task = {
   id: string
   role: 'dev' | 'research' | 'sub-research' | 'review'
-  agent: 'codex' | 'dsh'
+  agent: 'antigravity' | 'codex' | 'dsh'
   mode: Mode
   delegation: string
   goal: string

@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import {
   applyCollaboratorToggle, applyRoleChange, deriveMode, formatPromptPolicyAddendum, formatStatusBar,
-  normalizeProfile, normalizeStore, presetProfile, profileFromMode, resolveCollaboration,
+  collaborators, eligible, normalizeProfile, normalizeStore, presetProfile, profileFromMode, resolveCollaboration,
   type CollaborationProfile
 } from './collaboration.ts'
 
@@ -13,16 +13,16 @@ const resolve = (global: CollaborationProfile) => resolveCollaboration({
 
 test('presets enforce the canonical roster, roles and delegation and remember solo preferences', () => {
   assert.deepEqual(team, {
-    enabled: true, preset: 'team', collaborators: ['codex', 'dsh'],
-    roles: { dev: 'codex', review: 'codex', research: 'dsh' }, delegation: 'auto'
+    enabled: true, preset: 'team', collaborators: ['antigravity', 'codex', 'dsh'],
+    roles: { leader: 'antigravity', dev: 'codex', review: 'codex', research: 'dsh' }, delegation: 'auto'
   })
   assert.deepEqual(duo, {
-    enabled: true, preset: 'duo', collaborators: ['dsh'],
-    roles: { dev: 'dsh', review: 'none', research: 'dsh' }, delegation: 'forbidden'
+    enabled: true, preset: 'duo', collaborators: ['antigravity', 'dsh'],
+    roles: { leader: 'antigravity', dev: 'dsh', review: 'none', research: 'dsh' }, delegation: 'forbidden'
   })
   assert.deepEqual(normalizeProfile({ ...duo, preset: 'team' }), team)
   assert.deepEqual(normalizeProfile({ ...team, preset: 'duo' }), duo)
-  const custom = applyRoleChange(team, 'review', 'claude')
+  const custom = applyRoleChange(team, 'review', 'antigravity')
   const solo = profileFromMode('off', custom)
   assert.equal(deriveMode(solo), 'off')
   assert.deepEqual({ ...solo, enabled: true }, custom)
@@ -32,11 +32,11 @@ test('normalization filters malformed values, sorts collaborators and repairs in
   assert.deepEqual(normalizeProfile({ preset: 'bad', enabled: 1 }, duo), duo)
   const profile = normalizeProfile({
     preset: 'custom', collaborators: ['claude', 'dsh', null, 'claude', 'other'], delegation: 'bad',
-    roles: { dev: 'codex', review: 'dsh', research: 'none' }
+    roles: { dev: 'claude', review: 'dsh', research: 'none' }
   })
-  assert.deepEqual(profile.collaborators, ['dsh', 'claude'])
+  assert.deepEqual(profile.collaborators, ['antigravity', 'dsh'])
   assert.equal(profile.delegation, 'auto')
-  assert.deepEqual(profile.roles, { dev: 'dsh', review: 'claude', research: 'none' })
+  assert.deepEqual(profile.roles, { leader: 'antigravity', dev: 'dsh', review: 'antigravity', research: 'none' })
   const store = normalizeStore({ workspaces: { x: profile, y: null, z: 'broken' } }, 'duo')
   assert.deepEqual(store.global, duo)
   assert.deepEqual(Object.keys(store.workspaces), ['x'])
@@ -44,27 +44,65 @@ test('normalization filters malformed values, sorts collaborators and repairs in
   assert.equal(deriveMode(normalizeStore(null).global), 'off')
 })
 
+test('partial custom profiles inherit omitted roles while legacy leaders and removed agents migrate', () => {
+  const fallback = normalizeProfile({
+    ...team, preset: 'custom',
+    roles: { leader: 'codex', dev: 'dsh', review: 'none', research: 'antigravity' }
+  })
+  const partial = normalizeProfile({ preset: 'custom', roles: { leader: 'none' } }, fallback)
+  assert.deepEqual(partial.roles, { ...fallback.roles, leader: 'none' })
+  const legacy = normalizeProfile({ preset: 'custom', roles: { dev: 'claude' } }, fallback)
+  assert.deepEqual(legacy.roles, { ...fallback.roles, leader: 'antigravity', dev: 'codex' })
+  const limited = normalizeProfile({ preset: 'custom', collaborators: ['codex'], roles: { leader: 'codex' } }, fallback)
+  assert.deepEqual(limited.roles, { leader: 'codex', dev: 'codex', review: 'none', research: 'codex' })
+})
+
 test('roster edits reassign absent agents and fill available roles without mutating presets', () => {
   const light = applyCollaboratorToggle(team, 'codex', false)
-  assert.equal(deriveMode(light), 'duo')
-  assert.deepEqual(light.roles, duo.roles)
-  const empty = applyCollaboratorToggle(light, 'dsh', false)
+  assert.equal(deriveMode(light), 'team')
+  assert.equal(light.roles.review, 'antigravity')
+  const withoutReview = applyRoleChange(light, 'review', 'none')
+  assert.equal(deriveMode(withoutReview), 'duo')
+  assert.deepEqual(withoutReview.roles, duo.roles)
+  const soloDsh = applyCollaboratorToggle(withoutReview, 'antigravity', false)
+  assert.equal(soloDsh.roles.leader, 'none')
+  assert.deepEqual(soloDsh.collaborators, ['dsh'])
+  assert.equal(deriveMode(soloDsh), 'duo')
+  const empty = applyCollaboratorToggle(soloDsh, 'dsh', false)
   assert.equal(deriveMode(empty), 'team')
-  assert.deepEqual(empty.roles, { dev: 'none', review: 'none', research: 'none' })
-  const added = applyCollaboratorToggle(empty, 'claude', true)
-  assert.deepEqual(added.roles, { dev: 'claude', review: 'claude', research: 'claude' })
+  assert.deepEqual(empty.roles, { leader: 'none', dev: 'none', review: 'none', research: 'none' })
+  const added = applyCollaboratorToggle(empty, 'antigravity', true)
+  assert.deepEqual(added.roles, { leader: 'antigravity', dev: 'antigravity', review: 'antigravity', research: 'antigravity' })
   assert.deepEqual(team, presetProfile('team'))
 })
 
 test('role changes add the agent and never allow DSH review', () => {
-  const custom = applyRoleChange(duo, 'review', 'claude')
+  const custom = applyRoleChange(duo, 'review', 'codex')
   assert.equal(custom.preset, 'custom')
-  assert.deepEqual(custom.collaborators, ['dsh', 'claude'])
-  assert.equal(custom.roles.review, 'claude')
+  assert.deepEqual(custom.collaborators, [...collaborators])
+  assert.equal(custom.roles.review, 'codex')
   assert.deepEqual(applyRoleChange(custom, 'review', 'dsh'), custom)
   const without = applyRoleChange(custom, 'review', 'none')
   assert.equal(without.roles.review, 'none')
   assert.deepEqual(without.collaborators, custom.collaborators)
+})
+
+test('migration recognizes AGY aliases, keeps an explicit empty leader and never assigns DSH leadership or review', () => {
+  assert.deepEqual(collaborators, ['antigravity', 'codex', 'dsh'])
+  assert.deepEqual(eligible.leader, ['antigravity', 'codex'])
+  assert.deepEqual(eligible.review, ['codex', 'antigravity'])
+  const input = { preset: 'custom', collaborators: ['codex', 'agy', 'claude', 'agy'],
+    roles: { leader: 'none', dev: 'agy', review: 'agy', research: 'claude' } }
+  const profile = normalizeProfile(input)
+  assert.deepEqual(profile.collaborators, ['antigravity', 'codex'])
+  assert.deepEqual(profile.roles, { leader: 'none', dev: 'antigravity', review: 'antigravity', research: 'codex' })
+  assert.equal(normalizeProfile({ ...input, roles: { leader: 'agy' } }).roles.leader, 'antigravity')
+  assert.deepEqual(applyRoleChange(team, 'leader', 'dsh'), team)
+  assert.equal(deriveMode(applyRoleChange(duo, 'research', 'none')), 'duo')
+  assert.equal(deriveMode(applyRoleChange(duo, 'research', 'antigravity')), 'team')
+  assert.equal(deriveMode(applyRoleChange(duo, 'leader', 'codex')), 'team')
+  assert.equal(formatPromptPolicyAddendum(resolve(applyRoleChange(team, 'leader', 'codex'))),
+    'Triad leader=codex collaborators=antigravity+codex+dsh dev=codex review=codex research=dsh researchDelegation=auto')
 })
 
 test('explicit structured overrides win over legacy overrides then global settings', () => {
@@ -80,15 +118,15 @@ test('explicit structured overrides win over legacy overrides then global settin
 
 test('bounded status bar preserves scope, roles and panel hint even with long workspace names', () => {
   for (const [profile, text, tone] of [
-    [team, 'Triad: TEAM · Codex+DSH', 'accent'], [duo, 'Triad: DUO · DSH', 'success'],
+    [team, 'Triad: TEAM · AGY+Codex+DSH', 'accent'], [duo, 'Triad: DUO · AGY+DSH', 'success'],
     [profileFromMode('off'), 'Triad: OFF (Solo)', 'neutral'],
-    [normalizeProfile({ preset: 'custom', collaborators: [] }), 'Triad: TEAM · Solo', 'accent']
+    [normalizeProfile({ preset: 'custom', collaborators: [], roles: { leader: 'none' } }), 'Triad: TEAM · Solo', 'accent']
   ] as const) {
     const status = formatStatusBar(resolve(profile), 'x'.repeat(400))
     assert.equal(status.text, text)
     assert.equal(status.tone, tone)
     assert.ok(status.text.length <= 64 && status.tooltip.length <= 256)
-    assert.match(status.tooltip, /Global default.*Dev: .*Review: .*Research: .*Triad Collaboration/)
+    assert.match(status.tooltip, /Global default.*Leader: .*Dev: .*Review: .*Research: .*Triad Collaboration/)
   }
 })
 

@@ -16,7 +16,8 @@ export function latestReview(state: State, dev: Task) {
 
 function independent(state: State, dev: Task, review: Task) {
   if (review.role !== 'review' || review.parent !== dev.id || latestReview(state,dev)?.id !== review.id ||
-      review.agent !== 'codex' || review.dispatchId === dev.dispatchId || review.orcaTaskId === dev.orcaTaskId ||
+      (review.agent !== 'codex' && review.agent !== 'antigravity') ||
+      review.dispatchId === dev.dispatchId || review.orcaTaskId === dev.orcaTaskId ||
       review.cwd !== dev.cwd || review.worktree !== dev.worktree ||
       review.status === 'stale' || review.status === 'stopped') throw new Error('Missing or stale independent review')
   available(review)

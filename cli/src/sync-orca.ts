@@ -1,0 +1,80 @@
+import { normalizeStore, resolveRuntimeCollaboration, type CollaborationProfile } from '../../plugin/src/collaboration.ts'
+import { resolveMode, type Bot, type RuntimeConfig } from '../../plugin/src/policy.ts'
+import { checkBotChain, collectBotIdentities, exactToken, getOuterEnvelope, hostResult, hostRows, orcaCli } from './orca-adapter.ts'
+
+function desiredLeader(profile: CollaborationProfile) {
+  return profile.enabled && profile.roles.leader !== 'none' ? profile.roles.leader : null
+}
+
+function validateBot(row: Record<string,any>, bot: Bot, agent: string, failure: Error) {
+  checkBotChain(row,'write',[bot],agent,failure)
+  for (const name of collectBotIdentities(row,failure)) if (name !== bot) throw failure
+}
+
+function listedAgent(rows: ReturnType<typeof hostRows>, bot: Bot, failure?: Error) {
+  const invalid = failure ?? new Error('Invalid Orca agent for ' + bot)
+  const matches = rows.filter(row => collectBotIdentities(row,invalid).has(bot))
+  if (matches.length > 1) throw failure ?? new Error('Ambiguous Orca bot: ' + bot)
+  if (!matches.length) return null
+  const row = matches[0]
+  if (!exactToken(row.agent)) throw invalid
+  return row.agent
+}
+
+function setBotAgent(runCli: typeof orcaCli, bot: Bot, desired: string) {
+  const report = runCli(['bot','set','--bot',bot,'--agent',desired])
+  const result = hostResult(report)
+  const failure = new Error('Orca did not confirm bot update for ' + bot)
+  for (const layer of new Set([getOuterEnvelope(report) ?? report,result])) {
+    validateBot(layer,bot,desired,failure)
+  }
+  const named = [result.name, result.botName, result.bot, result.bot?.name, result.bot?.botName].includes(bot)
+  const assigned = [result.agent, result.bot?.agent].includes(desired)
+  if (named && assigned) return
+
+  const rows = hostRows(runCli(['bot','list']), 'bots',[bot])
+  if (listedAgent(rows,bot,failure) !== desired) throw failure
+}
+
+export function syncOrca(config: RuntimeConfig, options: { bot?: Bot; apply?: boolean }, runCli = orcaCli) {
+  const targets: Bot[] = options.bot ? [options.bot] : ['lead','scholar']
+  const live = hostRows(runCli(['bot','list']), 'bots',targets)
+  const installed = hostRows(runCli(['agent','installed']), 'agents')
+  const bots = targets.map(bot => {
+    const { profile, source } = resolveRuntimeCollaboration(config, {
+      bot, workspace: bot, mode: resolveMode(config,bot,bot)
+    })
+    const desired = desiredLeader(profile)
+    const current = listedAgent(live,bot)
+    const status = !desired ? 'skipped' : !current ? 'missing' : current === desired ? 'in_sync' : 'drift'
+    return { bot, source, current, desired, status, applied: false }
+  })
+  const changes = bots.filter(bot => bot.status === 'drift')
+  const warning = changes.length ? 'Switching agents clears each changed bot’s previous model and options.' : undefined
+  if (options.apply) {
+    for (const {desired} of changes) {
+      if (!installed.some(agent => agent.id === desired)) throw new Error('Orca agent not installed: ' + desired)
+    }
+    for (const change of changes) {
+      setBotAgent(runCli, change.bot, change.desired!)
+      change.status = 'synced'
+      change.applied = true
+    }
+  }
+  const desired = desiredLeader(normalizeStore(config.collaboration, config.defaultWorkspaceMode).global)
+  const current = installed.find(agent => agent.default === true)?.id ?? null
+  const globalDefaultAgent = {
+    current, desired, writable: false,
+    status: !desired ? 'skipped' : !current ? 'missing' : current === desired ? 'in_sync' : 'drift',
+    detail: 'Orca has no public plugin or CLI write API for the global/new-tab default agent. Use Orca Settings.'
+  }
+  return {
+    dryRun: !options.apply,
+    cliDispatch: {status:'synced', via:'runtime-config.json'},
+    pluginHooks: {status:'synced', via:'Triad Workflow plugin hooks, status bar and settings'},
+    bots, globalDefaultAgent, warning,
+    text: [options.apply ? 'Apply' : 'Dry run', ...bots.map(b => b.bot + ' ' + b.status +
+      ' (' + (b.current ?? 'missing') + ' -> ' + (b.desired ?? 'none') + ')'),
+      'Global default ' + globalDefaultAgent.status + ' (read-only, use Orca Settings)', warning].filter(Boolean).join(' | ')
+  }
+}

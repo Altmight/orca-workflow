@@ -1,10 +1,18 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
+import { hostRows, orcaCli } from './orca-adapter.ts'
 
 type Check = { ok: boolean; detail: string; resolved?: string; reason?: string }
 const file = (path: string) => statSync(path,{throwIfNoEntry:false})?.isFile()
 const lines = (path: string) => existsSync(path) ? readFileSync(path,'utf8').replace(/^\uFEFF/,'').split(/\r?\n/) : []
+
+export function checkAntigravityPreflight(runCli = orcaCli): Check {
+  const agents = hostRows(runCli(['agent','installed']), 'agents')
+  return agents.some(agent => agent?.id === 'antigravity')
+    ? {ok:true, resolved:'antigravity', detail:'Antigravity installed'}
+    : {ok:false, reason:'missing-agent', detail:'Install antigravity in Orca before dispatch'}
+}
 
 export function checkCodexPreflight(env = process.env): Check {
   if (process.platform !== 'win32') return {ok:true, detail:'Windows host check not applicable'}

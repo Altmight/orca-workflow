@@ -1,7 +1,7 @@
 # Orca Workflow
 
-Orca Workflow coordinates an Antigravity (AGY) owner, Codex development and
-independent review, and read-only DeepSeek Harness (DSH) research. Use Node 26,
+Orca Workflow assigns planning, development, review and research to Antigravity
+(AGY), Codex and DeepSeek Harness (DSH). Use Node 26,
 Git for worktree isolation, and an Orca installation with the plugin CLI.
 The repository uses Node built-ins and needs no package installation.
 
@@ -18,6 +18,27 @@ The plugin and CLI share `runtime-config.json` and `state.json` in
 Ordinary workspaces start in **off**. **team** uses the full triad.
 **duo** uses DSH for development and forbids nested delegation. Read-only
 prompt rules still require appropriate host permissions and sandboxing.
+
+## Collaboration profiles
+
+In **Triad Collaboration**, save a global default or a focused workspace override.
+The status bar and launch and prompt hooks reflect the saved profile. The CLI reads
+`~/.orca-workflow/runtime-config.json` when selecting each worker.
+
+| Preset | Leader / Planner | Dev | Independent review | Read-only research | Research delegation |
+| --- | --- | --- | --- | --- | --- |
+| Team | AGY | Codex | Codex | DSH | Auto |
+| Duo | AGY | DSH | None | DSH | Forbidden |
+
+Custom profiles can use AGY or Codex for leadership and review. All three agents
+can develop or research. Choose **None** to disable a role. Check the effective
+assignments with `orca-wf mode show --json`.
+
+`orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]` previews each bot's
+agent against its Leader / Planner. Only `--apply` updates differing bots via
+`orca bot set`. Switching a bot's agent clears its previous model and options.
+Set the global and new-tab default agent in Orca Settings.
+Orca provides no public plugin or CLI write API for that preference.
 
 ## Quickstart and plugin setup
 
@@ -66,7 +87,7 @@ models and effort in Orca settings or leave them empty to inherit defaults.
   `--type question` / `orca orchestration reply` for bidirectional clarification
   without polluting paper context or bouncing handoffs.
 
-Both use antigravity and default to team. Bootstrap updates lead's SOUL.md,
+Both default to AGY and Team. Bootstrap updates lead's SOUL.md,
 stages `templates/scholar/SOUL.md` under the workflow home, and updates
 scholar's SOUL.md when its bot directory exists. It preserves each MEMORY.md.
 If scholar is absent, run the following from a bot chat, accept the creation
@@ -98,7 +119,7 @@ orca-wf mode set team --workspace "$PWD"
 orca-wf dispatch research --cwd "$PWD" --task facts --goal "Locate parser tests"
 orca-wf status --full --json
 orca-wf dispatch dev --cwd "$PWD" --task parser --goal "Fix parser" --writable src tests --delegation auto
-# Only the active Codex developer, when permitted
+# Only the active developer, when permitted
 orca-wf dispatch sub-research --parent-task parser --goal "Identify edge cases"
 # Coordinator after development settles
 orca-wf dispatch review --dev-task parser --criteria "Verify bounds and regressions"
@@ -106,7 +127,7 @@ orca-wf review-result --dev-task parser --review-task "$review" --verdict "$verd
 ```
 
 Use `--from-bot` for bot-initiated development. Delegation is auto, required
-or forbidden. Reviews always use a fresh read-only Codex worker with delegation
+or forbidden. Reviews always use a fresh read-only AGY or Codex worker with delegation
 forbidden. Use `orca-wf accept parser` only on a passing, unchanged snapshot.
 After a failed review use `orca-wf rework parser --feedback "…"` and review
 again. A third rework request opens an Orca gate for the owner.

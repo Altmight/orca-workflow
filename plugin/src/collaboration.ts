@@ -1,4 +1,6 @@
-export const collaborators = ['codex', 'dsh', 'claude'] as const
+import type { Bot, RuntimeConfig } from './policy.ts'
+
+export const collaborators = ['antigravity', 'codex', 'dsh'] as const
 export type CollaboratorId = typeof collaborators[number]
 export type RoleAgent = CollaboratorId | 'none'
 export type CollaborationPreset = 'team' | 'duo' | 'custom'
@@ -8,11 +10,13 @@ export type CollaborationProfile = {
   enabled: boolean
   preset: CollaborationPreset
   collaborators: CollaboratorId[]
-  roles: { dev: RoleAgent; review: RoleAgent; research: RoleAgent }
+  roles: { leader: RoleAgent; dev: RoleAgent; review: RoleAgent; research: RoleAgent }
   delegation: DelegationPolicy
 }
 export type CollaborationStore = {
   version: 1
+  // Until the first global save, bots inherit their own Settings defaults.
+  globalSaved?: false
   global: CollaborationProfile
   workspaces: Record<string, CollaborationProfile>
 }
@@ -24,18 +28,19 @@ export type ResolvedCollaboration = {
 }
 
 type Role = keyof CollaborationProfile['roles']
-export const names = { codex: 'Codex', dsh: 'DSH', claude: 'Claude', none: 'None' }
+export const names = { antigravity: 'AGY', codex: 'Codex', dsh: 'DSH', none: 'None' } as const
 export const eligible: Record<Role, CollaboratorId[]> = {
-  dev: ['codex', 'dsh', 'claude'], review: ['codex', 'claude'], research: ['dsh', 'codex', 'claude']
+  leader: ['antigravity', 'codex'], dev: ['codex', 'dsh', 'antigravity'],
+  review: ['codex', 'antigravity'], research: ['dsh', 'codex', 'antigravity']
 }
 
 export function presetProfile(preset: 'team' | 'duo', enabled = true): CollaborationProfile {
   return preset === 'duo' ? {
-    enabled, preset, collaborators: ['dsh'],
-    roles: { dev: 'dsh', review: 'none', research: 'dsh' }, delegation: 'forbidden'
+    enabled, preset, collaborators: ['antigravity', 'dsh'],
+    roles: { leader: 'antigravity', dev: 'dsh', review: 'none', research: 'dsh' }, delegation: 'forbidden'
   } : {
-    enabled, preset, collaborators: ['codex', 'dsh'],
-    roles: { dev: 'codex', review: 'codex', research: 'dsh' }, delegation: 'auto'
+    enabled, preset, collaborators: [...collaborators],
+    roles: { leader: 'antigravity', dev: 'codex', review: 'codex', research: 'dsh' }, delegation: 'auto'
   }
 }
 
@@ -56,10 +61,14 @@ export function normalizeProfile(input: unknown, fallback = presetProfile('team'
   if (preset !== 'custom') return presetProfile(preset, enabled)
 
   const selected = Array.isArray(data.collaborators) ? data.collaborators : fallback.collaborators
-  const roster = collaborators.filter(id => selected.includes(id))
   const roles = record(data.roles)
+  const legacy = !Object.hasOwn(roles, 'leader')
+  const canonical = (id: unknown) => id === 'agy' ? 'antigravity' : id
+  const ids = new Set(selected.map(canonical))
+  if (legacy) ids.add('antigravity')
+  const roster = collaborators.filter(id => ids.has(id))
   function assign(role: Role): RoleAgent {
-    const value = roles[role] ?? fallback.roles[role]
+    const value = role === 'leader' && legacy ? 'antigravity' : canonical(roles[role] ?? fallback.roles[role])
     if (value === 'none') return 'none'
     const options = eligible[role].filter(id => roster.includes(id))
     return options.find(id => id === value) ?? options[0] ?? 'none'
@@ -67,7 +76,7 @@ export function normalizeProfile(input: unknown, fallback = presetProfile('team'
   const { delegation } = data
   return {
     enabled, preset, collaborators: roster,
-    roles: { dev: assign('dev'), review: assign('review'), research: assign('research') },
+    roles: { leader: assign('leader'), dev: assign('dev'), review: assign('review'), research: assign('research') },
     delegation: delegation === 'auto' || delegation === 'required' || delegation === 'forbidden'
       ? delegation : fallback.delegation
   }
@@ -86,8 +95,10 @@ export function normalizeStore(input: unknown, defaultMode: Mode = 'off'): Colla
 export function deriveMode(profile: CollaborationProfile): Mode {
   if (!profile.enabled) return 'off'
   const { collaborators: roster, roles } = profile
-  return profile.preset === 'duo' || (roster.length === 1 && roster[0] === 'dsh' &&
-    roles.dev === 'dsh' && roles.review === 'none') ? 'duo' : 'team'
+  if (profile.preset !== 'custom') return profile.preset
+  return !roster.includes('codex') && roles.review === 'none' && roles.dev === 'dsh' &&
+    (roles.research === 'dsh' || roles.research === 'none') &&
+    (roles.leader === 'antigravity' || roles.leader === 'none') ? 'duo' : 'team'
 }
 
 export function applyCollaboratorToggle(profile: CollaborationProfile, id: CollaboratorId, included: boolean) {
@@ -128,14 +139,36 @@ export function resolveCollaboration(params: {
   return { profile, mode: deriveMode(profile), source: hasWorkspaceOverride ? 'workspace' : 'global', hasWorkspaceOverride }
 }
 
+export type RuntimeContext = { workspace: string; workspaceId?: string; bot?: Bot; mode: Mode }
+
+export function resolveRuntimeCollaboration(config: RuntimeConfig, context: RuntimeContext): ResolvedCollaboration {
+  const { workspace, workspaceId, bot, mode } = context
+  if (!config.collaboration) {
+    return { profile: profileFromMode(mode), mode, source: 'global', hasWorkspaceOverride: false }
+  }
+  const store = normalizeStore(config.collaboration, config.defaultWorkspaceMode)
+  if (bot && config.collaboration.globalSaved === false) {
+    store.global = profileFromMode(bot === 'lead' ? config.leadBotMode : config.scholarBotMode)
+  }
+  // The plugin migrates short bot names to physical paths once focus supplies one.
+  const keys = bot ? ['bot:' + bot, config.workspacePaths[bot], bot]
+    : [workspace, config.workspacePaths[workspace], workspaceId]
+  const workspaceKey = keys.find(key => key && Object.hasOwn(store.workspaces, key))
+  const resolved = resolveCollaboration({ store, workspaceKey, fallbackMode: mode })
+  const matched = resolved.profile
+  const profile = mode === 'off' ? { ...matched, enabled: false }
+    : deriveMode(matched) === mode ? matched : profileFromMode(mode, matched)
+  return { ...resolved, profile, mode }
+}
+
 export function formatStatusBar(resolved: ResolvedCollaboration, workspaceLabel?: string) {
   const { mode, profile, source } = resolved
-  const { dev, review, research } = profile.roles
+  const { leader, dev, review, research } = profile.roles
   const roster = profile.collaborators.map(id => names[id]).join('+') || 'Solo'
   const text = mode === 'off' ? 'Triad: OFF (Solo)' : 'Triad: ' + mode.toUpperCase() + ' · ' + roster
   const scope = source === 'workspace' ? 'Workspace override' : 'Global default'
-  const tooltip = scope + ' · ' + profile.preset + ' | Dev: ' + names[dev] + ' | Review: ' + names[review] +
-    ' | Research: ' + names[research] + ' | Configure collaborators in Triad Collaboration (right sidebar)' +
+  const tooltip = scope + ' · ' + profile.preset + ' | Leader: ' + names[leader] + ' | Dev: ' + names[dev] +
+    ' | Review: ' + names[review] + ' | Research: ' + names[research] + ' | Configure collaborators in Triad Collaboration (right sidebar)' +
     (workspaceLabel ? ' · ' + workspaceLabel : '')
   const tone = mode === 'off' ? 'neutral' : mode === 'team' ? 'accent' : 'success'
   return { text: text.slice(0, 64), tone, tooltip: tooltip.slice(0, 256) } as const
@@ -144,9 +177,10 @@ export function formatStatusBar(resolved: ResolvedCollaboration, workspaceLabel?
 export function formatPromptPolicyAddendum({ profile, mode }: ResolvedCollaboration): string | null {
   if (!profile.enabled || mode === 'off') return null
   const defaults = presetProfile(mode)
-  const { dev, review, research } = profile.roles
+  const { leader, dev, review, research } = profile.roles
   if (profile.delegation === defaults.delegation && profile.collaborators.join() === defaults.collaborators.join() &&
-      dev === defaults.roles.dev && review === defaults.roles.review && research === defaults.roles.research) return null
-  return 'Triad collaborators=' + (profile.collaborators.join('+') || 'none') +
+      leader === defaults.roles.leader && dev === defaults.roles.dev &&
+      review === defaults.roles.review && research === defaults.roles.research) return null
+  return 'Triad leader=' + leader + ' collaborators=' + (profile.collaborators.join('+') || 'none') +
     ' dev=' + dev + ' review=' + review + ' research=' + research + ' researchDelegation=' + profile.delegation
 }

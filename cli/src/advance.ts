@@ -1,7 +1,7 @@
-import type { Mode, RuntimeConfig } from '../../plugin/src/policy.ts'
+import type { RuntimeConfig } from '../../plugin/src/policy.ts'
 import type { parse } from './arguments.ts'
-import { dispatch } from './dispatch.ts'
-import { reviewSettled, showWorker, type Adapter } from './orca-adapter.ts'
+import { dispatch, type CollaborationFor } from './dispatch.ts'
+import { orcaCli, reviewSettled, showWorker, type Adapter } from './orca-adapter.ts'
 import { finish, latestReview, reworkInfo } from './review.ts'
 import { packet, rework, unlockCommand } from './rework.ts'
 import { activeDev, available, isFrozen, task, transaction, type Task } from './state.ts'
@@ -31,7 +31,7 @@ function settled(worker: Task, wait: boolean, timeout: number, call: Adapter, ti
 }
 
 export function advance(input: ReturnType<typeof parse>, config: RuntimeConfig,
-  modeFor: (cwd:string) => Mode, call: Adapter, timing: Timing) {
+  collaborationFor: CollaborationFor, call: Adapter, timing: Timing, hostCall = orcaCli) {
   const {positionals:[,id],options:o} = input
   const {dev,review} = transaction(state => {
     const dev = task(state,id)
@@ -47,7 +47,8 @@ export function advance(input: ReturnType<typeof parse>, config: RuntimeConfig,
   if (dev.status !== 'active') return {...base,action:'noop',text:id + ' already ' + dev.status}
   if (dev.pendingGateId) return {...base,action:'gate_required',gateId:dev.pendingGateId,
     suggestedCommand:unlockCommand(dev),text:'Human gate required. ' + unlockCommand(dev)}
-  if (!review && modeFor(dev.workspace) !== 'team') throw new Error('Mode ' + modeFor(dev.workspace) + ' does not permit review')
+  const {mode} = collaborationFor(dev.workspace)
+  if (!review && mode !== 'team') throw new Error('Mode ' + mode + ' does not permit review')
   const worker = review ?? dev
   if (worker.status === 'active' && !settled(worker,Boolean(o.wait),Number(o.timeout ?? 1800),call,timing)) {
     return {...base,action:'waiting',stage:worker.role,reviewTask:review?.id,dispatchId:worker.dispatchId,
@@ -59,7 +60,7 @@ export function advance(input: ReturnType<typeof parse>, config: RuntimeConfig,
   const reviewInput = {...input,positionals:['dispatch','review'],options,
     required:(key:string) => key === 'dev-task' ? id : input.required(key)}
   try {
-    const r = dispatch(reviewInput,config,modeFor,call,dev)
+    const r = dispatch(reviewInput,config,collaborationFor,call,hostCall,dev)
     return {...base,action:'review_dispatched',reviewTask:r.id,dispatchId:r.dispatchId,criteria:r.criteria,
       changedPaths:'changedPaths' in r ? r.changedPaths : [],text:id + ' dispatched review ' + r.id}
   } catch (error) {

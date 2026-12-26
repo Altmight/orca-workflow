@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
-import { reviewHeader, type RuntimeConfig, type Mode } from '../../plugin/src/policy.ts'
+import { reviewHeader, type RuntimeConfig } from '../../plugin/src/policy.ts'
+import type { ResolvedCollaboration } from '../../plugin/src/collaboration.ts'
 import type { parse } from './arguments.ts'
-import { type Adapter, currentWorktree, orca, selectorPath, startWorker, UncertainStart } from './orca-adapter.ts'
+import { type Adapter, currentWorktree, orca, orcaCli, selectorPath, startWorker, UncertainStart } from './orca-adapter.ts'
 import { reviewContract } from './finish.ts'
-import { checkCodexPreflight, checkDshPreflight } from './preflight.ts'
+import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.ts'
 import { prepareVerification } from './verification.ts'
 import { activeDev, assertUnchanged, checkFrozen, failReservation, isFrozen, reserve, task, transaction, type Task, type State } from './state.ts'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.ts'
@@ -49,15 +50,18 @@ function preflightSelector(state: State, config: RuntimeConfig, selector: string
   return paths.values().next().value
 }
 
-export function preflight(agent: string, call: Adapter, model?: string) {
+export function preflight(agent: Task['agent'], call: Adapter, model?: string, hostCall = orcaCli) {
   if ((call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1') {
-    const check = agent === 'codex' ? checkCodexPreflight() : checkDshPreflight(process.env,model)
+    const check = agent === 'antigravity' ? checkAntigravityPreflight(hostCall)
+      : agent === 'codex' ? checkCodexPreflight() : checkDshPreflight(process.env,model)
     if (!check.ok) throw new Error('Preflight failed: ' + check.detail)
   }
 }
 
+export type CollaborationFor = (cwd: string) => ResolvedCollaboration
+
 export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
-  modeFor: (cwd: string) => Mode, call: Adapter, advancing?: Task) {
+  collaborationFor: CollaborationFor, call: Adapter, hostCall = orcaCli, advancing?: Task) {
   const state = transaction(state => state)
   const {positionals, options: o, required, writable} = input
   const role = positionals[1]
@@ -82,12 +86,15 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   checkFrozen(state, workspace, cwd)
   const id = parent ? parent.id + '-' + role + '-' + randomUUID().slice(0,8) : required('task')
   if (id in state.tasks) throw new Error('Task ID already used: ' + id)
-  const mode = modeFor(workspace)
+  const { mode, profile: collaboration } = collaborationFor(workspace)
   if (mode === 'off' || (review && mode !== 'team')) throw new Error('Mode ' + mode + ' does not permit ' + role)
   if (dev && (!writable.length || writable.some(x => !x.trim()))) throw new Error('Missing --writable paths')
-  const delegation = dev && mode === 'team' ? o.delegation || 'auto' : 'forbidden'
+  const assignment = sub ? 'research' : role
+  const agent = collaboration.roles[assignment]
+  if (agent === 'none') throw new Error('Disabled role: ' + assignment + '. Assign it in Triad Collaboration.')
+  if (review && agent === 'dsh') throw new Error('DSH cannot review. Select AGY or Codex.')
+  const delegation = dev && mode === 'team' ? o.delegation || collaboration.delegation || 'auto' : 'forbidden'
   if (!['auto','required','forbidden'].includes(delegation)) throw new Error('Invalid delegation')
-  const agent = review || (dev && mode === 'team') ? 'codex' : 'dsh'
   const profile = config.profiles[dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research']
   const model = o.model ?? profile?.model
   const effort = o.effort ?? profile?.effort
@@ -129,7 +136,7 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   if (dev && !root && requested && workspaceKey(requested) !== cwd) {
     throw new Error('Non-Git worktree must match the locked directory')
   }
-  preflight(agent,call,model)
+  preflight(agent,call,model,hostCall)
   let criteria, snapshot, changedPaths: string[] = []
   if (review) {
     const current = transaction(s => activeDev(s,parent!.id,parent))
