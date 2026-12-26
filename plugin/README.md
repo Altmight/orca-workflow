@@ -5,6 +5,23 @@ control to cycle off → team → duo, or run a specific mode command. The statu
 command shows the current mode, workflow task counts and focused agents.
 Lead and scholar default to team. Ordinary workspaces start off.
 
+## Triad Collaboration
+
+Open **Triad Collaboration** in the right sidebar. Choose **全局默认** for
+the global default or **当前工作区** to override the focused workspace.
+Select Team, Duo, or a custom roster and assign development, independent
+review, research and research delegation. Save to update the status bar.
+Turning collaboration off preserves the roster for the next time you enable it.
+
+Workspace profiles take precedence, followed by legacy CLI workspace or bot
+overrides, the saved global profile and finally Orca Settings. Use
+**恢复继承全局默认** to remove both local overrides. Mode commands update the
+focused workspace. Custom roles are included in orchestration prompts.
+The CLI continues to use the derived team, duo or off mode.
+
+When reloading the plugin, Orca may ask you to approve the trusted worker
+again. The panel uses the same five capabilities.
+
 ## Shared settings
 
 The worker and CLI share runtime-config.json and state.json under ORCA_WF_HOME
@@ -30,6 +47,7 @@ Run from the repository root using Node 26 and the Orca CLI.
 ```sh
 npm test
 orca plugin validate ./plugin --json
+npm run test:plugin
 orca plugin check ./plugin --json
 node ./cli/bin/orca-wf.mjs --help
 ```

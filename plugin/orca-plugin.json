@@ -28,6 +28,15 @@
     }
   ],
   "contributes": {
+    "panels": [
+      {
+        "id": "triad-collaboration",
+        "title": "Triad Collaboration",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
     "commands": [
       {
         "id": "triad.mode.cycle",
@@ -68,7 +77,7 @@
     "statusBarItems": [
       {
         "id": "triad-mode",
-        "text": "Triad: OFF",
+        "text": "Triad: OFF (Solo)",
         "alignment": "left",
         "icon": "layers",
         "command": "triad.mode.cycle"
