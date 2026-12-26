@@ -4,10 +4,11 @@ import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { reviewHeader, type RuntimeConfig, type Mode } from '../../plugin/src/policy.ts'
 import type { parse } from './arguments.ts'
-import { type Adapter, currentWorktree, orca, receipt, selectorPath } from './orca-adapter.ts'
+import { type Adapter, currentWorktree, orca, selectorPath, startWorker, UncertainStart } from './orca-adapter.ts'
+import { reviewContract } from './finish.ts'
 import { checkCodexPreflight, checkDshPreflight } from './preflight.ts'
-import { enforceGates, type prepareVerification } from './verification.ts'
-import { checkFrozen, freeze, task, type Task, type State } from './state.ts'
+import { prepareVerification } from './verification.ts'
+import { activeDev, assertUnchanged, checkFrozen, failReservation, isFrozen, reserve, task, transaction, type Task, type State } from './state.ts'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.ts'
 
 function sanitize(value: string) {
@@ -48,8 +49,16 @@ function preflightSelector(state: State, config: RuntimeConfig, selector: string
   return paths.values().next().value
 }
 
-export function dispatch(state: State, input: ReturnType<typeof parse>, config: RuntimeConfig,
-  modeFor: (cwd: string) => Mode, call: Adapter, pending?: ReturnType<typeof prepareVerification>) {
+export function preflight(agent: string, call: Adapter, model?: string) {
+  if ((call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1') {
+    const check = agent === 'codex' ? checkCodexPreflight() : checkDshPreflight(process.env,model)
+    if (!check.ok) throw new Error('Preflight failed: ' + check.detail)
+  }
+}
+
+export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
+  modeFor: (cwd: string) => Mode, call: Adapter, advancing?: Task) {
+  const state = transaction(state => state)
   const {positionals, options: o, required, writable} = input
   const role = positionals[1]
   if (role !== 'dev' && role !== 'research' && role !== 'sub-research' && role !== 'review') {
@@ -58,13 +67,15 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
   const review = role === 'review'
   const sub = role === 'sub-research'
   const dev = role === 'dev'
-  const parent = review || sub ? task(state, required(review ? 'dev-task' : 'parent-task')) : undefined
+  let parent = review || sub ? task(state, required(review ? 'dev-task' : 'parent-task')) : undefined
   if (parent) {
     checkFrozen(state, parent.workspace, parent.cwd)
     if (parent.role !== 'dev' || (sub && parent.delegation === 'forbidden')) {
       throw new Error('Only a dev parent may authorize this request. Check delegation=forbidden.')
     }
     if (parent.status !== 'active') throw new Error('Dev task is not active')
+    activeDev(state,parent.id,advancing)
+    if (review && parent.pendingGateId) throw new Error('Human gate required: ' + parent.pendingGateId)
   }
   const cwd = directory(parent ? (sub && o.cwd ? o.cwd : parent.cwd) : required('cwd'))
   const workspace = parent?.workspace ?? cwd
@@ -86,17 +97,8 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
     if (review) throw new Error('Use --criteria for review')
     o.goal = readFileSync(o['goal-file'],'utf8').replace(/^\uFEFF/,'')
   }
-  const goal = review ? 'Independently review ' + parent!.id + '. Goal: ' + parent!.goal +
-    '\nCriteria: ' + (o.criteria || 'Correctness, scope, tests and regressions.') : required('goal')
+  const goal = review ? 'Independently review ' + parent!.id : required('goal')
   const header = review ? reviewHeader : '[triad-wf role=' + role + ' delegation=' + delegation + (dev ? '' : ' READ-ONLY') + ']'
-  const spec = [header, 'Task: ' + id, goal, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',
-    review ? [
-      'End your final assistant reply with this fenced block. Choose one verdict and omit violations if empty.',
-      '```ORCA_WF_REVIEW_JSON',
-      '{"verdict":"pass|fail|blocked","summary":"<concise evidence with file:line and checks>","checks":["<check>"],"violations":["<defect or omit if empty>"]}',
-      '```'
-    ].join('\n') :
-      'Return a compact brief: outcome, evidence (file:line), checks, blockers. Omit raw logs.'].join('\n')
 
   const explicitWorktree = !review && !sub && Boolean(o.worktree && o.worktree !== 'current')
   let selector = review ? parent!.worktree : sub ? 'current' : o.worktree || 'current'
@@ -127,6 +129,23 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
   if (dev && !root && requested && workspaceKey(requested) !== cwd) {
     throw new Error('Non-Git worktree must match the locked directory')
   }
+  preflight(agent,call,model)
+  let criteria, snapshot, changedPaths: string[] = []
+  if (review) {
+    const current = transaction(s => activeDev(s,parent!.id,parent))
+    const verified = prepareVerification(current,Boolean(advancing && !o['allow-empty']))
+    parent = verified.dev
+    snapshot = verified.baseline
+    changedPaths = verified.changedPaths
+    criteria = o.criteria ?? parent.reviewCriteria ?? (advancing ?
+      ['Check correctness, scope, tests and regressions for ' + parent.id,
+        'Writable: ' + JSON.stringify(parent.writable), 'Changed: ' + JSON.stringify(changedPaths.slice(0,50)),
+        parent.verifyCmd && 'Verify: ' + parent.verifyCmd].filter(Boolean).join('\n') :
+      'Correctness, scope, tests and regressions.')
+  } else if (dev && !root) snapshot = baseline(cwd)
+  const prompt = review ? goal + '. Goal: ' + parent!.goal + '\nCriteria: ' + criteria : goal
+  const spec = [header, 'Task: ' + id, prompt, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',
+    review ? reviewContract : 'Return a compact brief: outcome, evidence (file:line), checks, blockers. Omit raw logs.'].join('\n')
   const args = ['worker-start','--agent',agent,'--worktree',selector,'--spec',spec,'--task-title',id]
   if (creating) args.push('--name',sanitize(o.name || id))
   if (sub) args.push('--parent',parent!.orcaTaskId)
@@ -134,17 +153,12 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
   if (model?.trim()) args.push('--model',model.trim())
   if (effort?.trim()) args.push('--effort',effort.trim())
 
-  if ((call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1') {
-    const check = agent === 'codex' ? checkCodexPreflight() : checkDshPreflight(process.env,model)
-    if (!check.ok) throw new Error('Preflight failed: ' + check.detail)
-  }
-
-  // The state lock covers preflight, snapshot, launch and acquisition of the durable path lease.
-  const snapshot = review ? enforceGates(parent!,pending) : dev && !root ? baseline(cwd) : undefined
   const record: Task = {
     id, role, agent, mode, delegation, goal, writable: dev ? writable : [], item, workspace, cwd,
     worktree: selector, dispatchId: '', orcaTaskId: '', verifyCmd:o['verify-cmd'],
-    status:'active', parent:parent?.id, children:[], baseline:snapshot, rev:1, reworkUsed:0, maxRework:2
+    model,effort,criteria:criteria?.slice(0,1500),reviewCriteria:dev ? o.criteria?.slice(0,1500) : undefined,
+    status:'active', parent:parent?.id, children:[], baseline:snapshot, rev:1, reworkUsed:0,
+    maxRework:dev ? Number(o['max-rework'] ?? 2) : 2
   }
   function snapshotDev(path: string) {
     const base = gitRoot(path)
@@ -159,11 +173,23 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
     record.initialHead = gitHead(root!)
     record.manifest = {}
   } else if (dev) captured = snapshotDev(requested ?? cwd)
-  let received = false
+  // Reserve task and writer before leaving the lock. A competing dispatcher
+  // sees the lease even when Orca has not returned an ID yet.
+  const reservation = transaction(s => {
+    if (id in s.tasks) throw new Error('Task ID already used: ' + id)
+    checkFrozen(s,workspace,cwd,requested ?? cwd,root ?? cwd)
+    if (parent) activeDev(s,parent.id,sub ? undefined : parent)
+    const target = requested ?? root ?? cwd
+    if (dev && !creating && (Object.keys(s.locks).some(path => overlaps(path,target)) ||
+        Object.values(s.tasks).some(t => t.role === 'dev' && t.status === 'active' && overlaps(t.cwd,target)))) {
+      throw new Error('Exclusive path write lock already held')
+    }
+    if (dev && !root) s.locks[cwd] = id
+    return s.tasks[id] = reserve({...record,cwd:dev && requested ? requested : cwd},'worker-start')
+  })
+  record.createdAt = reservation.createdAt
   try {
-    const result = call(args,cwd)
-    received = true
-    const started = receipt(result)
+    const started = startWorker(call,args,cwd)
     record.dispatchId = started.dispatchId
     record.orcaTaskId = started.taskId
     const treePath = started.path || selectorPath(started.worktreeId ?? '') || (!creating && requested)
@@ -191,18 +217,26 @@ export function dispatch(state: State, input: ReturnType<typeof parse>, config: 
     }
     record.worktree = review ? selector : started.worktreeId ? 'id:' + started.worktreeId :
       (selector === 'current' || creating ? 'path:' + (gitRoot(record.cwd) ?? record.cwd) : selector)
+    if (review && baseline(cwd).sha256 !== snapshot!.sha256) throw new Error('Workspace drift during review launch')
+    transaction(s => {
+      assertUnchanged(task(s,id),reservation)
+      checkFrozen(s,workspace,record.cwd,actualRoot ?? record.cwd)
+      if (dev && !root && s.locks[cwd] !== id) throw new Error('Lost write lock during launch')
+      if (dev && Object.values(s.tasks).some(t => t.id !== id && t.role === 'dev' && t.status === 'active' &&
+          overlaps(t.cwd,actualRoot ?? record.cwd))) throw new Error('Concurrent worktree writer')
+      if (parent) {
+        const current = sub ? task(s,parent.id) : activeDev(s,parent.id,parent,id)
+        if (sub && (current.role !== 'dev' || current.status !== 'active' || isFrozen(s,current))) {
+          throw new Error('Sub-research parent no longer active: ' + parent.id)
+        }
+        if (!current.children.includes(id)) current.children.push(id)
+        if (review) current.latestReview = id
+      }
+      s.tasks[id] = record
+    })
   } catch (error) {
-    // An explicit refusal did not launch a worker. An ambiguous receipt may have.
-    if (!received && !/outcome_unknown|Invalid Orca response/i.test(String(error))) throw error
-    freeze(state, record, String(error))
-    throw new Error('FROZEN: verify ' + id + ' before unfreezing. ' + String(error))
-  } finally {
-    if (received || record.status === 'FROZEN') {
-      state.tasks[id] = record
-      if (dev && !root) state.locks[cwd] = id
-      if (parent) parent.children.push(id)
-      if (review) parent!.latestReview = id
-    }
+    const uncertain = Boolean(record.dispatchId) || error instanceof UncertainStart
+    failReservation(reservation,error,uncertain,{dispatchId:record.dispatchId,taskId:record.orcaTaskId,path:record.cwd})
   }
-  return record
+  return advancing ? {...record,changedPaths} : record
 }

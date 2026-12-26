@@ -20,13 +20,18 @@ orca-wf status --full --json
 
 Wait for the developer before dispatching review. Before rework,
 settle every linked review or use `orca-wf stop <review-id>` to confirm its
-exit. A third rework request opens a human gate. Duo uses dsh and forbids
+exit. By default a third rework request opens a human gate. Duo uses dsh and forbids
 nested delegation.
 
 A non-Git developer holds a path lease in state.json until acceptance or a
-verified stop. Concurrent state changes fail fast on state.json.lock. A lock
-file holds its writer's PID. After an interrupted process, verify its exit and
+verified stop. The CLI retries a busy state lock five times with short
+backoff. Set `ORCA_WF_LOCK_RETRIES` to an integer from 0 to 10 to tune
+this limit. A lock file holds its writer's PID. After an interrupted process, verify its exit and
 check Orca for any unrecorded launches before manually clearing an orphan lock.
+If the CLI cannot commit a worker receipt, it reports the dispatch ID and
+saves a reservation-specific `state.json.*.recovery.json` beside the state
+file. The next state transaction recovers the ID and freezes the task.
+Run `status --full` after contention clears and inspect Orca before unfreezing.
 
 Stopping a worker requires fresh exit evidence from `worker-show`, including
 a released terminal on a settled worker. The CLI attempts `worker-release`
@@ -40,11 +45,91 @@ reason after reconciling it. This resumes tracking the task and preserves
 its lease until accepted or stopped. An unknown launch with no dispatch ID
 is retired by explicit unfreeze. Checkpoint refuses active or frozen work.
 
+## Advance one team stage
+
+```sh
+orca-wf dispatch dev --cwd "$PWD" --task parser --goal-file goal.md --writable src tests --verify-cmd "npm test" --max-rework 2 --criteria "Check empty IDs"
+orca-wf advance parser --wait --timeout 300 --json
+# Once a review has been dispatched, wait for that review in a separate call.
+orca-wf advance parser --wait --auto-rework --note "Reviewed" --json
+```
+
+`advance <dev-task>` polls once by default. An unsettled worker returns
+`waiting`. With `--wait`, polling backs off from one to five seconds for
+the current stage only. `--timeout` is a positive number of seconds and
+defaults to 1800. Transport failures and timeouts are errors. Repeating
+the command on an accepted or stopped task returns `noop`.
+
+After dev settles, the CLI checks writable paths, rejects an empty diff
+unless you supply `--allow-empty`, and runs configured verification. A
+writable violation always blocks the transition, even with `--auto-rework`.
+An empty diff or failed check returns advice or dispatches one automatic
+rework. A clean result dispatches an independent review. The review uses
+`advance --criteria`, then the criteria saved at dev dispatch, then a
+summary of scope, changes and verification. Only the review reference and
+bounded criteria are stored. The reviewer receives the full original goal.
+
+After review settles, `advance` reads the verdict or accepts a trusted
+`--report-file` as described below. A verified pass accepts the task.
+A failure returns `review_failed` with advice and a suggested command.
+You can rerun with `--auto-rework` to act on a recorded failure. A blocked
+verdict always requires manual resolution. No call waits for a new worker
+it has just started.
+
+## Rework and authorization
+
+```sh
+orca-wf rework parser --feedback-file fixes.txt --fresh
+orca-wf authorize-rework parser --gate gate_ID --reason "Approved another revision"
+```
+
+Supply either `--feedback text` or a UTF-8 `--feedback-file path`. Rework
+normally sends structured findings to the existing dispatch to reuse
+the session and prompt cache. Long messages travel over stdin. Use
+`--fresh` to start a clean Codex session on the same worktree. Changing
+`--model` or `--effort`, authorizing a revision, or a confirmed unusable
+session also selects a fresh start. These options apply to automatic
+rework from `finish` and `advance` too. The prior worker must be settled
+or exited. After releasing a terminal the CLI confirms exit with a fresh
+`worker-show` before starting another worker. All cumulative edits
+remain subject to the original writable scope. An ambiguous send or
+launch freezes the task. Reconcile it with Orca before unfreezing.
+
+`dispatch dev --max-rework n` sets a nonnegative per-revision limit.
+Use the exact gate ID printed in the unlock command after human approval.
+Authorization records the reason, increments the revision and resets the
+attempt count. It does not itself dispatch work. The next rework starts
+fresh. A limit of zero still allows no rework.
+
+## Status and archive
+
+`status --active --limit 10 --json` filters to active, frozen, gated and
+pending review tasks. The limit applies separately to tasks and audit
+entries. Tasks are selected by last update time, with a sequence number
+to break ties. Without filters, `status` retains its compact view and `--full`
+includes task details.
+
+```sh
+orca-wf prune --older-than 7d --keep-audit 100 --dry-run --json
+orca-wf prune --older-than 7d --keep-audit 100
+```
+
+Prune archives whole terminal task families only. Live work, frozen tasks,
+pending gates and write leases protect the entire family. The default age
+is seven days. Use `d`, `h` or `m` for days, hours or minutes. Families
+without usable timestamps are skipped unless `--all` removes the age
+requirement. Independently, the latest 100 audit entries are kept by
+default. Dry runs change neither file. Records are appended and flushed
+to `state-archive.jsonl` beside `state.json` before state is rewritten.
+An interruption between writes can leave duplicate archive entries.
+
 ## Finish a team review
 
 `orca-wf finish <dev-task> [--review-task id] [--auto-rework] [--note text] [--report-file path]`
 requires the latest active independent review. The reviewer must end its
-final assistant reply with a fenced block like this one.
+final assistant reply with a fenced block like this one. To avoid Orca
+transcript clipping, keep the entire reply under 900 characters and use
+only the fence with a single line of JSON.
 
 ```ORCA_WF_REVIEW_JSON
 {"verdict":"fail","summary":"src/parser.ts:42 accepts an empty ID","checks":["npm test"],"violations":["Reject empty IDs"]}
@@ -55,7 +140,9 @@ up to 4000 characters. Optional `checks` and `violations` contain nonempty
 strings. A pass must omit violations or use an empty array.
 
 After `worker-show` confirms settlement without conflicting activity, `finish`
-reads assistant text via `worker-read`. Missing or invalid final blocks stop
+reads assistant text via `worker-read`. A repeated cursor at explicit
+end of transcript is valid. A cursor cycle during pagination or incomplete
+transcript at the 200-page limit stops parsing. Missing or invalid final blocks stop
 the command. If the transcript is unavailable, use `--report-file path` with
 a trusted UTF-8 copy of the reviewer's fenced reply outside the reviewed
 workspace. This replaces only the transcript read. Settlement, identity
@@ -87,7 +174,13 @@ orca-wf sync --workspace "$PWD" --json
 
 Use `orca-wf sync` to reconcile active research and sub-research with Orca.
 `status` and `checkpoint` also reconcile automatically. Unreachable workers
-remain active. Dev, review and frozen tasks require explicit handling.
+remain active and sync reports transport errors. Failed, errored or
+cancelled research is recorded as stopped with an outcome note.
+Dev, review and frozen tasks require explicit handling.
+Orca calls, verification commands and polling sleeps run outside
+`state.json.lock`. State transactions reserve launches and recheck task
+identity before committing results. Before accepting a reviewed task the
+CLI also rechecks the workspace digest inside the final transaction.
 `worker-show`, `worker-read` and `worktree` queries time out after 10 seconds. All other
 Orca calls, including worker startup, default to 60 seconds. Set
 `ORCA_CLI_TIMEOUT_MS` to a positive integer in milliseconds to override both.
@@ -117,8 +210,10 @@ Only dev accepts `--verify-cmd`. Supply a trusted shell command. Review
 dispatch and acceptance run it in the developer directory outside the state
 lock with a two-minute timeout. A failed command, new scope violation or
 workspace drift blocks the operation. An unchanged baseline reuses a pass.
-The last 4096 output characters can appear in state and errors, so avoid
-printing credentials.
+Override the timeout with a positive `ORCA_WF_VERIFY_TIMEOUT_MS` value.
+On timeout the runner terminates the child process tree. It keeps the
+first and last 2048 output characters and stores a head and tail summary
+of at most 1600 characters. Avoid printing credentials.
 
 ## CCFA skills
 

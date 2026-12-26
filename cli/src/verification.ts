@@ -1,58 +1,91 @@
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
-import { checkFrozen, task, transaction, type Task } from './state.ts'
-import { assertWritableScope, baseline } from './workspace.ts'
+import { activeDev, assertUnchanged, transaction, type Task } from './state.ts'
+import { baseline, writableScope } from './workspace.ts'
 
-function identity(dev: Task) {
-  return JSON.stringify([dev.dispatchId,dev.cwd,dev.verifyCmd,dev.rev,dev.reworkUsed,dev.latestReview,dev.writable])
+export function excerpt(text: string, limit = 1600) {
+  if (text.length <= limit) return text
+  const marker = '\n...[truncated]...\n'
+  const head = Math.floor((limit - marker.length) / 2)
+  return text.slice(0,head) + marker + text.slice(head + marker.length - limit)
 }
 
-// No state lock is held while the shell runs. Passes are bound to both
-// the task and the exact pre-command workspace, including the Git HEAD.
-export function prepareVerification(id: string) {
-  const plan = transaction(state => {
-    const dev = task(state,id)
-    checkFrozen(state,dev.workspace,dev.cwd)
-    if (dev.role !== 'dev' || dev.status !== 'active') throw new Error('Expected active dev task')
-    if (!dev.verifyCmd) return
-    assertWritableScope(dev)
-    const baselineSha = baseline(dev.cwd).sha256
-    const cached = dev.verifyResult?.ok && dev.verifyResult.baselineSha === baselineSha ? dev.verifyResult : undefined
-    return {cwd:dev.cwd, cmd:dev.verifyCmd, key:identity(dev), baselineSha, cached}
-  })
-  if (!plan) return
-  if (plan.cached) return {key:plan.key, result:plan.cached, cached:true}
-  const run = spawnSync(process.execPath,[join(import.meta.dirname,'verify-runner.mjs')],{
-    cwd:plan.cwd, input:plan.cmd, encoding:'utf8', windowsHide:true, timeout:125000, maxBuffer:65536
-  })
-  const {exitCode,summary} = run.status === 0 ? JSON.parse(run.stdout) :
-    {exitCode:null,summary:run.error?.message || run.stderr.slice(-4096)}
-  return {key:plan.key, cached:false, result:{ok:false,exitCode,baselineSha:plan.baselineSha,at:new Date().toISOString(),summary}}
+export function runnerResult(run: {status:number|null; signal:string|null; stdout:string; stderr:string; error?:Error}) {
+  try {
+    const data = JSON.parse(run.stdout)
+    if (run.status === 0 && !run.error && !run.signal && typeof data.output === 'string' &&
+        typeof data.timedOut === 'boolean' && (data.exitCode === null || Number.isInteger(data.exitCode))) {
+      const exitCode = data.timedOut || data.signal ? null : data.exitCode
+      const reason = data.timedOut ? 'Verification timed out. ' : data.signal ? 'Signal ' + data.signal + '. ' : ''
+      return {ok:exitCode === 0,exitCode,summary:excerpt(reason + data.output.trim())}
+    }
+  } catch { /* Include runner diagnostics below. */ }
+  const summary = 'Verification runner failed (status ' + run.status + ', signal ' + run.signal + '): ' +
+    [run.error?.message,run.stderr,run.stdout].filter(Boolean).map(s => excerpt(s!,650)).join('\n')
+  return {ok:false,exitCode:null,summary:excerpt(summary)}
 }
 
-export function enforceGates(dev: Task, pending: ReturnType<typeof prepareVerification>) {
-  if (pending) {
-    if (pending.key !== identity(dev)) throw new Error('Task changed during verification')
-    if (!pending.cached) dev.verifyResult = pending.result
+export class GateFailure extends Error {
+  reason: 'writable_violation' | 'empty_diff' | 'verify_failed'
+  changedPaths: string[]
+  violations: string[]
+  verifySummary?: string
+  constructor(reason: GateFailure['reason'], message: string, scope: ReturnType<typeof writableScope>, summary?: string) {
+    super(message)
+    this.reason = reason
+    this.changedPaths = scope.changedPaths
+    this.violations = scope.violations
+    this.verifySummary = summary
   }
-  const failure = pending && pending.result.exitCode !== 0 ?
-    'Verification failed (exit ' + pending.result.exitCode + '): ' + pending.result.summary : undefined
-  // The state lock serializes CLI callers, not filesystem writers. Bracket
-  // the scope scan with digests and reuse that very snapshot for the decision.
-  const before = baseline(dev.cwd)
-  try { assertWritableScope(dev) }
-  catch (error) {
-    if (failure) throw new Error(failure + '\n' + String(error))
-    throw error
-  }
-  if (failure) throw new Error(failure)
-  const current = baseline(dev.cwd)
-  if (before.sha256 !== current.sha256) throw new Error('Workspace drift during writable scope check')
-  if (!dev.verifyCmd) return current
-  if (!pending || pending.result.baselineSha !== current.sha256 ||
-      dev.verifyResult?.baselineSha !== current.sha256 || (pending.cached && !dev.verifyResult.ok)) {
-    throw new Error('Workspace drift during verification. Retry on an unchanged baseline.')
-  }
-  dev.verifyResult.ok = true
+}
+
+function enforceScope(scope: ReturnType<typeof writableScope>, failure = '') {
+  if (scope.violations.length) throw new GateFailure('writable_violation',
+    failure + 'Changes outside --writable scope: ' + scope.violations.join(', '),scope)
+}
+
+// A failed command may persist diagnostics. Reject all other task changes.
+export function afterVerification(dev: Task) {
+  const current = transaction(state => activeDev(state,dev.id))
+  assertUnchanged({...current,verifyResult:dev.verifyResult,updatedAt:dev.updatedAt,updateSequence:dev.updateSequence},dev)
   return current
+}
+
+// Bracket the scope scan and command with digests. Only persist a pass after
+// checking the same dev snapshot and the entire cumulative writable scope.
+export function prepareVerification(dev: Task, requireChanges = false) {
+  const initial = baseline(dev.cwd)
+  const scope = writableScope(dev)
+  enforceScope(scope)
+  if (requireChanges && !scope.changedPaths.length) throw new GateFailure('empty_diff','No changes since dev started',scope)
+  const cached = dev.verifyResult?.ok && dev.verifyResult.baselineSha === initial.sha256
+  let result
+  if (dev.verifyCmd && !cached) {
+    const ms = Number(process.env.ORCA_WF_VERIFY_TIMEOUT_MS)
+    const timeout = Number.isInteger(ms) && ms > 0 && ms <= 2147483647 ? ms : 120000
+    const run = spawnSync(process.execPath,[join(import.meta.dirname,'verify-runner.mjs')],{
+      cwd:dev.cwd, input:dev.verifyCmd, encoding:'utf8', windowsHide:true, timeout:timeout + 5000, maxBuffer:65536
+    })
+    result = {...runnerResult(run),baselineSha:initial.sha256,at:new Date().toISOString()}
+    transaction(state => activeDev(state,dev.id,dev))
+  }
+  const failure = result && !result.ok ? 'Verification failed (exit ' + result.exitCode + '): ' + result.summary : ''
+  try {
+    const finalScope = result ? writableScope(dev) : scope
+    enforceScope(finalScope,failure ? failure + '\n' : '')
+    if (failure) throw new GateFailure('verify_failed',failure,finalScope,result!.summary)
+    if (baseline(dev.cwd).sha256 !== initial.sha256) {
+      throw new Error('Workspace drift during verification. Retry on an unchanged baseline.')
+    }
+  } catch (error) {
+    if (result) result.ok = false
+    throw error
+  } finally {
+    if (result) dev = transaction(state => {
+      const current = activeDev(state,dev.id,dev)
+      current.verifyResult = result
+      return current
+    })
+  }
+  return {dev,baseline:initial,changedPaths:scope.changedPaths}
 }

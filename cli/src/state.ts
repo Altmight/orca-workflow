@@ -1,6 +1,23 @@
-import { atomicWrite, locked, readJson, runtimePaths } from '../../plugin/src/runtime.ts'
+import { atomicWrite as writeOnce, locked, readJson, runtimePaths } from '../../plugin/src/runtime.ts'
+import { randomUUID } from 'node:crypto'
+import { unlinkSync } from 'node:fs'
 import type { Mode } from '../../plugin/src/policy.ts'
 import { overlaps, type Baseline } from './workspace.ts'
+import type { ReworkPacket } from './rework.ts'
+
+// Windows readers can briefly prevent replacement. Retry only the same
+// serialized write under the existing lock, never the transaction callback.
+export function atomicWrite(file: string, text: string) {
+  for (let attempt = 0;; attempt++) {
+    try { return writeOnce(file,text) }
+    catch (error) {
+      const {code,syscall} = error as NodeJS.ErrnoException
+      if (process.platform !== 'win32' || syscall !== 'rename' || attempt >= 5 ||
+          (code !== 'EPERM' && code !== 'EBUSY')) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10 * 2 ** attempt)
+    }
+  }
+}
 
 export type Task = {
   id: string
@@ -16,7 +33,23 @@ export type Task = {
   worktree: string
   dispatchId: string
   orcaTaskId: string
-  status: 'active' | 'FROZEN' | 'accepted' | 'stopped' | 'completed' | 'stale'
+  status: 'active' | 'FROZEN' | 'frozen' | 'accepted' | 'stopped' | 'completed' | 'stale'
+  operation?: string
+  operationId?: string
+  updateSequence?: number
+  createdAt?: string
+  updatedAt?: string
+  completedAt?: string
+  model?: string
+  effort?: string
+  criteria?: string
+  reviewCriteria?: string
+  pendingGateId?: string
+  lastAuthorizedGate?: {gateId:string; reason:string; at:string; rev:number}
+  nextReworkFresh?: boolean
+  previousDispatchIds?: string[]
+  lastReworkPacket?: ReworkPacket
+  reworkHistory?: {at:string; rev:number; attempt:number; source:string; mode:string; dispatchId:string; summary:string}[]
   parent?: string
   children: string[]
   latestReview?: string
@@ -59,9 +92,41 @@ export function checkFrozen(state: State, ...paths: string[]) {
   }
 }
 
-export function freeze(state: State, t: Task, reason: string) {
+export function isFrozen(state: State, t: Task) {
+  return t.status === 'FROZEN' || t.status === 'frozen' || Object.hasOwn(state.frozen,t.id) ||
+    Object.values(state.frozen).some(ids => ids.includes(t.id))
+}
+
+export function available(t: Task) {
+  if (t.operation) throw new Error('Task busy: ' + t.id + ' (' + t.operation + ')')
+  return t
+}
+
+export function activeDev(state: State, id: string, expected?: Task, completingReview?: string) {
+  const dev = task(state,id)
+  if (isFrozen(state,dev)) {
+    const reason = state.audit.findLast(a => a.task === id && a.action === 'freeze')?.reason ?? dev.note ?? state.frozen[id]
+    throw new Error('FROZEN workspace for ' + id + ': ' + (reason || 'unknown') + '. Check Orca before orca-wf unfreeze ' + id)
+  }
+  checkFrozen(state,dev.workspace,dev.cwd)
+  if (dev.status !== 'active' || dev.role !== 'dev') throw new Error('Expected active dev task')
+  if (Object.values(state.tasks).some(t => t.parent === id && t.role === 'review' &&
+      t.operation === 'worker-start' && t.id !== completingReview)) throw new Error('Review launch in progress for ' + id)
+  if (Object.entries(state.locks).some(([path,owner]) => owner !== id && overlaps(path,dev.cwd))) {
+    throw new Error('Conflicting write lock for ' + id)
+  }
+  if (expected) assertUnchanged(dev,expected)
+  return available(dev)
+}
+
+// Compare persisted snapshots, including revision, dispatch, lease context and review identity.
+export function assertUnchanged(current: Task, expected: Task) {
+  if (JSON.stringify(current) !== JSON.stringify(expected)) throw new Error('Task changed during operation: ' + expected.id)
+}
+
+export function freeze(state: State, t: Task, reason: string, actualPath = t.cwd) {
   t.status = 'FROZEN'
-  for (const key of new Set([t.workspace,t.cwd])) {
+  for (const key of new Set([t.workspace,t.cwd,actualPath])) {
     const ids = state.frozen[key] ??= []
     if (!ids.includes(t.id)) ids.push(t.id)
   }
@@ -74,15 +139,129 @@ export function release(state: State, t: Task) {
   }
 }
 
+export function reserve(t: Task, operation: string) {
+  available(t)
+  t.operation = operation
+  t.operationId = randomUUID()
+  return t
+}
+
+export function clearReservation(t: Task) {
+  delete t.operation
+  delete t.operationId
+}
+
+type Recovery = {reason:string; dispatchId?:string; taskId?:string; path?:string}
+
+function applyRecovery(state: State, t: Task, recovery: Recovery) {
+  const {reason,dispatchId,taskId,path} = recovery
+  clearReservation(t)
+  if (dispatchId && dispatchId !== t.dispatchId) {
+    if (t.dispatchId) (t.previousDispatchIds ??= []).push(t.dispatchId)
+    t.dispatchId = dispatchId
+    t.orcaTaskId = taskId ?? ''
+  }
+  const parent = t.parent && state.tasks[t.parent]
+  if (parent && !parent.children.includes(t.id)) parent.children.push(t.id)
+  freeze(state,t,reason,path)
+}
+
+// Never rewrite a competing writer's state. If contention outlasts the retry
+// budget, leave the receipt beside state.json for the next holder of this
+// exact reservation. A stale receipt cannot be applied to another operation.
+export function failReservation(reserved: Task, error: unknown, uncertain: boolean,
+  started?: {dispatchId?:string; taskId?:string; path?:string}): never {
+  // Only an initial dispatch reserves worker-start. A rework can send or
+  // launch, so only its explicit launch receipt can supply replacement IDs.
+  const launchError = reserved.operation === 'worker-start' ? error as typeof started : undefined
+  const dispatchId = started?.dispatchId || launchError?.dispatchId
+  const dispatch = dispatchId || reserved.dispatchId
+  const reason = String(error) + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') + ')'
+  const taskId = started?.taskId || launchError?.taskId
+  const recovery = {reason,dispatchId,taskId,path:started?.path}
+  try {
+    transaction(state => {
+      const t = task(state,reserved.id)
+      if (t.operationId !== reserved.operationId) throw new Error('Reservation replaced')
+      if (uncertain) applyRecovery(state,t,recovery)
+      else if (reserved.operation === 'worker-start') {
+        delete state.tasks[t.id]
+        release(state,t)
+      } else clearReservation(t)
+    })
+  } catch (commitError) {
+    const path = runtimePaths().state + '.' + reserved.operationId + '.recovery.json'
+    recovery.reason += '. Could not commit: ' + String(commitError)
+    try { atomicWrite(path,JSON.stringify(recovery)) }
+    catch (writeError) { throw new Error(recovery.reason + '. Could not save receipt: ' + String(writeError)) }
+    throw new Error(recovery.reason + '. Recovery receipt saved to ' + path)
+  }
+  if (uncertain) throw new Error('FROZEN: ' + reason)
+  throw error
+}
+
+function withStateLock<T>(file: string, action: () => T) {
+  const retries = Number(process.env.ORCA_WF_LOCK_RETRIES ?? 5)
+  const limit = Number.isInteger(retries) && retries >= 0 ? Math.min(10,retries) : 5
+  for (let attempt = 0;; attempt++) {
+    let entered = false
+    try {
+      return locked(file,() => {
+        entered = true
+        return action()
+      })
+    } catch (error) {
+      // Only retry acquisition. Never repeat a transaction's side effects.
+      if (entered || attempt >= limit || !(error instanceof Error) || error.message !== 'Busy lock: ' + file + '.lock') throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,Math.min(10 * 2 ** attempt,160))
+    }
+  }
+}
+
+function readState(file: string) {
+  return readJson<State>(file, { tasks:{}, locks:{}, frozen:{}, audit:[] })
+}
+
+// State is replaced atomically. A preview needs only the last committed
+// snapshot, without a lock file or any recovery side effects.
+export function previewState<T>(action: (state: State) => T) {
+  return action(readState(runtimePaths().state))
+}
+
 export function transaction<T>(action: (state: State) => T) {
   const {state: file} = runtimePaths()
-  return locked(file, () => {
-    const state = readJson<State>(file, { tasks:{}, locks:{}, frozen:{}, audit:[] })
+  return withStateLock(file, () => {
+    const state = readState(file)
     const original = JSON.stringify(state)
+    const before = new Map(Object.values(state.tasks).map(t => [t.id,JSON.stringify(t)]))
+    const recovered: string[] = []
+    let sequence = 0
+    for (const t of Object.values(state.tasks)) {
+      sequence = Math.max(sequence,t.updateSequence ?? 0)
+      if (!t.operationId || !/^[a-f0-9-]{36}$/.test(t.operationId)) continue
+      const path = file + '.' + t.operationId + '.recovery.json'
+      const recovery = readJson<Recovery | null>(path,null)
+      if (!recovery) continue
+      applyRecovery(state,t,recovery)
+      recovered.push(path)
+    }
     try { return action(state) }
     finally {
       // Staleness, human gates and freezes must persist even on non-zero exits.
-      if (JSON.stringify(state) !== original) atomicWrite(file, JSON.stringify(state,null,2) + '\n')
+      if (JSON.stringify(state) !== original) {
+        const now = new Date().toISOString()
+        const changed = Object.values(state.tasks).filter(t => before.get(t.id) !== JSON.stringify(t))
+        // Preserve relative recency when one sync updates multiple workers at once.
+        changed.sort((a,b) => (a.updateSequence ?? 0) - (b.updateSequence ?? 0))
+        for (const t of changed) {
+          if (!before.has(t.id)) t.createdAt ??= now
+          t.updatedAt = now
+          t.updateSequence = ++sequence
+          if (['accepted','completed','stale','stopped'].includes(t.status)) t.completedAt = now
+        }
+        atomicWrite(file, JSON.stringify(state,null,2) + '\n')
+        for (const path of recovered) unlinkSync(path)
+      }
     }
   })
 }

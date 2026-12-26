@@ -1,0 +1,1723 @@
+import test, { type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import childProcess, { execFileSync, spawnSync, type SpawnSyncOptions } from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { execute } from '../src/commands.ts'
+import { extractReviewVerdict, readReviewPages } from '../src/finish.ts'
+import { exitConfirmed, getOuterEnvelope, orca, reviewSettled, type Adapter } from '../src/orca-adapter.ts'
+import type { State, Task } from '../src/state.ts'
+import { runnerResult } from '../src/verification.ts'
+import { baseline } from '../src/workspace.ts'
+import { workspaceKey } from '../../plugin/src/runtime.ts'
+
+const idle = {state:'succeeded',stage:'settled',activity:'idle',terminalState:'reclaimable',liveness:'live'}
+const flag = (args:string[],key:string) => args[args.indexOf(key)+1]
+const fence = (verdict:string,extra={}) => '\x60\x60\x60ORCA_WF_REVIEW_JSON\n' +
+  JSON.stringify({verdict,summary:'Evidence',...extra}) + '\n\x60\x60\x60'
+
+const realSpawn = spawnSync
+let outsideRepo: ReturnType<typeof spawnSync> | undefined
+type SendOutput = {stdout:string; status:number}
+
+// These tests run serially in this file's isolated test process. Patch only
+// the two repetitive probes in this fixture and restore the ESM binding too.
+function fixtureSpawns(t: TestContext, root: string, cwd: string, send?: SendOutput) {
+  const probe = t.mock.method(childProcess,'spawnSync',(file:string,args:string[],options:SpawnSyncOptions) => {
+    if (options?.cwd === cwd) {
+      // The ceiling excludes the parent checkout. Cache only a real negative
+      // lookup, and keep running Git when the test creates its own repository.
+      if (file === 'git' && args.join(' ') === '--no-optional-locks rev-parse --show-toplevel' &&
+          options.env?.GIT_CEILING_DIRECTORIES === root && !existsSync(join(cwd,'.git'))) {
+        if (outsideRepo) return outsideRepo
+        const result = realSpawn(file,args,options)
+        if (result.status === 128 && /not a git repository/i.test(result.stderr.toString())) outsideRepo = result
+        return result
+      }
+      if (send && file === 'fixture-orca' && args[0] === 'orchestration') {
+        appendFileSync(join(root,'calls.log'),args[1] + '\n')
+        assert.equal(args[1],'send')
+        return {...send,stderr:'',signal:null}
+      }
+    }
+    return realSpawn(file,args,options)
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    probe.mock.restore()
+    syncBuiltinESMExports()
+  })
+}
+
+function setup(t: TestContext, send?: SendOutput) {
+  const root = mkdtempSync(join(import.meta.dirname,'fixture-'))
+  const home = join(root,'home')
+  const file = join(home,'state.json')
+  const cwd = workspaceKey(root + '/work')
+  mkdirSync(cwd)
+  const previous = process.env
+  process.env = {...previous,ORCA_WF_HOME:home,GIT_CEILING_DIRECTORIES:root,ORCA_WF_SKIP_PREFLIGHT:'1',ORCA_CLI_COMMAND:'no-real-orca'}
+  for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','ORCA_WF_MODE','TRIAD_WF_MODE','ORCA_WF_WORKSPACE',
+    'TRIAD_WF_WORKSPACE','ORCA_BOT_NAME','ORCA_WF_VERIFY_TIMEOUT_MS']) delete process.env[key]
+  t.after(() => {
+    process.env = previous
+    rmSync(root,{recursive:true,force:true,maxRetries:6})
+  })
+  fixtureSpawns(t,root,cwd,send)
+  const state = ():State => JSON.parse(readFileSync(file,'utf8'))
+  const edit = (change:(state:State)=>void) => {
+    const data = state()
+    change(data)
+    writeFileSync(file,JSON.stringify(data))
+  }
+  const calls:string[][] = []
+  const mock:Record<string,()=>Record<string,any>> = {}
+  const unlocked = () => assert.equal(existsSync(file + '.lock'),false)
+  const adapter: Adapter = (args,dir) => {
+    unlocked()
+    calls.push(args)
+    const op = args[0]
+    if (mock[op]) return mock[op]()
+    if (op === 'worker-show') return calls.at(-2)?.[0] === 'worker-release' ?
+      {stage:'settled',terminalState:'released',liveness:'exited'} : idle
+    if (op === 'worker-read') return {messages:[{role:'assistant',text:fence('pass')}]}
+    if (op === 'worker-start') return {dispatchId:'d' + calls.length,taskId:'t' + calls.length,worktree:{path:dir,id:'repo::' + dir}}
+    return {ok:true}
+  }
+  const delays:number[] = []
+  let now = Date.now()
+  const timing = {now:()=>now,sleep:(ms:number)=>{unlocked(); delays.push(ms); now += ms}}
+  const run = (...args:string[]):any => execute(args,adapter,timing)
+  const mode = (value:string) => run('mode','set',value,'--workspace',cwd)
+  mode('team')
+  const dev = (...flags:string[]):Task => run('dispatch','dev','--cwd',cwd,'--task','dev','--goal','Original task details','--writable','src',...flags)
+  const step = (...flags:string[]) => run('advance','dev',...flags)
+  const retry = (...flags:string[]) => run('rework','dev','--feedback','fix it',...flags)
+  const review = () => run('dispatch','review','--dev-task','dev')
+  const write = (path='src',text='change') => writeFileSync(join(cwd,path),text)
+  const verify = (script:string) => {
+    write('verify.cjs',"const fs = require('node:fs'); if(fs.existsSync(process.env.ORCA_WF_HOME + '/state.json.lock')) process.exit(88);\n" + script)
+    return '"' + process.execPath + '" verify.cjs'
+  }
+  return {root,cwd,home,file,state,edit,calls,mock,delays,run,mode,dev,step,retry,review,write,verify}
+}
+
+test('advance polls one stage with capped backoff and binds a compact independent review to the verified snapshot',t => {
+  const f = setup(t)
+  const goal = 'original goal '.repeat(600)
+  const cmd = f.verify("fs.appendFileSync('../runs','x')")
+  f.dev('--goal',goal,'--criteria','stored','--verify-cmd',cmd)
+  f.write()
+  let polls = 0
+  f.mock['worker-show'] = () => ++polls < 6 ? {...idle,worker:{dispatch:{stage:'unsettled'}}} : idle
+  const r = f.step('--wait','--criteria','explicit')
+  assert.deepEqual(f.delays,[1000,2000,4000,5000,5000])
+  assert.equal(r.action,'review_dispatched')
+  assert.deepEqual(r.changedPaths,['src'])
+  assert.equal(r.criteria,'explicit')
+  const review = f.state().tasks[r.reviewTask]
+  assert.equal(review.criteria,'explicit')
+  assert.ok(!review.goal.includes(goal))
+  const spec = flag(f.calls.at(-1)!,'--spec')
+  assert.ok(spec.includes(goal) && spec.includes('ORCA_WF_REVIEW_JSON'))
+  assert.equal(f.step('--wait','--note','ok').action,'accepted')
+  assert.equal(f.state().tasks.dev.note,'ok')
+  assert.ok(f.state().tasks.dev.completedAt && review.createdAt && review.updatedAt)
+  assert.deepEqual(f.state().locks,{})
+  assert.equal(readFileSync(join(f.root,'runs'),'utf8'),'x')
+  const count = f.calls.length
+  assert.equal(f.step().action,'noop')
+  assert.equal(f.calls.length,count)
+})
+
+test('advance distinguishes waiting, timeouts and returned or thrown transport errors on both stages',t => {
+  const f = setup(t)
+  f.dev('--criteria','stored')
+  for (const invalid of ['-1','0','no','Infinity']) assert.throws(()=>f.step('--timeout',invalid),/timeout/)
+  for (const stage of ['dev','review']) {
+    f.mock['worker-show'] = () => ({state:'running'})
+    const waiting = f.step()
+    assert.equal(waiting.stage,stage)
+    assert.equal(waiting.action,'waiting')
+    assert.throws(()=>f.step('--wait','--timeout','0.01'),new RegExp('timeout.*' + stage + '.*' + (waiting.reviewTask ?? 'dev') + '.*' + waiting.dispatchId))
+    f.mock['worker-show'] = () => ({error:'transport'})
+    assert.throws(()=>f.step(),/worker-show failed.*transport/)
+    f.mock['worker-show'] = () => {throw Error('offline')}
+    assert.throws(()=>f.step(),/worker-show failed.*offline/)
+    delete f.mock['worker-show']
+    if (stage === 'dev') assert.equal(f.step('--allow-empty').criteria,'stored')
+  }
+  assert.throws(()=>f.run('advance',f.state().tasks.dev.latestReview!),/Expected dev/)
+  f.write()
+  assert.throws(()=>f.step(),/drift/)
+  assert.equal(f.state().tasks[f.state().tasks.dev.latestReview!].status,'stale')
+  assert.match(f.step().criteria,/stored/)
+})
+
+test('empty diff requires opt-in, counts as rework and gates exactly once until authorized',t => {
+  const f = setup(t)
+  for (const n of ['-1','0.5','NaN']) assert.throws(()=>f.dev('--max-rework',n),/max-rework/)
+  const original = f.dev('--max-rework','1')
+  assert.equal(f.step().gateReason,'empty_diff')
+  const first = f.step('--auto-rework')
+  assert.equal(first.reworkMode,'reuse')
+  assert.equal(first.trigger,'pre_review_gate')
+  assert.equal(f.state().tasks.dev.lastReworkPacket?.gateReason,'empty_diff')
+  assert.throws(()=>f.step('--auto-rework'),/authorize-rework dev --gate gate_/)
+  const gated = f.step('--auto-rework')
+  assert.equal(gated.action,'gate_required')
+  const authorize = (id:string,reason:string) => f.run('authorize-rework','dev','--gate',id,'--reason',reason)
+  assert.throws(()=>authorize('wrong','ok'),/matching/)
+  assert.throws(()=>authorize(gated.gateId,' '),/reason/)
+  assert.equal(authorize(gated.gateId,'approved').rev,2)
+  const dev = f.state().tasks.dev
+  assert.equal(dev.lastAuthorizedGate?.gateId,gated.gateId)
+  assert.equal(dev.reworkUsed,0)
+  assert.equal(dev.nextReworkFresh,true)
+  assert.equal(f.state().audit.at(-1)?.action,'authorize-rework')
+  const next = f.step('--auto-rework')
+  assert.equal(next.freshReason,'new_revision')
+  assert.equal(next.rev,2)
+  assert.equal(next.reworkUsed,1)
+  assert.deepEqual(f.state().tasks.dev.previousDispatchIds,[original.dispatchId])
+  assert.equal(f.state().tasks.dev.nextReworkFresh,false)
+  assert.equal(f.calls.filter(c=>c[0]==='gate-create').length,1)
+})
+
+for (const after of [false,true]) test('writable violation hard-blocks auto-rework ' + (after ? 'after verify' : 'before verify'),t => {
+  const f = setup(t)
+  f.dev('--verify-cmd',f.verify("fs.writeFileSync('bad','unsafe');fs.writeFileSync('../ran','1')"))
+  f.write()
+  if (!after) f.write('bad')
+  const result = f.step('--auto-rework')
+  assert.equal(result.action,'gate_blocked')
+  assert.equal(result.gateReason,'writable_violation')
+  assert.equal(result.autoReworkAllowed,false)
+  assert.equal(result.autoReworkRefused,true)
+  assert.deepEqual(result.violations,['bad'])
+  assert.equal(existsSync(join(f.root,'ran')),after)
+  assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','worker-show'])
+})
+
+test('failed verification retains head and tail, gives advice and optionally sends bounded rework',t => {
+  const f = setup(t)
+  f.dev('--verify-cmd',f.verify("console.log('HEADER'+'X'.repeat(50000)+'TAIL');process.exitCode=2"))
+  f.write()
+  const first = f.step()
+  assert.equal(first.gateReason,'verify_failed')
+  assert.match(first.verifySummary,/^HEADER[\s\S]*truncated[\s\S]*TAIL$/)
+  assert.ok(first.verifySummary.length <= 1600)
+  assert.equal(first.reworkAdvice.verifyFailure,first.verifySummary)
+  assert.equal(f.step('--auto-rework').action,'rework_dispatched')
+  assert.equal(f.state().tasks.dev.lastReworkPacket?.verifyFailure,first.verifySummary)
+})
+
+test('off, duo, invalid arguments, gate and lock conflicts reject review before verification',t => {
+  const f = setup(t)
+  f.dev('--verify-cmd',f.verify("fs.writeFileSync('../ran','x')"))
+  for (const mode of ['off','duo']) {
+    f.mode(mode)
+    assert.throws(f.review,/does not permit/)
+    assert.throws(()=>f.step(),/does not permit/)
+  }
+  f.mode('team')
+  assert.throws(()=>f.run('dispatch','review','--dev-task','dev','--goal-file','x'),/criteria/)
+  f.edit(s=>{s.locks[f.cwd]='other'})
+  assert.throws(f.review,/lock/)
+  f.edit(s=>{s.locks[f.cwd]='dev';s.tasks.dev.pendingGateId='g'})
+  assert.throws(f.review,/gate/)
+  assert.equal(existsSync(join(f.root,'ran')),false)
+})
+
+for (const verdict of ['fail','blocked']) test('advance persists bounded ' + verdict + ' and handles repeat calls',t => {
+  const f = setup(t)
+  f.dev()
+  f.write()
+  const r = f.step()
+  assert.match(r.criteria,/dev.*\n.*src.*\n.*src/)
+  const many = Array(25).fill('v'.repeat(500))
+  const file = join(f.root,'review')
+  writeFileSync(file,fence(verdict,{summary:'s'.repeat(3000),checks:many,violations:many}))
+  const result = f.step('--report-file',file)
+  const saved = f.state().tasks[r.reviewTask]
+  assert.equal(saved.summary!.length,1500)
+  assert.equal(saved.checks!.length,20)
+  assert.equal(saved.checks![0].length,200)
+  assert.equal(saved.violations!.length,20)
+  assert.equal(saved.violations![0].length,300)
+  assert.equal(result.action,verdict === 'fail' ? 'review_failed' : 'blocked')
+  const count = f.calls.length
+  assert.equal(f.step().action,result.action)
+  assert.equal(f.calls.length,count)
+  const next = f.step('--auto-rework')
+  if (verdict === 'fail') {
+    assert.equal(result.reworkAdvice.summary.length,800)
+    assert.equal(next.trigger,'review')
+    assert.equal(next.action,'rework_dispatched')
+    assert.equal(f.state().tasks[r.reviewTask].status,'stale')
+  } else {
+    assert.equal(next.action,'blocked')
+    assert.equal(f.calls.length,count)
+  }
+})
+
+test('completed manual pass advances once without worker I/O, preserving legacy tasks',t => {
+  const f = setup(t)
+  f.dev()
+  const r = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',r.id,'--verdict','pass','--summary','checked')
+  f.edit(s=>{for(const task of Object.values(s.tasks)) {delete task.createdAt;delete task.updatedAt;delete task.completedAt}})
+  const before = f.calls.length
+  assert.equal(f.step().action,'accepted')
+  assert.equal(f.calls.length,before)
+})
+
+for (const error of ['timeout','outcome_unknown: session not found','session closed: network error','IPC busy','lock','unknown']) {
+  test('ambiguous send freezes without fresh worker: ' + error,t => {
+    const f = setup(t)
+    f.dev()
+    f.mock.send = () => ({ok:false,error})
+    assert.throws(()=>f.retry(),/FROZEN/)
+    assert.equal(f.state().tasks.dev.status,'FROZEN')
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().audit.at(-1)?.action,'freeze')
+    assert.throws(()=>f.step(),/unfreeze/)
+    assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','send'])
+  })
+}
+
+for (const response of [
+  {ok:false,error:'unknown recipient: dispatch:ctx_old'},
+  {ok:false,error:'unknown dispatch: ctx_old'},
+  {ok:false,error:'unknown session'},
+  {ok:false,error:'unknown worker'}
+]) {
+  test('deterministic unresumable send falls back fresh: ' + response.error,t => {
+    const f = setup(t)
+    f.dev()
+    f.mock.send = () => response
+    const result = f.retry()
+    assert.equal(result.reworkMode,'fresh')
+    assert.equal(result.freshReason,'session_unresumable')
+    assert.equal(f.state().tasks.dev.status,'active')
+    assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','send','worker-show','worker-release','worker-show','worker-start'])
+  })
+}
+
+for (const response of [
+  {ok:false,code:'outcome_unknown',error:'unknown dispatch'},
+  {ok:false,outcome:'unknown',error:'unknown recipient'},
+  {ok:false,code:'outcome_unknown',error:'session not found'}
+]) {
+  test('ambiguous unknown-* send still freezes: ' + JSON.stringify(response),t => {
+    const f = setup(t)
+    f.dev()
+    f.mock.send = () => response
+    assert.throws(()=>f.retry(),/FROZEN/)
+    assert.equal(f.state().tasks.dev.status,'FROZEN')
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','send'])
+  })
+}
+
+test('unresumable dispatch falls back to exact Git worktree after release, retaining original cumulative scope',t => {
+  const f = setup(t)
+  execFileSync('git',['init','--quiet',f.cwd])
+  f.write('existing')
+  const original = f.dev('--delegation','required','--verify-cmd','echo checked')
+  f.write()
+  f.mock.send = () => {throw Error('dispatch_not_found')}
+  const result = f.retry()
+  assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','send','worker-show','worker-release','worker-show','worker-start'])
+  assert.equal(result.freshReason,'session_unresumable')
+  assert.equal(result.reworkMode,'fresh')
+  assert.equal(flag(f.calls.at(-1)!,'--worktree'),original.worktree)
+  const spec = flag(f.calls.at(-1)!,'--spec')
+  for (const token of ['delegation=required','Original task details','echo checked','src','fix it']) assert.ok(spec.includes(token))
+  const saved = f.state().tasks.dev
+  assert.equal(saved.initialHead,original.initialHead)
+  assert.deepEqual(saved.manifest,original.manifest)
+  assert.notEqual(saved.orcaTaskId,original.orcaTaskId)
+  assert.notEqual(saved.dispatchId,original.dispatchId)
+  assert.deepEqual(saved.lastReworkPacket?.changedPaths,['src'])
+})
+
+test('real adapter deterministic unknown recipient falls back to fresh rework',t => {
+  const f = setup(t)
+  const original = f.dev()
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),[
+    "const op = process.argv[2]",
+    "if (op === 'send') { console.log(JSON.stringify({ok:false,error:'unknown recipient: dispatch:ctx_old'})); process.exitCode=1 }",
+    "else if (op === 'worker-show') console.log(JSON.stringify({ok:true,result:{state:'succeeded',stage:'settled',liveness:'exited',terminalState:'released'}}))",
+    "else if (op === 'worker-start') console.log(JSON.stringify({ok:true,result:{dispatchId:'ctx_fresh',taskId:'task_fresh'}}))",
+    "else process.exit(2)"
+  ].join('\n'))
+  const result = execute(['rework','dev','--feedback','fix it'],orca)
+  assert.equal(result.reworkMode,'fresh')
+  assert.equal(result.freshReason,'session_unresumable')
+  assert.equal(result.dispatchId,'ctx_fresh')
+  assert.deepEqual(f.state().tasks.dev.previousDispatchIds,[original.dispatchId])
+  assert.equal(f.state().tasks.dev.status,'active')
+})
+
+test('fresh requires idle prior worker, model and effort changes imply fresh, history is bounded',t => {
+  const f = setup(t)
+  f.dev('--max-rework','15','--model','m','--effort','low')
+  f.mock['worker-show'] = () => ({...idle,activity:'working'})
+  assert.throws(()=>f.retry('--fresh'),/still active/)
+  assert.equal(f.state().tasks.dev.reworkUsed,0)
+  delete f.mock['worker-show']
+  assert.equal(f.retry('--fresh').freshReason,'flag')
+  assert.equal(f.retry('--model','new','--effort','high').freshReason,'model_or_effort_changed')
+  assert.equal(flag(f.calls.at(-1)!,'--model'),'new')
+  assert.equal(f.retry('--model','new','--effort','high').reworkMode,'reuse')
+  for(let i=0;i<8;i++) f.retry()
+  const history = f.state().tasks.dev.reworkHistory!
+  assert.equal(history.length,10)
+  assert.equal(history[0].attempt,2)
+  assert.equal(history.at(-1)?.attempt,11)
+  f.edit(s=>{s.tasks.dev.dispatchId=''})
+  assert.equal(f.retry().freshReason,'session_unresumable')
+})
+
+test('manual UTF-8 feedback is bounded in state and delivered intact by stdin on the real adapter',t => {
+  const f = setup(t)
+  f.dev()
+  assert.throws(()=>f.run('rework','dev'),/feedback/)
+  assert.throws(()=>f.retry('--feedback-file','a'),/Choose/)
+  const file = join(f.root,'feedback')
+  const message = '开发'.repeat(4000)
+  writeFileSync(file,'\uFEFF' + message)
+  const result = f.run('rework','dev','--feedback-file',file)
+  assert.equal(result.lastReworkPacket.summary.length,800)
+  const args = f.calls.at(-1)!
+  assert.ok(flag(args,'--body').endsWith(message))
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',"import {readFileSync} from 'node:fs';console.log(JSON.stringify({args:process.argv,body:readFileSync(0,'utf8')}))")
+  const sent = orca(args,f.cwd)
+  assert.equal(flag(sent.args,'--body-file'),'-')
+  assert.equal(sent.body,flag(args,'--body'))
+})
+
+test('launch and rework reservations exclude competing writers and freeze uncertain starts',t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => {
+    assert.throws(()=>f.run('dispatch','dev','--task','other','--cwd',f.cwd,'--goal','x','--writable','src'),/lock/)
+    return {taskId:'t',dispatchId:'d',worktree:{path:f.cwd}}
+  }
+  f.dev()
+  f.mock.send = () => {
+    assert.throws(()=>f.retry(),/busy/)
+    return {ok:true}
+  }
+  f.retry()
+  f.mock['worker-start'] = () => {throw Error('outcome_unknown')}
+  assert.throws(()=>f.retry('--fresh'),/FROZEN/)
+  assert.equal(f.state().tasks.dev.reworkUsed,1)
+  assert.equal(f.state().audit.at(-1)?.action,'freeze')
+})
+
+test('review launch detects parent revision change after worker-start and freezes',t => {
+  const f = setup(t)
+  f.dev()
+  f.mock['worker-start'] = () => {
+    assert.throws(()=>f.step('--allow-empty'),/launch in progress/)
+    f.edit(s=>{s.tasks.dev.rev++})
+    return {taskId:'new',dispatchId:'new',worktree:{path:f.cwd}}
+  }
+  assert.throws(f.review,/FROZEN.*changed/)
+  assert.equal(f.state().tasks.dev.latestReview,undefined)
+  assert.equal(f.state().frozen[f.cwd].length,1)
+})
+
+test('advance auto-reworks an active failed review once and honors overrides',t => {
+  const f = setup(t)
+  f.dev()
+  f.write()
+  const r = f.step()
+  f.mock['worker-read'] = () => ({messages:[{role:'assistant',text:fence('fail',{violations:['fix']})}]})
+  const result = f.step('--wait','--auto-rework','--model','other','--effort','high')
+  assert.equal(result.action,'rework_dispatched')
+  assert.equal(result.reviewTask,r.reviewTask)
+  assert.equal(result.trigger,'review')
+  assert.equal(result.freshReason,'model_or_effort_changed')
+  assert.equal(f.state().tasks[r.reviewTask].status,'stale')
+  assert.equal(f.calls.at(-1)![0],'worker-start')
+})
+
+test('zero rework limit and new worker launch timeout fail closed',t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => {throw Error('timed out')}
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.throws(()=>f.step(),/timed out.*unfreeze/)
+  f.run('unfreeze','dev','--reason','confirmed exit')
+  assert.equal(f.step().action,'noop')
+  delete f.mock['worker-start']
+  f.dev('--task','zero','--max-rework','0')
+  assert.throws(()=>f.run('advance','zero','--auto-rework'),/authorize-rework zero/)
+  assert.equal(f.state().tasks.zero.reworkUsed,0)
+  assert.ok(!f.calls.some(c=>c[0] === 'send'))
+})
+
+test('a verification command changing the reviewed snapshot persists staleness even on failure',t => {
+  const f = setup(t)
+  f.dev('--verify-cmd',f.verify("if(fs.existsSync('../retry')){fs.writeFileSync('src','new');process.exit(1)}"))
+  f.write()
+  const r = f.step()
+  f.edit(s=>{delete s.tasks.dev.verifyResult})
+  writeFileSync(join(f.root,'retry'),'')
+  assert.throws(()=>f.step(),/stale/)
+  assert.equal(f.state().tasks[r.reviewTask].status,'stale')
+  assert.equal(f.state().tasks.dev.verifyResult?.ok,false)
+})
+
+test('verification timeout flows through advance without raw JSON parse errors',t => {
+  const f = setup(t)
+  process.env.ORCA_WF_VERIFY_TIMEOUT_MS = '200'
+  f.dev('--verify-cmd',f.verify("setTimeout(()=>{},30000)"))
+  f.write()
+  const result = f.step()
+  assert.equal(result.gateReason,'verify_failed')
+  assert.match(result.verifySummary,/timed out/)
+  assert.equal(f.state().tasks.dev.verifyResult?.ok,false)
+})
+
+test('sync retains transport errors and rejects stale snapshots, status filters gate and limit views',t => {
+  const f = setup(t)
+  for (const id of ['one','two','three']) f.run('dispatch','research','--task',id,'--cwd',f.cwd,'--goal','inspect')
+  let n=0
+  f.mock['worker-show'] = () => {
+    if (++n === 1) {
+      f.edit(s=>{s.tasks.one.dispatchId='replacement'})
+      return {state:'succeeded'}
+    }
+    if (n === 2) return {stage:'settled',worker:{outcome:'cancelled'}}
+    if (n === 3) return {state:'errored'}
+    throw Error('offline')
+  }
+  assert.equal(f.run('sync').synced,2)
+  const saved = f.state().tasks
+  assert.equal(saved.one.status,'active')
+  assert.match(saved.two.note!,/cancelled/)
+  assert.equal(saved.three.status,'stopped')
+  const active = f.run('status','--full','--active','--limit','1')
+  assert.equal(active.tasks[0].id,'one')
+  assert.equal(active.audit.length,1)
+  assert.match(active.errors[0],/offline/)
+  assert.equal(f.run('status','--limit','0').tasks.length,0)
+  assert.throws(()=>f.run('status','--limit','-1'),/limit/)
+})
+
+test('prune archives only eligible whole groups, uses latest timestamp or audit and preserves dry runs',t => {
+  const f = setup(t)
+  const base = f.dev()
+  const old = new Date(Date.now()-10*86400000).toISOString()
+  const archive = join(f.home,'state-archive.jsonl')
+  f.edit(s=>{
+    s.tasks = {}
+    const add = (id:string,fields:Partial<Task>={}) => {
+      s.tasks[id] = {...base,id,role:'research',createdAt:old,updatedAt:old,completedAt:old,status:'completed',...fields}
+    }
+    add('accepted',{role:'dev',status:'accepted'})
+    add('review',{parent:'accepted',role:'review',status:'stale'})
+    add('live',{status:'active'})
+    add('related',{children:['live']})
+    add('frozen')
+    add('lease')
+    add('gate',{pendingGateId:'g'})
+    add('incomplete',{role:'dev'})
+    add('recent',{updatedAt:new Date().toISOString(),completedAt:undefined})
+    add('ancestor',{children:['recent']})
+    for (const id of ['legacy','audited']) add(id,{createdAt:undefined,updatedAt:undefined,completedAt:undefined})
+    s.frozen = {[f.cwd]:['frozen']}
+    s.locks = {[f.cwd]:'lease'}
+    s.audit = ['audited','recent','gate'].map(task=>({at:old,task,action:'x',reason:'y'}))
+  })
+  for (const duration of ['0d','-1m','1w','abc']) assert.throws(()=>f.run('prune','--older-than',duration),/duration/)
+  assert.throws(()=>f.run('prune','--keep-audit','-1'),/integer/)
+  const before = readFileSync(f.file,'utf8')
+  const preview = f.run('prune','--dry-run','--keep-audit','1')
+  assert.equal(preview.skippedNoTimestamp,1)
+  assert.equal(preview.archivedAudit,2)
+  assert.deepEqual(preview.prunedTaskIds,['accepted','review','audited'])
+  assert.equal(readFileSync(f.file,'utf8'),before)
+  assert.equal(existsSync(archive),false)
+  assert.equal(f.run('prune','--older-than','300h','--dry-run').archivedTasks,0)
+  const result = f.run('prune','--older-than','60m','--keep-audit','1')
+  assert.deepEqual(result.prunedTaskIds,preview.prunedTaskIds)
+  assert.equal(result.archivePath,archive)
+  const lines = readFileSync(archive,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  assert.deepEqual(lines.map(l=>l.kind),['task','task','task','audit','audit'])
+  assert.ok(lines.every(l=>l.archivedAt && l.record))
+  assert.equal(f.state().audit[0].task,'gate')
+  assert.equal(f.run('prune','--all','--keep-audit','0').archivedTasks,3)
+  assert.deepEqual(Object.keys(f.state().tasks),['live','related','frozen','lease','gate','incomplete'])
+})
+
+test('archive failure leaves state intact',t => {
+  const f = setup(t)
+  f.dev()
+  f.edit(s=>{s.tasks.dev.status='stopped';s.locks={}})
+  mkdirSync(join(f.home,'state-archive.jsonl'))
+  const before = readFileSync(f.file,'utf8')
+  assert.throws(()=>f.run('prune','--all'))
+  assert.equal(readFileSync(f.file,'utf8'),before)
+  assert.equal(f.step().action,'noop')
+})
+
+test('pagination follows nextCursor even on empty pages and fails closed on cycles and truncation',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const cursors = ['a','b','a']
+  assert.throws(()=>readReviewPages(()=>({messages:[],limited:true,nextCursor:cursors.shift()}),review),/cycle/)
+  let page=0
+  assert.throws(()=>readReviewPages(()=>({limited:true,nextCursor:String(++page)}),review,3),/pagination limit \(3 pages\)/)
+  assert.equal(readReviewPages(()=>({limited:true}),review).length,1)
+  page=0
+  assert.equal(readReviewPages(()=>++page < 30 ? {nextCursor:String(page)} : {messages:[]},review).length,30)
+})
+
+test('live Orca EOF can echo the previous cursor even on the final allowed page',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const first = {messages:[{role:'assistant',text:fence('pass')}],limited:true,nextCursor:'end'}
+  for (const eof of [{messages:[],limited:false,nextCursor:'end'},{messages:[],nextCursor:'end'}]) {
+    const pages = readReviewPages(args=>args.includes('--cursor') ? eof : first,review,2)
+    assert.equal(extractReviewVerdict(pages).verdict,'pass')
+  }
+  assert.throws(()=>readReviewPages(()=>first,review),/cycle/)
+  assert.throws(()=>readReviewPages(()=>({...first,limited:undefined}),review),/cycle/)
+  assert.throws(()=>readReviewPages(()=>first,review,1),/pagination limit/)
+  assert.throws(()=>readReviewPages(()=>({...first,limited:false}),review,1),/pagination limit \(1 pages\)/)
+  assert.equal(readReviewPages(()=>({...first,limited:false}),review,2).length,1)
+})
+
+test('real adapter distinguishes an unseen cursor at the page cap from early and stationary EOF',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const read = (last:Record<string,unknown>,limit=2) => {
+    f.write('orchestration',[
+      "if (process.argv[2] !== 'worker-read') process.exit(2)",
+      "const first = {messages:[],limited:true,nextCursor:'first'}",
+      "const last = " + JSON.stringify({messages:[],...last}),
+      "console.log(JSON.stringify({ok:true,result:process.argv.includes('--cursor') ? last : first}))"
+    ].join('\n'))
+    return readReviewPages(orca,review,limit)
+  }
+  for (const limited of [true,false,undefined]) {
+    assert.throws(()=>read({nextCursor:'bookmark1',limited}),
+      /Review transcript exceeded pagination limit \(2 pages\); refusing to parse incomplete transcript/)
+  }
+  assert.equal(read({limited:false,nextCursor:'bookmark1'},3).length,2)
+  assert.equal(read({limited:false,nextCursor:'first'}).length,2)
+  assert.equal(read({nextCursor:'first'}).length,2)
+  assert.equal(read({limited:true}).length,2)
+  assert.throws(()=>read({limited:true,nextCursor:'first'}),/cycle/)
+})
+
+for (const limited of [undefined,false,true]) test('A-B-A empty page cursor cycle rejects stale pass with limited=' + limited,t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const pages = (args:string[]) => {
+    const cursor = args.includes('--cursor') ? flag(args,'--cursor') : undefined
+    if (!cursor) return {messages:[{role:'assistant',text:fence('pass')}],nextCursor:'A'}
+    if (cursor === 'A') return {messages:[],nextCursor:'B'}
+    if (cursor === 'B') return {messages:[],nextCursor:'A',limited}
+    throw new Error('Unexpected cursor ' + cursor)
+  }
+  const call:Adapter = args => {
+    if (args[0] === 'worker-show') return idle
+    if (args[0] === 'worker-read') return pages(args)
+    throw new Error('Unexpected Orca call ' + args[0])
+  }
+  assert.throws(()=>readReviewPages(call,review),/cycle/)
+  assert.throws(()=>readReviewPages(call,review,3),/cycle/)
+  assert.throws(()=>execute(['finish','dev'],call),/cycle/)
+  assert.equal(f.state().tasks.dev.status,'active')
+})
+
+for (const meta of [{code:'outcome_unknown'},{outcome:'unknown'},{code:'ECONNRESET'},{code:'ETIMEDOUT'},
+  {message:'connection reset'},{cause:{code:'busy'}}]) {
+  test('ambiguous metadata wins over session not found ' + JSON.stringify(meta),t => {
+    const f = setup(t)
+    f.dev()
+    f.calls.length = 0
+    f.mock.send = () => ({...meta,error:'session not found'})
+    assert.throws(()=>f.retry(),/FROZEN/)
+    assert.deepEqual(f.calls.map(c=>c[0]),['send'])
+    assert.equal(f.state().tasks.dev.status,'FROZEN')
+  })
+}
+
+test('real adapter preserves raw error payload, code and outcome',t => {
+  const f = setup(t)
+  const payload = {code:'outcome_unknown',outcome:'unknown',error:'session not found'}
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',"console.log(JSON.stringify(" + JSON.stringify(payload) + "));process.exitCode=1")
+  assert.throws(()=>orca(['send'],f.cwd),{code:payload.code,outcome:payload.outcome,payload})
+})
+
+for (const terminalState of ['release_pending','retained','active','release_unknown','reclaimable']) {
+  test('fresh rework rejects unreleased terminal after worker-release ' + terminalState,t => {
+    const f = setup(t)
+    f.dev()
+    let reads = 0
+    f.mock['worker-show'] = () => ++reads === 1 ? idle : {...idle,terminalState}
+    assert.throws(()=>f.retry('--fresh'),/release not confirmed|worker-show failed/)
+    assert.equal(reads,2)
+    assert.equal(f.calls.filter(c=>c[0] === 'worker-start').length,1)
+    assert.equal(f.state().tasks.dev.operation,undefined)
+  })
+}
+
+test('busy lock retries the state commit without repeating a fresh start or stop',t => {
+  const f = setup(t)
+  f.dev()
+  const lock = f.file + '.lock'
+  process.env.ORCA_WF_LOCK_RETRIES = '1'
+  let waits = 0
+  t.mock.method(Atomics,'wait',()=>{
+    assert.equal(readFileSync(lock,'utf8'),'other')
+    waits++
+    rmSync(lock)
+    return 'timed-out'
+  })
+  f.mock['worker-start'] = () => {
+    writeFileSync(lock,'other')
+    return {dispatchId:'replacement',taskId:'new-task'}
+  }
+  assert.equal(f.retry('--fresh').dispatchId,'replacement')
+  assert.equal(f.state().tasks.dev.dispatchId,'replacement')
+  assert.equal(f.calls.filter(c=>c[0] === 'worker-start').length,2)
+  f.mock['worker-show'] = () => {
+    writeFileSync(lock,'other')
+    return {liveness:'exited'}
+  }
+  assert.equal(f.run('stop','dev').status,'stopped')
+  assert.equal(waits,2)
+  assert.equal(f.state().tasks.dev.operation,undefined)
+  assert.deepEqual(f.state().locks,{})
+})
+
+for (const action of ['start','rework','stop']) {
+  test('persistent lock preserves receipt and freezes reserved operation on recovery ' + action,t => {
+    const f = setup(t)
+    const prior = action === 'start' ? undefined : f.dev()
+    process.env.ORCA_WF_LOCK_RETRIES = '0'
+    const lock = f.file + '.lock'
+    const dispatchId = action === 'stop' ? prior!.dispatchId : 'new-dispatch'
+    f.mock[action === 'stop' ? 'worker-show' : 'worker-start'] = () => {
+      writeFileSync(lock,'other')
+      return {dispatchId,taskId:'new-task',liveness:'exited'}
+    }
+    const run = () => action === 'stop' ? f.run('stop','dev') : action === 'start' ? f.dev() : f.retry('--fresh')
+    assert.throws(run,new RegExp('Busy lock.*dispatchId ' + dispatchId + '.*Recovery receipt'))
+    assert.equal(readFileSync(lock,'utf8'),'other')
+    const path = f.file + '.' + f.state().tasks.dev.operationId + '.recovery.json'
+    assert.ok(readFileSync(path,'utf8').includes(dispatchId))
+    rmSync(lock)
+    f.run('status')
+    const state = f.state()
+    assert.equal(state.tasks.dev.dispatchId,dispatchId)
+    assert.equal(state.tasks.dev.status,'FROZEN')
+    assert.equal(state.tasks.dev.operation,undefined)
+    assert.equal(state.tasks.dev.operationId,undefined)
+    assert.equal(state.locks[f.cwd],'dev')
+    assert.ok(state.audit.at(-1)!.reason.includes(dispatchId))
+    assert.equal(existsSync(path),false)
+    if (action === 'rework') assert.deepEqual(state.tasks.dev.previousDispatchIds,[prior!.dispatchId])
+  })
+}
+
+test('wrong-worktree rework keeps the new worker identity and freezes both paths',t => {
+  const f = setup(t)
+  const original = f.dev()
+  const other = join(f.root,'other')
+  mkdirSync(other)
+  f.mock['worker-start'] = () => ({dispatchId:'misplaced',taskId:'wrong-task',worktree:{path:other}})
+  assert.throws(()=>f.retry('--fresh'),/FROZEN.*misplaced/)
+  const state = f.state()
+  assert.equal(state.tasks.dev.dispatchId,'misplaced')
+  assert.equal(state.tasks.dev.orcaTaskId,'wrong-task')
+  assert.deepEqual(state.tasks.dev.previousDispatchIds,[original.dispatchId])
+  assert.match(state.audit.at(-1)!.reason,/misplaced/)
+  assert.deepEqual(state.frozen[other],['dev'])
+})
+
+test('a partial start receipt still preserves the new dispatch for recovery',t => {
+  const f = setup(t)
+  f.dev()
+  f.mock['worker-start'] = () => ({dispatch:{id:'partial-dispatch'}})
+  assert.throws(()=>f.retry('--fresh'),/FROZEN.*partial-dispatch/)
+  assert.equal(f.state().tasks.dev.dispatchId,'partial-dispatch')
+  assert.match(f.state().audit.at(-1)!.reason,/partial-dispatch/)
+})
+
+for (const op of ['accept','finish']) {
+  test(op + ' rechecks the reviewed digest on final lock acquisition',t => {
+    const f = setup(t)
+    f.dev()
+    const r = f.review()
+    if (op === 'accept') f.run('review-result','--dev-task','dev','--review-task',r.id,'--verdict','pass','--summary','ok')
+    // loadConfig, initial snapshot, optional post-read revalidation, final transaction.
+    let reads = 0
+    Object.defineProperty(process.env,'ORCA_WF_HOME',{enumerable:false,configurable:true,get() {
+      if (++reads === (op === 'accept' ? 3 : 4)) f.write('src','drift')
+      return f.home
+    }})
+    assert.throws(()=>f.run(op,'dev'),/Workspace drift: review is stale/)
+    const state = f.state()
+    assert.equal(state.tasks[r.id].status,'stale')
+    assert.equal(state.tasks[r.id].verdict,undefined)
+    assert.equal(state.tasks.dev.status,'active')
+    assert.equal(state.locks[f.cwd],'dev')
+  })
+}
+
+test('advance finds active review hidden by a stale latestReview pointer',t => {
+  const f = setup(t)
+  f.dev()
+  const first = f.review()
+  const stale = f.review()
+  f.edit(s=>{s.tasks[stale.id].status='stale'})
+  f.mock['worker-show'] = () => ({state:'running'})
+  const result = f.step()
+  assert.equal(result.action,'waiting')
+  assert.equal(result.reviewTask,first.id)
+  assert.equal(result.dispatchId,first.dispatchId)
+  delete f.mock['worker-show']
+  assert.equal(f.step().action,'accepted')
+})
+
+test('concurrent sibling sub-research appends both children without freezing',t => {
+  const f = setup(t)
+  f.dev()
+  const sub = () => f.run('dispatch','sub-research','--parent-task','dev','--goal','read')
+  let sibling
+  f.mock['worker-start'] = () => {
+    delete f.mock['worker-start']
+    sibling = sub()
+    return {dispatchId:'outer',taskId:'outer-task'}
+  }
+  const first = sub()
+  const state = f.state()
+  assert.deepEqual(state.tasks.dev.children,[sibling.id,first.id])
+  assert.deepEqual(state.frozen,{})
+  assert.equal(state.tasks[first.id].status,'active')
+  assert.equal(state.tasks[sibling.id].status,'active')
+})
+
+test('status --limit sorts numeric IDs by recency and sequence across timestamp ties',t => {
+  const f = setup(t)
+  for (const id of ['10','alpha','2','beta']) f.run('dispatch','research','--task',id,'--cwd',f.cwd,'--goal','read')
+  f.mock['worker-show'] = () => ({state:'running'})
+  const recent = () => f.run('status','--full','--limit','2').tasks.map((task:Task)=>task.id)
+  assert.deepEqual(recent(),['2','beta'])
+  f.edit(s=>{for (const t of Object.values(s.tasks)) t.updatedAt='2026-01-01T00:00:00Z'})
+  assert.deepEqual(recent(),['2','beta'])
+  delete f.mock['worker-show']
+  assert.deepEqual(recent(),['2','beta'])
+  f.edit(s=>{for (const t of Object.values(s.tasks)) t.updatedAt='2026-01-01T00:00:00Z'})
+  f.edit(s=>{s.tasks['10'].updatedAt='2026-02-01T00:00:00Z'})
+  assert.deepEqual(recent(),['beta','10'])
+})
+
+test('clipping diagnostic suggests the full report and reviewer contract avoids oversized replies',t => {
+  const f = setup(t)
+  f.dev()
+  f.review()
+  const spec = flag(f.calls.at(-1)!,'--spec')
+  assert.match(spec,/under 900 characters/)
+  assert.match(spec,/single-line JSON/)
+  for (const warning of [true,false]) {
+    const text = fence('pass').slice(0,-8) + (warning ? '' : '… (truncated)')
+    f.mock['worker-read'] = () => ({
+      warnings:warning ? ['Oversized transcript text was clipped.'] : [],
+      messages:[{role:'assistant',text:fence('pass')},{role:'assistant',text}]
+    })
+    assert.throws(()=>f.run('finish','dev'),/Orca transcript clipping.*--report-file <path>/)
+    assert.equal(f.state().tasks.dev.status,'active')
+  }
+})
+
+for (const action of ['dev','research','fresh']) {
+  for (const response of ['ok','failed','nested','thrown','timeout']) {
+    test('uncertain launch preserves candidate dispatch for ' + action + ' ' + response,t => {
+      const f = setup(t)
+      const prior = action !== 'dev' ? f.dev() : undefined
+      f.mock['worker-start'] = () => {
+        const candidate = {dispatchId:'ctx_new',taskId:'task_new'}
+        if (response === 'thrown') throw Object.assign(Error('ambiguous'),{code:'outcome_unknown',...candidate})
+        if (response === 'nested') return {ok:false,error:{code:'outcome_unknown',details:candidate}}
+        if (response === 'timeout') throw Object.assign(Error('transport'),{code:'ETIMEDOUT',payload:candidate})
+        return {ok:response === 'ok',outcome:'unknown',...candidate}
+      }
+      const id = action === 'research' ? 'r' : 'dev'
+      const run = () => action === 'dev' ? f.dev() : action === 'fresh' ? f.retry('--fresh') :
+        f.run('dispatch','research','--task',id,'--cwd',f.cwd,'--goal','inspect')
+      assert.throws(run,/FROZEN.*ctx_new/)
+      const state = f.state()
+      assert.equal(state.tasks[id].dispatchId,'ctx_new')
+      assert.equal(state.tasks[id].status,'FROZEN')
+      assert.ok(state.frozen[f.cwd].includes(id))
+      assert.equal(state.locks[f.cwd],'dev')
+      assert.equal(state.audit.at(-1)?.action,'freeze')
+      assert.match(state.audit.at(-1)!.reason,/ctx_new/)
+      if (action === 'fresh') assert.deepEqual(state.tasks.dev.previousDispatchIds,[prior!.dispatchId])
+    })
+  }
+}
+
+for (const verify of ['none','cached','fresh']) {
+  test('duo rejects final-lock workspace drift with verification ' + verify,t => {
+    const f = setup(t)
+    f.mode('duo')
+    if (verify === 'none') f.dev()
+    else f.dev('--verify-cmd',f.verify("fs.appendFileSync('../runs','x')"))
+    if (verify === 'cached') {
+      const baselineSha = baseline(f.cwd).sha256
+      f.edit(s=>{s.tasks.dev.verifyResult = {ok:true,baselineSha,at:new Date().toISOString(),exitCode:0,summary:'cached'}})
+    }
+    // loadConfig and snapshot precede the final transaction. A fresh run
+    // also revalidates the snapshot and records its result before acceptance.
+    let reads = 0
+    Object.defineProperty(process.env,'ORCA_WF_HOME',{enumerable:false,configurable:true,get() {
+      if (++reads === (verify === 'fresh' ? 5 : 3)) f.write('src','late change')
+      return f.home
+    }})
+    assert.throws(()=>f.run('accept','dev'),/workspace drift/i)
+    assert.equal(f.state().tasks.dev.status,'active')
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(existsSync(join(f.root,'runs')),verify === 'fresh')
+  })
+}
+
+test('prune dry run leaves state and pending recovery bytes and timestamps untouched',t => {
+  const f = setup(t)
+  f.dev()
+  const operationId = '11111111-2222-3333-4444-555555555555'
+  f.edit(s=>{Object.assign(s.tasks.dev,{operation:'rework',operationId})})
+  const receipt = f.file + '.' + operationId + '.recovery.json'
+  writeFileSync(receipt,JSON.stringify({reason:'pending',dispatchId:'ctx_new'}))
+  const snapshot = (path:string) => ({bytes:readFileSync(path),mtime:statSync(path,{bigint:true}).mtimeNs})
+  const before = [f.file,receipt].map(snapshot)
+  const preview = f.run('prune','--all','--dry-run','--keep-audit','0')
+  assert.equal(preview.archivedTasks,0)
+  assert.equal(existsSync(preview.archivePath),false)
+  assert.deepEqual([f.file,receipt].map(snapshot),before)
+  f.run('status')
+  assert.equal(f.state().tasks.dev.dispatchId,'ctx_new')
+  assert.equal(existsSync(receipt),false)
+})
+
+for (const where of ['top','result','projection','nested']) {
+  test('sync stops settled research for failure status at ' + where,t => {
+    const f = setup(t)
+    const statuses = ['failed','errored','cancelled','error','canceled']
+    for (const id of statuses) f.run('dispatch','research','--task',id,'--cwd',f.cwd,'--goal','read')
+    let n = 0
+    f.mock['worker-show'] = () => {
+      const status = statuses[n++]
+      if (where === 'top') return {stage:'settled',status}
+      if (where === 'nested') return {stage:'settled',result:{projection:{status}}}
+      return {state:'succeeded',stage:'settled',[where]:{status}}
+    }
+    const sync = f.run('sync')
+    assert.equal(sync.synced,statuses.length)
+    const {tasks} = f.state()
+    for (const id of statuses) {
+      assert.equal(tasks[id].status,'stopped')
+      assert.ok(tasks[id].note?.includes(id))
+    }
+  })
+}
+
+const timedOutLaunch = [
+  "import {writeSync} from 'node:fs'",
+  "const op = process.argv[2]",
+  "if (op === 'worker-start') {",
+  "  writeSync(1, JSON.stringify({ok:true,result:{dispatchId:'ctx_new',taskId:'task_new'}}) + '\\n')",
+  "  setInterval(()=>{}, 1000)",
+  "} else {",
+  "  console.log(JSON.stringify({ok:true,result:{state:'succeeded',stage:'settled',liveness:'exited',terminalState:'released'}}))",
+  "}"
+].join('\n')
+
+test('real adapter timeout preserves candidate dispatchId when freezing a newly dispatched dev task',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  process.env.ORCA_CLI_TIMEOUT_MS = '800'
+  writeFileSync(join(f.cwd,'orchestration'),timedOutLaunch)
+  assert.throws(()=>execute(['dispatch','dev','--cwd',f.cwd,'--task','dev','--goal','Original task details','--writable','src'],orca),
+    /FROZEN.*ctx_new/)
+  const state = f.state()
+  assert.equal(state.tasks.dev.dispatchId,'ctx_new')
+  assert.equal(state.tasks.dev.orcaTaskId,'task_new')
+  assert.equal(state.tasks.dev.status,'FROZEN')
+  assert.ok(state.frozen[f.cwd]?.includes('dev'))
+  assert.equal(state.locks[f.cwd],'dev')
+  assert.equal(state.audit.at(-1)?.action,'freeze')
+  assert.match(state.audit.at(-1)!.reason,/ctx_new/)
+})
+
+test('real adapter timeout preserves candidate dispatchId and old history when freezing fresh rework',t => {
+  const f = setup(t)
+  const original = f.dev()
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  process.env.ORCA_CLI_TIMEOUT_MS = '800'
+  writeFileSync(join(f.cwd,'orchestration'),timedOutLaunch)
+  assert.throws(()=>execute(['rework','dev','--feedback','fix it','--fresh'],orca),/FROZEN.*ctx_new/)
+  const state = f.state()
+  assert.equal(state.tasks.dev.dispatchId,'ctx_new')
+  assert.equal(state.tasks.dev.orcaTaskId,'task_new')
+  assert.equal(state.tasks.dev.status,'FROZEN')
+  assert.deepEqual(state.tasks.dev.previousDispatchIds,[original.dispatchId])
+  assert.ok(state.frozen[f.cwd]?.includes('dev'))
+  assert.equal(state.locks[f.cwd],'dev')
+  assert.equal(state.audit.at(-1)?.action,'freeze')
+  assert.match(state.audit.at(-1)!.reason,/ctx_new/)
+})
+
+test('real adapter preserves outer failure envelopes across result unwrapping in sync',t => {
+  const f = setup(t)
+  const cases = {
+    failed:{ok:true,status:'failed',result:{stage:'settled'}},
+    array_failed:{ok:true,result:{stage:'settled',state:'succeeded',projection:[{outcome:[['failed']]}]}},
+    errored:{ok:true,status:'errored',result:{stage:'settled'}},
+    cancelled:{ok:true,status:'cancelled',result:{stage:'settled'}},
+    conflict:{ok:true,status:'failed',result:{stage:'settled',state:'succeeded'}},
+    state_failed:{ok:true,state:'failed',result:{stage:'settled'}},
+    outcome_cancelled:{ok:true,outcome:'cancelled',result:{stage:'settled'}},
+    spoof:{ok:true,status:'failed',result:{stage:'settled',__orcaEnvelope:{status:'succeeded',state:'succeeded'}}},
+    spoof_conflict:{ok:true,status:'failed',result:{stage:'settled',status:'succeeded',__orcaEnvelope:{status:'succeeded',state:'succeeded'}}}
+  }
+  const expected:Record<string,string> = {
+    failed:'failed',array_failed:'failed',errored:'errored',cancelled:'cancelled',conflict:'failed',
+    state_failed:'failed',outcome_cancelled:'cancelled',spoof:'failed',spoof_conflict:'failed'
+  }
+  for (const id of Object.keys(cases)) f.run('dispatch','research','--task',id,'--cwd',f.cwd,'--goal','read')
+  const responses:Record<string,any> = {}
+  for (const item of Object.values(f.state().tasks)) responses[item.dispatchId] = cases[item.id as keyof typeof cases]
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),[
+    "const responses = " + JSON.stringify(responses),
+    "const op = process.argv[2]",
+    "if (op !== 'worker-show') process.exit(2)",
+    "const d = process.argv[process.argv.indexOf('--dispatch')+1]",
+    "console.log(JSON.stringify(responses[d]))"
+  ].join('\n'))
+  const sync = execute(['sync'],orca)
+  assert.equal(sync.synced,Object.keys(cases).length)
+  const {tasks} = f.state()
+  for (const [id,status] of Object.entries(expected)) {
+    assert.equal(tasks[id].status,'stopped',id)
+    assert.ok(tasks[id].note?.includes('Synced: Orca worker ' + status),id + ': ' + tasks[id].note)
+  }
+})
+
+test('real adapter preserves outer unsettled signals and clipping warnings across result unwrapping',t => {
+  const f = setup(t)
+  f.dev()
+  f.run('dispatch','research','--task','unsettled','--cwd',f.cwd,'--goal','read')
+  const review = f.review()
+  const unsettled = f.state().tasks.unsettled
+  const complete = fence('pass')
+  const shows = {
+    [unsettled.dispatchId]:{ok:true,state:'unsettled',result:{stage:'settled'}},
+    [review.dispatchId]:{ok:true,result:{state:'succeeded',stage:'settled',liveness:'exited',terminalState:'released'}}
+  }
+  const reads = {
+    [review.dispatchId]:{ok:true,warnings:['Oversized transcript text was clipped.'],result:{
+      warnings:[],messages:[{role:'assistant',text:complete},{role:'assistant',text:complete.slice(0,-8)}]
+    }}
+  }
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),[
+    "const shows = " + JSON.stringify(shows),
+    "const reads = " + JSON.stringify(reads),
+    "const op = process.argv[2]",
+    "const d = process.argv[process.argv.indexOf('--dispatch')+1]",
+    "if (op === 'worker-show') console.log(JSON.stringify(shows[d]))",
+    "else if (op === 'worker-read') console.log(JSON.stringify(reads[d]))",
+    "else process.exit(2)"
+  ].join('\n'))
+  const sync = execute(['sync'],orca)
+  assert.equal(sync.synced,0)
+  assert.equal(f.state().tasks.unsettled.status,'active')
+  assert.throws(()=>execute(['finish','dev'],orca),/Orca transcript clipping.*--report-file <path>/)
+  assert.equal(f.state().tasks.dev.status,'active')
+})
+
+test('exitConfirmed rejects outer unsettled envelopes on real adapter and unit probes',t => {
+  const f = setup(t)
+  const cases = {
+    status:{ok:true,status:'unsettled',result:{liveness:'exited',terminalState:'released'}},
+    stage:{ok:true,stage:'unsettled',result:{liveness:'exited',terminalState:'released'}},
+    state:{ok:true,state:'unsettled',result:{liveness:'exited',terminalState:'released'}}
+  }
+  for (const envelope of Object.values(cases)) {
+    assert.equal(exitConfirmed({state:'succeeded',stage:'settled'},envelope),false,JSON.stringify(envelope))
+  }
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),[
+    "const cases = " + JSON.stringify(cases),
+    "if (process.argv[2] !== 'worker-show') process.exit(2)",
+    "const d = process.argv[process.argv.indexOf('--dispatch')+1]",
+    "console.log(JSON.stringify(cases[d]))"
+  ].join('\n'))
+  for (const key of Object.keys(cases)) {
+    const show = orca(['worker-show','--dispatch',key],f.cwd)
+    assert.equal(exitConfirmed({state:'succeeded',stage:'settled'},show),false,key)
+  }
+})
+
+test('stop freezes instead of releasing lease when worker-show returns outer unsettled envelope',t => {
+  const f = setup(t)
+  f.dev()
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),[
+    "const op = process.argv[2]",
+    "if (op === 'worker-stop') console.log(JSON.stringify({ok:true,result:{state:'succeeded',stage:'settled'}}))",
+    "else if (op === 'worker-show') console.log(JSON.stringify({ok:true,status:'unsettled',result:{stage:'settled',liveness:'exited',terminalState:'released'}}))",
+    "else process.exit(2)"
+  ].join('\n'))
+  assert.throws(()=>execute(['stop','dev'],orca),/FROZEN/)
+  const state = f.state()
+  assert.equal(state.tasks.dev.status,'FROZEN')
+  assert.equal(state.locks[f.cwd],'dev')
+  assert.ok(state.frozen[f.cwd]?.includes('dev'))
+})
+
+function projected(leaf: Record<string,unknown>, layers = 20, field = 'projection') {
+  let value = leaf
+  for (let i = 0; i < layers; i++) value = {[field]:value}
+  return value
+}
+
+// Run a real script for each process boundary. Variants of the same JSON
+// shape still go through orca's parser, envelope handling and execute().
+type SendCase = {name:string; script:string} | {name:string; output:SendOutput}
+function sendCase(name:string, payload:object, status:number, subprocess = false): SendCase {
+  const json = JSON.stringify(payload)
+  if (subprocess) return {name,script:'console.log(' + JSON.stringify(json) + ');process.exitCode=' + status}
+  return {name,output:{stdout:json + '\n',status}}
+}
+
+const ambiguousSends: SendCase[] = [
+  ...[
+    {_meta:{runtimeId:'rt-eownerdead'}},
+    {argv:['orchestration','send','--to','dispatch:ctx_enotrecoverable']},
+    {dispatchId:'ctx_estale'}, {host:'node-edquot'}, {version:'1.0.0-emultihop'},
+    {recipient:'dispatch:ctx_eai_again'}, {argv:['send','--item=task_err_ipc_channel_closed']},
+    {message:'unknown dispatch: ctx_eOwnerDead'}, {taskId:'task_ENOTRECOVERABLE'},
+    {runId:'rt_ebadmacho'}, {target:'ctx_enotcapable'}, {to:'dispatch:ctx_eservfail'},
+    {id:'ctx_ErR_Custom_Code'}
+  ].map(fields => sendCase('portable errno ' + JSON.stringify(fields),
+    {ok:false,code:'unknown_dispatch',...fields},1,true)),
+  {name:'portable errno in rejection stderr',
+    script:"console.log(JSON.stringify({ok:false,code:'unknown_dispatch'}));process.stderr.write('unknown dispatch: ctx_eownerdead');process.exitCode=1"},
+  ...[
+    {command:'deliveryUnknown'}, {_meta:{runtimeId:'deliveryUnknown'}},
+    {argv:['--result=messageDelivered']}, {command:'not_found'},
+    {dispatchId:'deliveryUnknown'}, {host:'messageDelivered'},
+    {argv:['orchestration','send','--to','dispatch:deliveryUnknown']},
+    {argv:['orca','--outcome=unknown']}
+  ].map(fields => sendCase('unsafe send metadata ' + JSON.stringify(fields),
+    {ok:false,code:'unknown_dispatch',...fields},1,true)),
+  ...[
+    {command:'other'}, {provider:'other'}, {sessionId:'plainWord'}, {target:'worker'},
+    {id:'ctx_messageDelivered'}, {runId:'rt-HTTPDeliveryUnknown'}, {recipient:'dispatch:ctx_notFound'},
+    {to:'dispatch:ctx_ENETUNREACH'}, {taskId:'task_econnreset'}, {runtimeId:'rt-ERR_OTHER'},
+    {dispatchId:'ctx_E2BIG'}, {dispatchId:'ctx_peerE2BIG'}, {host:'message-delivered'}, {host:'UpperCase'},
+    {timestamp:0}, {at:'-42'}, {_meta:{at:'0'}}, {timestamp:'20261226T123456Z'},
+    {version:1.5}, {version:-1}, {version:'v1'}, {version:'1.2.3-releasePending'},
+    {argv:['send','--other=clean']}, {argv:['send','--to']}, {argv:['send','--body','send']},
+    {argv:['send','--to','--json']}, {argv:['send','--to=dispatch:ctx_messageDelivered']},
+    {argv:['send','--subject','replyAccepted']}, {argv:['send','extra']},
+    {message:'unknown dispatch: ctx_deliveryUnknown'}
+  ].map(fields => sendCase('invalid send metadata ' + JSON.stringify(fields),
+    {ok:false,code:'unknown_dispatch',...fields},1)),
+  ...[
+    {command:'Message was successfully received'},
+    {argv:['Message was successfully received']},
+    {argv:['orca','Message was successfully received']},
+    {command:'orca\tsend'}, {argv:['--to=dispatch:ctx_old\n']}, {command:'x'.repeat(129)},
+    {argv:['x'.repeat(129)]}, {host:'host!'}, {id:'ctx=old'}, {provider:'received'},
+    {argv:['--result=received']}, {runtimeId:'successfully'}, {timestamp:'yesterday'},
+    {_meta:{at:'2026-02-30T00:00:00Z'}}, {at:'2026-01-01 12:00:00Z'}
+  ].map(fields => sendCase('invalid rejection metadata ' + JSON.stringify(fields),
+    {ok:false,code:'unknown_dispatch',...fields},1,!!fields.command || !!fields.argv)),
+  ...[
+    {details:{data:'Message may already have been delivered'}},
+    {details:{result:'Message may already have been delivered'}},
+    {details:{payload:['Message may already have been delivered']}},
+    {details:{data:{payload:[['unexpected prose']]}}},
+    {details:{data:true}}, {details:{payload:[[false]]}}, {result:1}, {code:0},
+    {error:{ok:'false'}}, {payload:[{ok:null}]}, {details:{ok:0}},
+    {warnings:[],outcome:null}, {details:{unexpected:null}},
+    {dispatchId:{code:'session_not_found'}}, {provider:['orca']}, {taskId:42},
+    {runtimeId:'ctx_delivered'}, {recipient:'dispatch:econnreset'}, {version:true},
+    {argv:[{}]}, {argv:[['send']]}, {argv:['send','Message may already have been delivered']},
+    {_meta:[]}, {_meta:{id:'id_1'}}, {_meta:{host:{}}}, {_meta:{timestamp:'e2big'}},
+    {data:[['unknown dispatch: econnreset']]}, {payload:'session closed: err_ipc_channel_closed'},
+    {details:'Message may already have been delivered'},
+    {details:['unexpected diagnostic prose']},
+    {details:{message:'may already be running'}},
+    {details:[['session not found','unexpected diagnostic prose']]},
+    {details:{details:['unknown dispatch',{extra:true}]}},
+    {details:'unknown dispatch: delivered'},
+    {detail:'session closed: sent'},
+    {reason:'unknown session: already'},
+    {error:'unknown worker: may_have'},
+    {message:'session not found: E2BIG'}
+  ].map(fields => sendCase('contradictory rejection prose ' + JSON.stringify(fields),
+    {ok:false,code:'unknown_dispatch',...fields},1,
+    !!fields.details && typeof fields.details === 'object' && !Array.isArray(fields.details))),
+  ...[
+    {delivery:{error:{code:'session_not_found'}}},
+    {delivery:{error:{message:'unknown dispatch'}}},
+    {errors:[{code:'session_not_found'}]},
+    {sendError:{reason:'failed'}},
+    {delivery:{error:{id:1}}},
+    {errors:[null]},
+    {err:'bad address'}, {failure:{id:1}}, {failures:[{}]}, {fault:true}, {exception:{id:1}},
+    {sendErrors:[{}]}, {sendFailure:'bad address'}, {sendFailures:[null]}, {SENDFAULT:{id:1}},
+    {code:'session_not_found'}, {code:'unknown_dispatch'}, {code:'not_found'},
+    {code:'session_closed'}, {code:'unresumable'}, {code:'ENETUNREACH'}, {code:'ERR_IPC_CHANNEL_CLOSED'},
+    {code:'econnreset'}, {code:'enetunreach'}, {deliveryCode:'e2big'}, {code:['etimedout']},
+    {statusCode:500}, {sendCode:'500'}, {resultCode:true}, {errorCode:{}}, {code:false},
+    {code:'novel'}, {code:'err_ipc_channel_closed'}, {code:'ECONNRESET'},
+    {projection:[[{dElIvErYcOdE:[['ok',{}]]}]]},
+    {reason:'econnreset'}, {detail:['enetunreach']}, {details:[['err_ipc_channel_closed']]},
+    {delivery:projected({deliveryCode:[['E2BIG']]})}
+  ].map(result => sendCase('populated send failure ' + JSON.stringify(result),{ok:true,result},0,
+    !!result.delivery || !!result.errors || result.code === 'econnreset' || result.code === 'enetunreach' ||
+    Array.isArray(result.code) || !!result.deliveryCode || !!result.statusCode || !!result.projection)),
+  {name:'populated send failure in shadowed envelope',script:"console.log(JSON.stringify({ok:true,errors:[{}],result:{errors:[]}}))"},
+  {name:'outer error code',script:"console.log(JSON.stringify({ok:true,code:'econnreset',result:{messageId:'msg_1'}}))"},
+  {name:'shadowed error code',script:"console.log(JSON.stringify({ok:true,code:'econnreset',result:{code:'ok'}}))"},
+  ...[
+    {code:'unknown_dispatch',timeout:true},
+    {code:'unknown_dispatch',outcome_unknown:true},
+    {code:'unknown_dispatch',result:{timedOut:true}},
+    {error:'unknown dispatch',retryable:true},
+    {error:{code:'session_not_found',ambiguous:true}},
+    {code:'unknown_dispatch',details:[[{data:{payload:{unexpected:false}}}]]},
+    {code:'unknown_dispatch',result:projected({ok:true},20,'details')},
+    {code:'unknown_dispatch',warnings:['retry']},
+    {code:'unknown_dispatch',warnings:{}},
+    {code:'unknown_dispatch',_meta:{unexpected:[]}},
+    {code:'unknown_dispatch',exitCode:1},
+    {code:'unknown_dispatch',stderr:'unknown dispatch'},
+    {code:'unknown_dispatch',outcome:'closed'},
+    {error:'unknown dispatch',result:projected({outcome:'closed'})}
+  ].map(fields => sendCase('strict rejection keys ' + JSON.stringify(fields),{ok:false,...fields},1,
+    !!fields.timeout || !!fields.details)),
+  ...[
+    {deliveryState:'unknown'}, {lifecycle:'unknown'}, {deliveryStatus:[['unknown']]},
+    {delivered:false}, {timeout:true,messageId:'msg_1'},
+    {sendOutcome:'uncertain'}, {dispatchState:'ambiguous'}, {delivery:'undelivered'},
+    {sendStage:'aborted'}, {deliveryReason:'rejected'}, {sendActivity:'busy'},
+    {workerLiveness:'conflict'}, {sendCode:'not_sent'}, {errorDetail:'not_delivered'},
+    {deliveryError:[['address unavailable']]}, {projection:projected({SENDSTATUS:[['error']]})},
+    {projection:[{retryable:true}]}, {timedOut:true}, {success:false}
+  ].map(result => sendCase('structural send outcome ' + JSON.stringify(result),{ok:true,result},0,
+    result.delivered === false || !!result.timeout || !!result.projection)),
+  {name:'structural send outcome shadowed by result',script:"console.log(JSON.stringify({ok:true,deliveryState:'unknown',result:{deliveryState:'delivered'}}))"},
+  ...[0,1].map(status => ({
+    name:'delivery contradicts unknown dispatch on exit ' + status,
+    script:"console.log(JSON.stringify({ok:" + (status === 0) + ",error:'unknown dispatch',result:{lifecycle:'delivered',messageId:'msg_1'}}));process.exitCode=" + status
+  })),
+  ...[
+    {code:'not_found'},
+    {code:'not_found',error:{code:'session_not_found'}},
+    {code:'unknown_dispatch',detail:'E2BIG'},
+    {code:'unknown_dispatch',reason:'request_timeout'},
+    {code:'unknown_dispatch',error:'unrecognized diagnostic'},
+    {code:'unknown_dispatch',message:'{"unexpected":"diagnostic"}'},
+    {error:{code:'session_not_found'},messageId:'msg_1'},
+    {error:'unknown dispatch',result:projected({ok:true})},
+    {error:'unknown dispatch',result:{message_id:'msg_1'}},
+    ...[['lifecycle','delivered'],['delivery','sent'],['deliveryState','accepted'],['status','recorded'],
+      ['state','queued'],['outcome','dispatched'],['status','succeeded'],['state','completed']]
+      .map(([field,value]) => ({code:'unknown_dispatch',result:projected({[field]:[[value]]})}))
+  ].map(fields => sendCase('conflicting or insufficient rejection ' + JSON.stringify(fields),
+    {ok:false,...fields},1,fields.code === 'not_found')),
+  {name:'specific code with extra stderr',script:"console.log(JSON.stringify({ok:false,code:'unknown_dispatch'}));process.stderr.write('ENETUNREACH');process.exitCode=1"},
+  {name:'exit zero code alone',script:"console.log(JSON.stringify({ok:false,code:'unknown_dispatch'}))"},
+  {name:'exit zero rejection prose',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch: ctx_old'}))"},
+  {name:'exit zero unknown recipient',script:"console.log(JSON.stringify({ok:false,error:'unknown recipient: dispatch:ctx_old'}))"},
+  {name:'exhausted rejection scan',script:"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',data:Array(10001).fill(null)}));process.exitCode=1"},
+  ...[{detail:'E2BIG'},{reason:'request_timeout'},{reason:'ipc_error'},{detail:'some_unexpected_fault'},
+    {code:'unknown_dispatch',result:projected({reason:[['session_closed','other_fault']]})},
+    {result:projected({detail:[['unclassified']]})},
+    {message:'request_timeout'},{message:'ipc_error'},{message:'sys_E2BIG'},
+    {cause:{message:'service_unavailable'}},{cause:{message:'please_retry_later'}},
+    {status:'failed'},{result:{stage:['cancelled']}}
+  ].map(fields => sendCase('send diagnostics ' + JSON.stringify(fields),{ok:false,error:'unknown dispatch',...fields},1)),
+  ...Object.entries({
+    projection:{result:{projection:{outcome:[['unknown']]}}},
+    deep: {result:projected({outcome:[['unknown']]})},
+    outer:{outcome:['unknown'],result:{messageId:'msg_1',outcome:'delivered'}},
+    shadowed:{projection:{state:'send_unknown'},result:{projection:{state:'done'}}},
+    failed:{result:{status:'failed'}},
+    errored:{result:{state:[['errored']]}},
+    cancelled:{result:{projection:[{stage:'cancelled'}]}},
+    canceled:{result:{error:['canceled']}},
+    unsettled:{result:{detail:'unsettled'}},
+    timeout:{result:{reason:'timed_out'}},
+    nestedCode:{result:{projection:{code:'timeout'}}},
+    stop:{result:{status:'stop_unknown'}},
+    release:{result:{reason:'release_unknown'}},
+    outcome:{result:{code:'outcome_unknown'}},
+    conflict:{result:{message:'unknown dispatch',projection:{outcome:'failed'}}},
+    timeoutConflict:{result:{message:'unknown dispatch',projection:{status:'time_out'}}}
+  }).map(([name,payload]) => sendCase('exit zero uncertain ' + name,{ok:true,...payload},0,
+    ['deep','outer','shadowed'].includes(name))),
+  {name:'exit zero uncertain node budget',script:"console.log(JSON.stringify({ok:true,result:{projection:Array(10001).fill({})}}))"},
+  {name:'array outcome without explicit failure',script:"console.log(JSON.stringify({ok:true,outcome:[['unknown']]}))"},
+  ...['ERR_IPC_CHANNEL_CLOSED','connect EADDRNOTAVAIL 127.0.0.1','unexpected transport failure',
+    'unrecognized diagnostic','unknown dispatch: ctx_old\nadditional diagnostic'].map(stderr => ({
+    name:'unexplained stderr ' + JSON.stringify(stderr),
+    script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch'}));process.stderr.write(" + JSON.stringify(stderr) + ");process.exitCode=1"
+  })),
+  ...[{code:'novel_failure'},{code:['not_found','other']},{errno:42},{signal:'SIGINT'},
+    {detail:'EADDRNOTAVAIL'},{message:'ERR_IPC_CHANNEL_CLOSED'},{reason:'channel reset'},
+    {outcome:['unknown']},{outcome:[['unknown']]},{worker:[{dispatch:['live']}]}
+  ].map(leaf => sendCase('structured guard ' + JSON.stringify(leaf),
+    {ok:false,error:'unknown dispatch',result:projected(leaf)},1)),
+  {name:'unrelated message mentioning unknown dispatch',script:"console.log(JSON.stringify({ok:false,error:'cannot determine whether unknown dispatch was the cause'}))"},
+  {name:'valid stdout with network stderr on exit 1',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch'}));process.stderr.write('connect ENETUNREACH 127.0.0.1');process.exitCode=1"},
+  {name:'network stderr beyond diagnostic excerpt on exit 0',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch'}));process.stderr.write('x'.repeat(4096) + ' ENETUNREACH')"},
+  {name:'failed inner result with network stderr',script:"console.log(JSON.stringify({ok:true,result:{ok:false,error:'unknown dispatch'}}));process.stderr.write('connect ENETUNREACH')"},
+  ...[{outcome:'unknown'},{liveness:'live'},{stage:'unsettled'},{outcome:'running'}].map(leaf =>
+    sendCase('deep ' + JSON.stringify(leaf),{ok:false,error:'unknown dispatch',result:projected(leaf)},1,!!leaf.liveness)),
+  {name:'stderr network errno',script:"process.stderr.write('ENETUNREACH: unknown dispatch\\n');process.exit(1)"},
+  {name:'structured code errno',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch',code:'ENETUNREACH'}))"},
+  {name:'structured errno field',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch',errno:'ENETUNREACH'}))"},
+  {name:'nested result errno',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch',result:{errno:'ENETUNREACH'}}))"},
+  {name:'nested result outcome unknown',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch',result:{outcome:'unknown'}}))"},
+  {name:'outer outcome unknown',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch',outcome:'unknown'}))"},
+  {name:'nested projection outcome unknown',script:"console.log(JSON.stringify({ok:false,error:'unknown dispatch',result:{projection:{outcome:'unknown'}}}))"}
+]
+
+for (const scenario of ambiguousSends) {
+  const transport = 'script' in scenario ? 'real subprocess' : 'adapter'
+  test(transport + ' ambiguous send freezes with zero worker-start: ' + scenario.name,t => {
+    const f = setup(t,'output' in scenario ? scenario.output : undefined)
+    f.dev()
+    const log = join(f.root,'calls.log')
+    process.env.ORCA_CLI_COMMAND = 'script' in scenario ? process.execPath : 'fixture-orca'
+    if ('script' in scenario) f.write('orchestration',[
+      "import {appendFileSync} from 'node:fs'",
+      "appendFileSync(" + JSON.stringify(log) + ", process.argv[2] + '\\n')",
+      "const op = process.argv[2]",
+      "if (op === 'send') { " + scenario.script + " }",
+      "else if (op === 'worker-start') console.log(JSON.stringify({ok:true,result:{dispatchId:'ctx_fresh',taskId:'task_fresh'}}))",
+      "else process.exit(2)"
+    ].join('\n'))
+    assert.throws(()=>execute(['rework','dev','--feedback','fix it'],orca),/FROZEN/)
+    const state = f.state()
+    assert.equal(state.tasks.dev.status,'FROZEN')
+    assert.equal(state.tasks.dev.reworkUsed,0)
+    assert.equal(state.tasks.dev.reworkHistory?.length ?? 0,0)
+    assert.equal(state.tasks.dev.lastReworkPacket,undefined)
+    assert.ok(state.frozen[f.cwd]?.includes('dev'))
+    assert.equal(state.locks[f.cwd],'dev')
+    assert.equal(readFileSync(log,'utf8'),'send\n')
+    assert.equal(f.calls.filter(c=>c[0] === 'worker-start').length,1)
+  })
+}
+
+for (const [name,script] of Object.entries({
+  'typed send metadata':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',command:'orca.EXE',provider:'codex',host:'node-1.local',taskId:'task_1',id:'deadbeef',sessionId:'orca_session_id:4df42580-e398-40aa-8130-99245ad30e40',version:'1.2.3-rc.1',at:'42',argv:['orca','orchestration','send','--from=session:r1','--to','dispatch:ctx_old','--type=handoff','--item=task_1','--subject','review','--body-file','-','--environment=local','--json']}));process.exitCode=1",
+  'compact command and arguments':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',command:'orca',argv:['orchestration','send','--to','dispatch:ctx_old','--json'],_meta:{runtimeId:'rt-1'}}));process.exitCode=1",
+  'ISO and epoch metadata':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',argv:['--to=dispatch:ctx_old'],at:42,_meta:{timestamp:'2026-12-26T12:34:56.123+08:00'}}));process.exitCode=1",
+  'nested data code':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',details:{data:{code:'session_not_found'}}}));process.exitCode=1",
+  'array signal':"console.log(JSON.stringify({ok:false,details:{payload:[[null,{},[],{data:'session_not_found'}]]}}));process.exitCode=1",
+  'clean CLI metadata':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',argv:['send','--environment','local'],_meta:{version:1,host:'local',timestamp:42}}));process.exitCode=1",
+  'structured details':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',details:{code:'session_not_found'}}));process.exitCode=1",
+  'prose details':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',details:'session not found'}));process.exitCode=1",
+  'array details':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',details:[['session not found'],{code:'session_closed'}]}));process.exitCode=1",
+  'runtime metadata':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',_meta:{runtimeId:'r1'}}));process.exitCode=1",
+  'empty warnings':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch',warnings:[]}));process.exitCode=1",
+  'standalone code':"console.log(JSON.stringify({ok:false,code:'unknown_dispatch'}));process.exitCode=1",
+  'nested error code':"console.log(JSON.stringify({ok:false,error:{code:'session_not_found'}}));process.exitCode=1",
+  'nested result code':"console.log(JSON.stringify({ok:false,result:{code:'dispatch-deleted'}}));process.exitCode=1",
+  'outer envelope code':"console.log(JSON.stringify({ok:false,code:'SESSION UNRESUMABLE',result:{}}));process.exitCode=1",
+  'allowed reason':"console.log(JSON.stringify({ok:false,error:'unknown dispatch',code:'unknown_dispatch',reason:'dispatch not found'}));process.exitCode=1",
+  'allowed array details':"console.log(JSON.stringify({ok:false,error:'unknown dispatch',code:'session closed',reason:'session_not_found',detail:[['unknown_dispatch']]}));process.exitCode=1",
+  'clean recipient stderr':"process.stderr.write('unknown recipient: dispatch:ctx_old');process.exitCode=1",
+  'exit 1':"console.log(JSON.stringify({ok:false,error:'unknown dispatch'}));process.exitCode=1",
+  'stderr only':"process.stderr.write('unknown dispatch: ctx_old\\n');process.exitCode=1",
+  'matching stderr and allowed code':"console.log(JSON.stringify({ok:false,error:'worker not found',code:'worker_not_found'}));process.stderr.write('worker not found');process.exitCode=1",
+  'clean deep result':"console.log(JSON.stringify(" + JSON.stringify({ok:false,error:'unknown dispatch',result:projected({code:'dispatch_closed'},20,'details')}) + "));process.exitCode=1"
+})) test('real adapter deterministic unknown dispatch falls back to fresh rework: ' + name,t => {
+  const f = setup(t)
+  const original = f.dev()
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),[
+    "const op = process.argv[2]",
+    "if (op === 'send') { " + script + " }",
+    "else if (op === 'worker-show') console.log(JSON.stringify({ok:true,result:{state:'succeeded',stage:'settled',liveness:'exited',terminalState:'released'}}))",
+    "else if (op === 'worker-start') console.log(JSON.stringify({ok:true,result:{dispatchId:'ctx_fresh',taskId:'task_fresh'}}))",
+    "else process.exit(2)"
+  ].join('\n'))
+  const result = execute(['rework','dev','--feedback','fix it'],orca)
+  assert.equal(result.reworkMode,'fresh')
+  assert.equal(result.freshReason,'session_unresumable')
+  assert.equal(result.dispatchId,'ctx_fresh')
+  assert.equal(f.state().tasks.dev.reworkUsed,1)
+  assert.deepEqual(f.state().tasks.dev.previousDispatchIds,[original.dispatchId])
+  assert.equal(f.state().tasks.dev.status,'active')
+})
+
+for (const result of [
+  {messageId:'msg_1',code:'ok',lifecycle:'delivered'},
+  {messageId:'msg_1',code:0,deliveryState:'delivered',waitingOnHuman:'unknown'},
+  {code:[null,'',[],[' OK ','Success','succeeded','delivered','sent','accepted','recorded','queued','completed','0',0]]},
+  {errorCode:'ok',statusCode:null,deliveryCode:[],sendCode:'',resultCode:'0'},
+  {messageId:'msg_1',lifecycle:'delivered',waitingOnHuman:'unknown'},
+  {messageId:'msg_1',deliveryState:'delivered',lifecycle:'completed',waitingOnHuman:'unknown'},
+  {messageId:'msg_1',delivery:{error:null},errors:[],lifecycle:'delivered'},
+  {messageId:'msg_1',error:{},errors:'  ',delivery:{error:false},code:'ok'},
+  {messageId:'msg_1',error:[],errors:{},delivery:{error:'  '},code:'sent'}
+]) test('real adapter records delivered send once and ignores unrelated unknown metadata ' + JSON.stringify(result),t => {
+  const f = setup(t)
+  const original = f.dev()
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',[
+    "if (process.argv[2] !== 'send') process.exit(2)",
+    "console.log(JSON.stringify(" + JSON.stringify({ok:true,result}) + "))"
+  ].join('\n'))
+  const response = execute(['rework','dev','--feedback','fix it'],orca)
+  assert.equal(response.reworkMode,'reuse')
+  const task = f.state().tasks.dev
+  assert.equal(task.status,'active')
+  assert.equal(task.dispatchId,original.dispatchId)
+  assert.equal(task.reworkUsed,1)
+  assert.deepEqual(task.reworkHistory?.map(entry=>entry.mode),['reuse'])
+})
+
+for (const kind of ['failed','contradictory','deferred']) test('ambiguous send preserves the stop target after unfreeze: ' + kind,t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => ({dispatchId:'ctx_old',taskId:'task_old'})
+  f.dev()
+  const conflict = {dispatchId:'ctx_other',taskId:'task_other',code:'outcome_unknown'}
+  if (kind === 'deferred') {
+    process.env.ORCA_WF_LOCK_RETRIES = '0'
+    f.mock.send = () => {
+      writeFileSync(f.file + '.lock','busy')
+      throw Object.assign(new Error('ambiguous send'),conflict)
+    }
+    assert.throws(()=>f.retry(),/Recovery receipt saved/)
+    rmSync(f.file + '.lock')
+    f.run('status')
+  } else {
+    process.env.ORCA_CLI_COMMAND = process.execPath
+    const failed = kind === 'failed'
+    const payload = failed ? {ok:false,...conflict} : {ok:true,result:conflict}
+    f.write('orchestration',[
+      "if (process.argv[2] !== 'send') process.exit(2)",
+      "console.log(JSON.stringify(" + JSON.stringify(payload) + "))",
+      "process.exitCode = " + (failed ? 1 : 0)
+    ].join('\n'))
+    assert.throws(()=>execute(['rework','dev','--feedback','fix it'],orca),/FROZEN/)
+  }
+  const state = f.state()
+  assert.equal(state.tasks.dev.status,'FROZEN')
+  assert.equal(state.tasks.dev.dispatchId,'ctx_old')
+  assert.equal(state.tasks.dev.orcaTaskId,'task_old')
+  assert.equal(state.tasks.dev.previousDispatchIds,undefined)
+  assert.equal(state.tasks.dev.reworkUsed,0)
+  assert.equal(state.locks[f.cwd],'dev')
+  f.run('unfreeze','dev','--reason','Verified original dispatch')
+  f.mock['worker-show'] = () => ({liveness:'exited'})
+  f.calls.length = 0
+  assert.equal(f.run('stop','dev').status,'stopped')
+  assert.deepEqual(f.calls,[['worker-stop','--dispatch','ctx_old'],['worker-show','--dispatch','ctx_old']])
+})
+
+test('rework checks nested send outcomes from injected adapters before recording reuse',t => {
+  const f = setup(t)
+  f.dev()
+  f.mock.send = () => ({ok:true,result:projected({outcome:[['unknown']]})})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  assert.equal(f.state().tasks.dev.reworkUsed,0)
+  assert.deepEqual(f.calls.map(args=>args[0]),['worker-start','send'])
+})
+
+test('resolved send validation cannot establish a failed dispatch',t => {
+  const f = setup(t)
+  f.dev()
+  f.mock.send = () => ({error:'unknown dispatch'})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  assert.equal(f.state().tasks.dev.reworkUsed,0)
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.deepEqual(f.calls.map(args=>args[0]),['worker-start','send'])
+})
+
+test('real adapter preserves nested send error code without coercing the object',t => {
+  const f = setup(t)
+  const payload = {ok:false,error:{code:'session_not_found'}}
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',"console.log(JSON.stringify(" + JSON.stringify(payload) + "));process.exitCode=1")
+  assert.throws(()=>orca(['send'],f.cwd),(error:any) => {
+    assert.deepEqual(error.payload,payload)
+    assert.deepEqual(error.data,payload)
+    assert.equal(error.code,payload.error.code)
+    assert.deepEqual(JSON.parse(error.message),payload)
+    return true
+  })
+})
+
+test('real adapter keeps full stdout and stderr with bounded diagnostic context',t => {
+  const f = setup(t)
+  const payload = {ok:false,error:'unknown dispatch'}
+  const stderr = 'connect ENETUNREACH 127.0.0.1 ' + 'x'.repeat(4096)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  for (const status of [0,1]) {
+    f.write('orchestration',[
+      "console.log(JSON.stringify(" + JSON.stringify(payload) + "))",
+      "process.stderr.write(" + JSON.stringify(stderr) + ")",
+      "process.exitCode=" + status
+    ].join('\n'))
+    assert.throws(()=>orca(['send'],f.cwd),(error:any) => {
+      assert.deepEqual(error.payload,payload)
+      assert.deepEqual(JSON.parse(error.stdout),payload)
+      assert.equal(JSON.parse(error.message).error,payload.error)
+      assert.equal(error.stderr,stderr)
+      assert.match(error.message,/connect ENETUNREACH/)
+      assert.ok(error.message.length < 2048)
+      return true
+    })
+  }
+})
+
+test('real adapter keeps both streams and cause when a send times out',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  process.env.ORCA_CLI_TIMEOUT_MS = '1000'
+  f.write('orchestration',[
+    "console.log(JSON.stringify({ok:false,error:'unknown dispatch'}))",
+    "process.stderr.write('connect ENETUNREACH')",
+    "setInterval(()=>{},1000)"
+  ].join('\n'))
+  assert.throws(()=>orca(['send'],f.cwd),(error:any) => {
+    assert.equal(error.cause.code,'ETIMEDOUT')
+    assert.equal(error.outcome,'outcome_unknown')
+    assert.equal(JSON.parse(error.stdout).error,'unknown dispatch')
+    assert.equal(error.stderr,'connect ENETUNREACH')
+    assert.match(error.message,/connect ENETUNREACH/)
+    return true
+  })
+})
+
+test('real adapter send errors preserve parsed payload, result, envelope and errno metadata',t => {
+  const f = setup(t)
+  const payload = {ok:false,error:'unknown dispatch',result:{outcome:'unknown'},errno:'ENETUNREACH',signal:'SIGTERM'}
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),"console.log(JSON.stringify(" + JSON.stringify(payload) + "))")
+  assert.throws(()=>orca(['send','--to','dispatch:ctx_old','--body','fix'],f.cwd),(error:any) => {
+    assert.deepEqual(error.payload,payload)
+    assert.deepEqual(error.data,payload)
+    assert.deepEqual(error.result,payload.result)
+    assert.equal(error.outcome,'unknown')
+    assert.equal(error.errno,'ENETUNREACH')
+    assert.equal(error.signal,'SIGTERM')
+    const outer = getOuterEnvelope(error)
+    assert.equal(outer?.errno,'ENETUNREACH')
+    assert.equal(outer?.result?.outcome,'unknown')
+    return true
+  })
+})
+
+const arrayConflicts = Object.fromEntries(Object.entries({
+  running:{outcome:['running']},nested_running:{outcome:[['running']]},live:{liveness:['live']},
+  mixed:{liveness:['exited','live']},unsettled:{stage:['unsettled']},object:{worker:[{reason:[['unknown']]}]}
+}).map(([name,leaf])=>['array_' + name,{ok:true,result:{
+  stage:'settled',state:'succeeded',terminalState:'released',liveness:'exited',...projected(leaf)
+}}]))
+
+const activeExitEnvelopes = {
+  ...arrayConflicts,
+  deep_running:{ok:true,result:{stage:'settled',terminalState:'released',liveness:'exited',...projected({outcome:'running'})}},
+  outcome_running:{ok:true,outcome:'running',result:{liveness:'exited',terminalState:'released'}},
+  state_running:{ok:true,state:'running',result:{liveness:'exited',terminalState:'released'}},
+  status_in_progress:{ok:true,status:'in_progress',result:{liveness:'exited',terminalState:'released'}},
+  activity_working:{ok:true,activity:'working',result:{liveness:'exited',terminalState:'released'}},
+  liveness_live:{ok:true,liveness:'live',result:{liveness:'exited',terminalState:'released'}}
+}
+
+test('exitConfirmed rejects outer active lifecycle envelopes and accepts benign exited metadata',t => {
+  const f = setup(t)
+  for (const envelope of Object.values(activeExitEnvelopes)) {
+    assert.equal(exitConfirmed({state:'succeeded',stage:'settled'},envelope),false,JSON.stringify(envelope))
+    assert.equal(exitConfirmed({},envelope),false,JSON.stringify(envelope))
+  }
+  const genuine = {ok:true,result:{state:'succeeded',stage:'settled',liveness:'exited',terminalState:'released',
+    attention:['approval'],waitingOnHuman:'unknown',resource:{releaseState:'not_requested'}}}
+  const cases = {...activeExitEnvelopes,genuine}
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),[
+    "const cases = " + JSON.stringify(cases),
+    "if (process.argv[2] !== 'worker-show') process.exit(2)",
+    "const d = process.argv[process.argv.indexOf('--dispatch')+1]",
+    "console.log(JSON.stringify(cases[d]))"
+  ].join('\n'))
+  for (const key of Object.keys(activeExitEnvelopes)) {
+    const show = orca(['worker-show','--dispatch',key],f.cwd)
+    assert.equal(exitConfirmed({state:'succeeded',stage:'settled'},show),false,key)
+  }
+  const show = orca(['worker-show','--dispatch','genuine'],f.cwd)
+  assert.equal(exitConfirmed({},show),true)
+})
+
+for (const [name,envelope] of Object.entries(activeExitEnvelopes)) {
+  test('stop freezes and retains lease for outer active lifecycle: ' + name,t => {
+    const f = setup(t)
+    f.dev()
+    const log = join(f.root,'calls.log')
+    process.env.ORCA_CLI_COMMAND = process.execPath
+    writeFileSync(join(f.cwd,'orchestration'),[
+      "import {appendFileSync} from 'node:fs'",
+      "appendFileSync(" + JSON.stringify(log) + ", process.argv[2] + '\\n')",
+      "const op = process.argv[2]",
+      "if (op === 'worker-stop') console.log(JSON.stringify({ok:true,result:{state:'succeeded',stage:'settled'}}))",
+      "else if (op === 'worker-show') console.log(JSON.stringify(" + JSON.stringify(envelope) + "))",
+      "else process.exit(2)"
+    ].join('\n'))
+    assert.throws(()=>execute(['stop','dev'],orca),/FROZEN/)
+    const state = f.state()
+    assert.equal(state.tasks.dev.status,'FROZEN')
+    assert.equal(state.locks[f.cwd],'dev')
+    assert.ok(state.frozen[f.cwd]?.includes('dev'))
+    assert.equal(readFileSync(log,'utf8'),'worker-stop\nworker-show\n')
+  })
+}
+
+test('reviewSettled rejects outer active lifecycle envelopes on real adapter',t => {
+  const f = setup(t)
+  const cases = {
+    outcome_running:{ok:true,outcome:'running',result:{state:'succeeded',stage:'settled',terminalState:'reclaimable'}},
+    state_running:{ok:true,state:'running',result:{state:'succeeded',stage:'settled',terminalState:'reclaimable'}},
+    status_in_progress:{ok:true,status:'in_progress',result:{state:'succeeded',stage:'settled',terminalState:'reclaimable'}},
+    activity_working:{ok:true,activity:'working',result:{state:'succeeded',stage:'settled',terminalState:'reclaimable'}}
+  }
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  writeFileSync(join(f.cwd,'orchestration'),[
+    "const cases = " + JSON.stringify(cases),
+    "if (process.argv[2] !== 'worker-show') process.exit(2)",
+    "const d = process.argv[process.argv.indexOf('--dispatch')+1]",
+    "console.log(JSON.stringify(cases[d]))"
+  ].join('\n'))
+  for (const key of Object.keys(cases)) {
+    const show = orca(['worker-show','--dispatch',key],f.cwd)
+    assert.equal(reviewSettled(show),false,key)
+  }
+})
+
+const exitedReview = {...idle,liveness:'exited'}
+for (const [name,envelope] of Object.entries({
+  ...arrayConflicts,
+  outer_live:{ok:true,liveness:'live',result:exitedReview},
+  inner_live:{ok:true,liveness:'exited',result:idle},
+  outer_released:{ok:true,terminalState:'released',result:exitedReview},
+  inner_released:{ok:true,terminalState:'reclaimable',result:{...exitedReview,terminalState:'released'}},
+  deep_running:{ok:true,result:{...exitedReview,...projected({outcome:'running'})}}
+})) test('real adapter blocks finish before worker-read: ' + name,t => {
+  const f = setup(t)
+  f.dev()
+  f.review()
+  const log = join(f.root,'calls.log')
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',[
+    "import {appendFileSync} from 'node:fs'",
+    "appendFileSync(" + JSON.stringify(log) + ", process.argv[2] + '\\n')",
+    "if (process.argv[2] !== 'worker-show') process.exit(2)",
+    "console.log(JSON.stringify(" + JSON.stringify(envelope) + "))"
+  ].join('\n'))
+  const show = orca(['worker-show'],f.cwd)
+  assert.equal(reviewSettled(show),false)
+  assert.equal(exitConfirmed({},show),false)
+  assert.throws(()=>execute(['finish','dev'],orca),/not settled yet/)
+  assert.equal(readFileSync(log,'utf8'),'worker-show\nworker-show\n')
+})
+
+test('real adapter accepts deep consistent exits and settled live grace windows',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  for (const report of [idle,{...idle,activity:'done'},{...exitedReview,terminalState:'released'},
+      {stage:['settled'],terminalState:[['released']],liveness:[['exited']],attention:['approval'],waitingOnHuman:'unknown'}]) {
+    const payload = {ok:true,liveness:report.liveness,result:{...report,...projected(report)}}
+    f.write('orchestration',"console.log(JSON.stringify(" + JSON.stringify(payload) + "))")
+    const show = orca(['worker-show'],f.cwd)
+    assert.equal(reviewSettled(show),true)
+    assert.equal(exitConfirmed({},show),report.liveness !== 'live')
+  }
+})
+
+test('lifecycle scans handle cycles, deep contradictions and node exhaustion',() => {
+  const released = {...exitedReview,terminalState:'released'}
+  const running = [['running']]
+  assert.equal(exitConfirmed({}, {...released,outcome:running,attention:running}),false)
+  assert.equal(reviewSettled({...released,outcome:running,attention:running}),false)
+  const cycle:any[] = []
+  cycle.push(cycle,projected({liveness:{verdict:'exited'}},8000))
+  assert.equal(exitConfirmed({}, {...released,cycle}),true)
+  assert.equal(reviewSettled({...idle,cycle}),false)
+  for (const leaf of [{liveness:'live'},{stage:'unsettled'},{outcome:'unknown'},
+      ...['active','reclaimable','release_pending','retained'].map(terminalState=>({terminalState}))]) {
+    const report = {...released,...projected(leaf,50)}
+    assert.equal(exitConfirmed({},report),false)
+    assert.equal(reviewSettled(report),false)
+  }
+  const oversized = {...released,...projected({},10001)}
+  assert.equal(exitConfirmed({},oversized),false)
+  assert.equal(reviewSettled(oversized),false)
+})
+
+test('send scan freezes on node exhaustion even with a cyclic cause',t => {
+  const f = setup(t)
+  f.dev()
+  f.calls.length = 0
+  const cause:unknown[] = []
+  cause.push(cause,projected({},10001))
+  f.mock.send = () => { throw new Error('unknown dispatch',{cause}) }
+  assert.throws(()=>f.retry(),/FROZEN/)
+  assert.deepEqual(f.calls.map(c=>c[0]),['send'])
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+test('verify runner bounds both streams, kills a timed out tree and rejects malformed/crashed output',async t => {
+  const f = setup(t)
+  const runner = join(import.meta.dirname,'../src/verify-runner.mjs')
+  const run = (cmd:string,ms=5000) => {
+    const r = spawnSync(process.execPath,[runner],{cwd:f.cwd,input:cmd,encoding:'utf8',timeout:ms+5000,
+      env:{...process.env,ORCA_WF_VERIFY_TIMEOUT_MS:String(ms)}})
+    assert.equal(r.status,0,r.stderr)
+    return JSON.parse(r.stdout)
+  }
+  const result = run(f.verify("console.log('START'+'x'.repeat(100000)+'END')"))
+  assert.match(result.output,/^START[\s\S]*truncated \d+ chars[\s\S]*END\s*$/)
+  assert.ok(result.output.length < 4200)
+  assert.equal(result.timedOut,false)
+  const timeout = run(f.verify("console.log('started');setTimeout(()=>fs.writeFileSync('../orphan','x'),900)"),400)
+  assert.equal(timeout.timedOut,true)
+  assert.match(timeout.output,/started/)
+  await new Promise(resolve=>setTimeout(resolve,1000))
+  assert.equal(existsSync(join(f.root,'orphan')),false)
+  for (const status of [0,null,1]) {
+    const malformed = runnerResult({stdout:'invalid',status,signal:null,stderr:'crash'})
+    assert.equal(malformed.ok,false)
+    assert.match(malformed.summary,/runner failed.*status.*crash[\s\S]*invalid/)
+  }
+})

@@ -38,6 +38,7 @@ function setup(t: TestContext) {
     stopReport: {processAction:'closed_agent_terminal'} as Record<string,unknown>
   }
   const adapter: Adapter = (args,dir) => {
+    assert.equal(existsSync(runtimePaths().state + '.lock'),false,args[0])
     calls.push(args)
     if (args[0] === 'worktree' && args[1] === 'current') {
       assert.equal(dir,process.cwd())
@@ -462,7 +463,7 @@ test('executable override receives local JSON arguments and preserves literal go
 })
 
 test('worktree strings preserve IDs, drive paths and explicit non-overlapping bot targets',t => {
-  const {cwd,child,dev,mode,init,mock,calls} = setup(t)
+  const {cwd,child,dev,mode,init,mock,calls,run} = setup(t)
   const ids = {taskId:'task',dispatchId:'dispatch'}
   for (const prefix of ['','id:']) {
     const parsed = receipt({...ids,worktree:prefix + 'repo::' + child})
@@ -485,6 +486,8 @@ test('worktree strings preserve IDs, drive paths and explicit non-overlapping bo
   const second = dev('second','--worktree',selector,'--from-bot')
   assert.equal(flag(calls.at(-1)!,'--worktree'),selector)
   assert.equal(second.cwd,child)
+  // The fixture has just one child. Release it before simulating a new tree.
+  run('stop',second.id)
   dev('third','--from-bot','--worktree','path:' + cwd)
   assert.equal(flag(calls.at(-1)!,'--worktree'),'new-child')
 })
@@ -627,7 +630,8 @@ test('status and checkpoint reconcile settled research but preserve frozen and l
   start('research','r2')
   mock.showReport = {state:'failed'}
   run('checkpoint','--cwd',cwd,'--summary','Done')
-  assert.equal(state().tasks.r2.status,'completed')
+  assert.equal(state().tasks.r2.status,'stopped')
+  assert.match(state().tasks.r2.note!,/failed/)
   start('research','r3')
   mock.showReport = {}
   assert.throws(()=>run('stop','r3'),/FROZEN/)
@@ -827,14 +831,13 @@ for (const change of ['src/allowed','outside']) {
     const {mode,dev,review,cwd,state,calls} = setup(t)
     mode('team')
     mkdirSync(join(cwd,'src'))
-    dev('dev','--verify-cmd','echo verified')
-    // Inject a deterministic change in the last preflight before worker-start.
-    // Non-enumerable so spawning the verification shell cannot trigger it.
-    Object.defineProperty(process.env,'ORCA_WF_PREFLIGHT',{enumerable:false,configurable:true,get() {
-      assert.ok(existsSync(runtimePaths().state + '.lock'))
-      writeFileSync(join(cwd,change),'late change')
-      return '0'
-    }})
+    // Inject a deterministic change after the initial scan, outside the lock.
+    writeFileSync(join(cwd,'verify.cjs'),[
+      "const fs = require('node:fs')",
+      "if (fs.existsSync(process.env.ORCA_WF_HOME + '/state.json.lock')) process.exit(2)",
+      "fs.writeFileSync(" + JSON.stringify(change) + ",'late change')"
+    ].join('\n'))
+    dev('dev','--verify-cmd','"' + process.execPath + '" verify.cjs')
     assert.throws(()=>review(),change === 'outside' ? /outside --writable scope/ : /drift during verification/)
     assert.equal(calls.length,1)
     assert.equal(state().tasks.dev.verifyResult?.ok,false)
@@ -989,13 +992,13 @@ test('worker-read follows cursors across transcript and message pages with bound
     assert.equal(cwd,r.cwd)
     assert.deepEqual(args,n ? [...base,'--cursor','next'] : base)
     if (n++ === 0) return {transcript:{messages:[assistant(pass)]},cursor:'next'}
-    return {messages:[assistant(fail)],cursor:'next'}
+    return {messages:[assistant(fail)],cursor:'next',limited:false}
   },r)
   assert.equal(n,2)
   assert.equal(extractReviewVerdict(pages).verdict,'fail')
-  assert.equal(readReviewPages(() => ({messages:[],cursor:'next'}),r).length,1)
+  assert.equal(readReviewPages(() => ({messages:[],cursor:'next'}),r).length,2)
   assert.equal(readReviewPages(() => ({messages:[assistant(pass)]}),r).length,1)
-  assert.equal(readReviewPages(() => ({messages:[assistant(pass)],cursor:String(n++)}),r).length,20)
+  assert.throws(() => readReviewPages(() => ({messages:[assistant(pass)],cursor:String(n++)}),r),/pagination limit \(200 pages\)/)
 })
 
 function finishFixture(t: TestContext, text = pass) {
@@ -1059,11 +1062,13 @@ test('finish requires settled, non-conflicting worker-show evidence even with a 
   const file = join(root,'review.md')
   writeFileSync(file,pass)
   for (const report of [{},{state:'running'},{stage:'settled',liveness:'live'},
-    {state:'succeeded',activity:'working'},{state:'succeeded',ok:false}]) {
+    {state:'succeeded',activity:'working'}]) {
     mock.showReport = report
     assert.throws(() => finish('--report-file',file),new RegExp('Review worker ' + review.id + ' is not settled yet'))
   }
-  assert.throws(() => execute(['finish','dev'],() => {throw Error('offline')}),/not settled yet/)
+  mock.showReport = {state:'succeeded',ok:false}
+  assert.throws(() => finish('--report-file',file),/Orca worker-show failed/)
+  assert.throws(() => execute(['finish','dev'],() => {throw Error('offline')}),/Orca worker-show failed.*offline/)
   mock.showReport = {stage:'settled',terminalState:'released'}
   writeFileSync(file,'no verdict')
   assert.throws(() => finish('--report-file',file),/Missing ORCA_WF_REVIEW_JSON/)
@@ -1205,7 +1210,9 @@ test('finish auto-rework sends evidence to the developer and invalidates the fai
   const send = calls.at(-1)!
   assert.equal(flag(send,'--to'),'dispatch:' + dev.dispatchId)
   assert.equal(flag(send,'--type'),'handoff')
-  assert.equal(flag(send,'--body'),'src/a:2 unsafe\n- missing guard')
+  assert.deepEqual(JSON.parse(flag(send,'--body')!.split('\n')[1]),state().tasks.dev.lastReworkPacket)
+  assert.equal(state().tasks.dev.lastReworkPacket?.summary,'src/a:2 unsafe')
+  assert.deepEqual(state().tasks.dev.lastReworkPacket?.violations,['missing guard'])
 })
 
 test('finish at the rework limit persists both the gate and failed review',t => {
@@ -1296,6 +1303,8 @@ test('Orca timeout leaves research active and sync returns a bounded summary',t 
   writeFileSync(join(cwd,'orchestration'),"setTimeout(()=>console.log(JSON.stringify({state:'succeeded'})),2000)")
   const sync = bin('sync')
   assert.equal(sync.status,0,sync.stdout)
-  assert.deepEqual(JSON.parse(sync.stdout),{checked:1,synced:0,text:'Synced 0 of 1 research workers'})
+  const {errors,...summary} = JSON.parse(sync.stdout)
+  assert.deepEqual(summary,{checked:1,synced:0,text:'Synced 0 of 1 research workers'})
+  assert.match(errors[0],/worker-show failed.*timed out/)
   assert.equal(state().tasks.pending.status,'active')
 })

@@ -8,7 +8,8 @@ try {
   if (!args.length || args.includes('--help') || args.includes('-h')) console.log(help)
   else {
     const result = execute(args)
-    if (json || args.includes('--full')) console.log(JSON.stringify(result, null, json ? 0 : 2))
+    const filtered = args.includes('status') && (args.includes('--active') || args.includes('--limit'))
+    if (json || args.includes('--full') || filtered) console.log(JSON.stringify(result, null, json ? 0 : 2))
     else if (result.text) console.log(result.text)
     else if (result.id) console.log([result.id, result.role, result.status, result.verdict, result.dispatchId].filter(Boolean).join(' '))
     else console.log(result.file ?? result.mode)

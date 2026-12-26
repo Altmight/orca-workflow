@@ -147,7 +147,7 @@ export function changedPathsSinceDev(dev: Task, root = gitRoot(dev.cwd)) {
   return [...changed].sort()
 }
 
-export function assertWritableScope(dev: Task) {
+export function writableScope(dev: Task) {
   const root = gitRoot(dev.cwd)
   const base = startedOutsideGit(dev) ? dev.cwd : root ?? dev.cwd
   const allowed = dev.writable.map(entry => {
@@ -157,7 +157,13 @@ export function assertWritableScope(dev: Task) {
     }
     return target
   })
-  const violations = changedPathsSinceDev(dev,root).filter(path =>
+  const changedPaths = changedPathsSinceDev(dev,root)
+  const violations = changedPaths.filter(path =>
     !allowed.some(dir => contains(dir,resolve(base,path))))
+  return {changedPaths,violations}
+}
+
+export function assertWritableScope(dev: Task) {
+  const {violations} = writableScope(dev)
   if (violations.length) throw new Error('Changes outside --writable scope: ' + violations.join(', '))
 }
