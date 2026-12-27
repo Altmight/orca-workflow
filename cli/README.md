@@ -8,6 +8,8 @@ an explicit or default `current`. It starts the worker with the verified path
 only if the target matches the requested workspace. ORCA_CLI_COMMAND may
 point to an executable. All Orca calls select the local environment.
 
+See the [roadmap](../docs/ROADMAP.md) for known limitations and proposed extensions to `advance` and `sync`.
+
 ```sh
 node ./cli/bin/orca-wf.mjs --help
 orca-wf mode set team --workspace "$PWD"

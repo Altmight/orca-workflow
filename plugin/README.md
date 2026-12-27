@@ -94,6 +94,8 @@ a workflow or orchestration marker or the environment has a TRIAD_WF tag.
 Untagged interactive launches remain available. The prompt hook checks tagged
 orchestration inputs. READ-ONLY is a prompt policy, not filesystem isolation.
 
+See the [roadmap](../docs/ROADMAP.md) for host limits, approval issues and planned fixes.
+
 ## Develop
 
 Run from the repository root using Node 26 and the Orca CLI.

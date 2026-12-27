@@ -12,6 +12,7 @@ The repository uses Node built-ins and needs no package installation.
 | [Worker plugin](plugin/README.md) | Status bar, modes, launch checks, tagged review prompt policy and profile settings |
 | [orca-wf CLI](cli/README.md) | Worker dispatch, worktree checks, path leases, review snapshots, retries, freezes and checkpoints |
 | [Assets](assets) and [operations](scripts) | Bot instructions, shared skills, two local AGY guards, deployment and reversible migration |
+| [Roadmap](docs/ROADMAP.md) | Orca integration boundaries, known issues and proposed features (in Chinese) |
 
 The plugin and CLI share `runtime-config.json` and `state.json` in
 `ORCA_WF_HOME`. Keep this directory outside the reviewed repository.
