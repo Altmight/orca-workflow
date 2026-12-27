@@ -2,7 +2,6 @@ import { atom, read, set, update, plugin } from 'orca'
 import type { ActionRequest, PanelStateSnapshot } from './protocol'
 
 export const state = atom<PanelStateSnapshot | null>('snapshot', null)
-export const tab = atom('workbenchTab', 'overview', { persist: 'workspace' })
 export const saving = atom('saving', false)
 export const error = atom('error', '')
 export const success = atom('success', '')
@@ -22,10 +21,14 @@ export function receive(next: PanelStateSnapshot) {
   set(state, next)
 }
 
-export async function refresh() {
+export function refresh() {
+  clearNotice()
+  return refreshStatus()
+}
+
+export async function refreshStatus() {
   const id = read(requestId) + 1
   set(requestId, id)
-  clearNotice()
   try {
     const next = await plugin.request('triad.state.get')
     if (id === read(requestId)) receive(next)
@@ -49,8 +52,8 @@ export async function submit(run: () => Promise<{ snapshot: PanelStateSnapshot; 
   } finally { set(saving, false) }
 }
 
-export function runAction(request: ActionRequest) {
+export function runAction(request: Extract<ActionRequest, { action: 'sync-orca' }>) {
   // A confirmed sync can run one preview and two scoped CLI calls.
-  const timeoutMs = request.action === 'sync-orca' && request.apply ? 95000 : 35000
+  const timeoutMs = request.apply ? 95000 : 35000
   return submit(() => plugin.request('triad.action.run', request, { timeoutMs }))
 }

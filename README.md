@@ -22,11 +22,16 @@ prompt rules still require appropriate host permissions and sandboxing.
 
 ## Collaboration profiles
 
-Open **Triad Collaboration** in the right sidebar for the native **Triad Control Center** (Triad 工作台).
-Its two tabs share the focused workspace. **总览** shows live tasks, verification,
-human gates and frozen locks. **同步任务状态** reconciles research workers.
-In **协作**, save global or workspace role assignments, choose each role's model
-and effort from Orca's live catalog, and expand **同步领袖到 Orca Bot** to preview changes.
+Open **Triad Collaboration** in the right sidebar. The single view starts with
+**分工与状态**, showing the effective preset, four role assignments, models,
+effort, live Orca agents and workflow counts for the focused workspace.
+Gate and freeze notices are read-only. The Leader handles rework, human
+approval and recovery in the main chat or CLI.
+
+Use **角色分工与模型** to edit the workspace override or global default.
+Drafts survive live refreshes. Expand **多工作区与 Bot 覆盖** to compare
+assignments or **Orca Bot 同步** to preview and confirm bot changes.
+Both sections start collapsed.
 
 `orca-wf models --json` lists the available models. Dispatch uses explicit flags,
 then a dev recipe, saved `roleModels` and legacy Settings for each field. DSH preflight accepts
@@ -142,8 +147,7 @@ orca-wf review-result --dev-task parser --review-task "$review" --verdict "$verd
 List reusable scopes, checks and review criteria with `orca-wf recipes --cwd . --json`.
 For example, use `dispatch dev --recipe node-cli` and override individual
 defaults with explicit flags. Add `--deps facts,task_123` to any dispatch
-to let Orca track prerequisites. **总览** shows the recipe, dependencies,
-native task ID and any local and Orca gate IDs.
+to let Orca track prerequisites.
 
 Use `--from-bot` for bot-initiated development. For a new child worktree,
 the CLI looks up the exact registered Git root. Use `--repo id:<id>` to
@@ -158,8 +162,9 @@ After a failed review use `orca-wf rework parser --feedback "…"` and review
 again. Add `--escalate` to rework or to `finish` / `advance` with `--auto-rework`
 to raise effort up to high. Explicit `--effort` wins. When effort is set
 without a model, dispatch and fresh rework look up the agent's default model.
-By default, a third rework request opens a human gate. After approval,
-`authorize-rework` attempts Orca `gate-resolve` and reports any sync
+By default, a third rework request opens a human gate. Once the person approves, the Leader runs
+`orca-wf authorize-rework` in the coordinating session. The command
+attempts Orca `gate-resolve` and reports any sync
 failure while keeping the local approval.
 
 Use `orca-wf stop <id>` to cancel. Unverifiable exit freezes the workspace.

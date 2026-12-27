@@ -2,12 +2,13 @@ import { assert, mockHost, mountWorker, test, type MockHostOptions } from 'orca/
 import type { OrcaWorkerApi } from 'orca/worker'
 import { actionArgs, resolveNodeBinary, shimEntry, simulate, type Runner } from './actions.ts'
 import type { ActionRequest, PanelStateSnapshot, SyncOrcaExpectedChange, SyncOrcaPreview } from './protocol'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
+import { mkdtempSync, utimesSync, readdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import process from 'node:process'
 import { delimiter, join, resolve } from 'node:path'
 import * as main from './worker.ts'
-import { loadConfig, runtimePaths, atomicWrite, workspaceKey, updateConfig, readJson } from './runtime.ts'
-import { reviewHeader, resolveMode } from './policy.ts'
+import { createStateReader, loadConfig, locked, runtimePaths, atomicWrite, workspaceKey, updateConfig, readJson } from './runtime.ts'
+import { buildWorkbenchData } from './workbench.ts'
+import { fromSettings, reviewHeader, resolveMode } from './policy.ts'
 import scenarios from './panel.check.ts'
 import { presetProfile, normalizeProfile, type CollaborationStore } from './collaboration.ts'
 
@@ -20,7 +21,8 @@ async function fixture(
   options: MockHostOptions = {},
   prepare?: () => void,
   runner: Runner = simulate,
-  probeRunner: Runner = simulate
+  probeRunner: Runner = simulate,
+  wrapApi: (api: OrcaWorkerApi) => OrcaWorkerApi = api => api
 ) {
   const previous = process.env.ORCA_WF_HOME
   const home = mkdtempSync(resolve(import.meta.dirname, 'test-home-'))
@@ -39,8 +41,8 @@ async function fixture(
     })
     let api!: OrcaWorkerApi
     const worker = await mountWorker({ default(orca) {
-      api = orca
-      return main.activateWorker(orca, request =>
+      api = wrapApi(orca)
+      return main.activateWorker(api, request =>
         request.action === 'probe-models' ? probeRunner(request) : runner(request))
     }, deactivate: main.deactivate }, {host})
     try { await run(worker, api); assert.deepEqual(worker.refusals, []) }
@@ -86,7 +88,7 @@ test('mode defaults, workspace changes, commands and runtime mirror', () => fixt
     await worker.command('triad.mode.' + mode)
     assert.equal(loadConfig().workspaceModes.project, mode)
   }
-  atomicWrite(runtimePaths().state, JSON.stringify({tasks:{t:{status:'active'}}}))
+  atomicWrite(runtimePaths().state, JSON.stringify({tasks:{t:{status:'active',workspace:'project'}}}))
   assert.match(String(await worker.command('triad.status')), /active 1/)
 }))
 
@@ -222,7 +224,7 @@ function runtimeStore() {
 
 test('panel state combines the focused workspace, active runtime counts and legacy overrides', () => fixture(async worker => {
   atomicWrite(runtimePaths().state, JSON.stringify({ tasks: {
-    t1: { status: 'active', role: 'dev' }, t2: { status: 'active', role: 'review' },
+    t1: { status: 'active', role: 'dev', workspace: 'project' }, t2: { status: 'active', role: 'review', workspace: 'project' },
     t3: { status: 'completed', role: 'review' }
   } }))
   worker.host.respond('agents.list', { agents: ['working', 'done'].map(state => ({
@@ -232,6 +234,7 @@ test('panel state combines the focused workspace, active runtime counts and lega
   const state = await worker.request('triad.state.get')
   assert.equal(state.focusedWorkspace?.key, 'project')
   assert.equal(state.global.enabled, false)
+  assert.deepEqual(state.agents, [{ id: 'working', name: 'Dev', agent: 'codex', status: 'working', workspace: '' }])
   assert.deepEqual(state.runtime, { activeAgents: 1, activeTasks: 2, pendingReviews: 1, frozenLocks: 0, pendingGates: 0 })
   assert.deepEqual(state.workspaceOverride, presetProfile('duo'))
   assert.equal(state.effective.source, 'workspace')
@@ -722,6 +725,191 @@ test('a locked canonical bot mode edit reports the CLI bot override and syncs on
     assert.deepEqual(Object.values(runtimeStore().workspaces), [saved.workspaceOverride])
   }, leadHost()))
 
+for (const [saved, mode] of [['team', 'off'], ['off', 'duo']] as const) {
+  for (const scenario of ['startup lock', 'malformed effort'] as const) {
+    test(`${scenario} honors CLI ${saved} to ${mode} in panel, status and both hooks through recovery`, async () => {
+      const profile = presetProfile('team', saved === 'team')
+      const collaboration = { version: 1, global: presetProfile('team'), workspaces: { project: profile } }
+      const storage = { collaborationConfig: collaboration, workspaceModes: { project: saved } }
+      const locked = scenario === 'startup lock'
+      await fixture(async worker => {
+        const file = runtimePaths().config
+        if (!locked) {
+          assert.equal((await worker.request('triad.state.get')).effective.mode, saved)
+          const config = loadConfig()
+          config.workspaceModes.project = mode
+          atomicWrite(file, JSON.stringify({ ...config, profiles: { ...config.profiles, review: { effort: 42 } } }))
+        }
+        const original = readFileSync(file, 'utf8')
+        const check = async (warning: boolean) => {
+          const expected = resolveMode(loadConfig(), 'project')
+          assert.equal(expected, mode)
+          const state = await worker.request('triad.state.get')
+          assert.equal(state.effective.mode, expected)
+          assert.equal(state.workspaceOverride?.enabled, mode !== 'off')
+          assert.equal(state.workspaceMatrix.find(row => row.isFocused)?.mode, expected)
+          if (warning) assert.match(state.warnings.join(' '), locked ? /runtime-config.*锁/ : /runtime-config.*无效/)
+          else assert.deepEqual(state.warnings, [])
+          const prefix = 'Triad: ' + expected.toUpperCase()
+          const bar = worker.host.callsOf('statusBar.update').at(-1) as { text: string }
+          assert.ok(bar.text.startsWith(prefix))
+          const status = String(await worker.command('triad.status'))
+          assert.ok(status.startsWith(prefix))
+          assert.equal(status.includes('runtime-config.json'), warning)
+          const started = await worker.hooks.fire('agent.launch.before', launch)
+          assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_MODE, expected)
+          const tagged = await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev] implement'))
+          assert.equal(tagged.kind, expected === 'off' ? 'deny' : 'continue')
+        }
+        if (locked) assert.equal((worker.posts.at(-1)?.payload as PanelStateSnapshot).effective.mode, mode)
+        await check(true)
+        await check(true)
+        assert.equal(readFileSync(file, 'utf8'), original)
+        assert.deepEqual(worker.host.data().storage.collaborationConfig, collaboration)
+        if (locked) unlinkSync(file + '.lock')
+        else updateConfig(config => { config.profiles.review = {} })
+        await check(false)
+        assert.equal(resolveMode(loadConfig(), 'project'), mode)
+        assert.deepEqual(runtimeStore().workspaces.project, mode === 'off' ? presetProfile('team', false) : presetProfile('duo'))
+      }, { storage }, () => {
+        if (!locked) return
+        const file = runtimePaths().config
+        atomicWrite(file, JSON.stringify({ ...fromSettings(), collaboration, workspaceModes: { project: mode } }))
+        atomicWrite(file + '.lock', 'busy')
+      })
+    })
+  }
+}
+
+for (const workspace of ['project', 'lead'] as const) {
+  const bot = workspace === 'lead' ? workspace : undefined
+  const results = { 'workspace.readContext': context(workspace) }
+  const collaboration = {
+    version: 1, global: presetProfile('team', false), workspaces: { [workspace]: presetProfile('team') }
+  }
+  const defaults = fromSettings({ defaultWorkspaceMode: 'off', leadBotMode: 'off' })
+  const malformed = { ...defaults.profiles, review: { effort: 42 } }
+
+  for (const scenario of ['startup lock', 'malformed effort'] as const) {
+    test(`${scenario} respects a deleted ${workspace} override in the panel, status and both hooks`, async () => {
+      const locked = scenario === 'startup lock'
+      const disk = JSON.stringify({ ...defaults, collaboration, profiles: locked ? defaults.profiles : malformed })
+      const storage = { collaborationConfig: collaboration, workspaceModes: { [workspace]: 'team' } }
+      await fixture(async worker => {
+        const file = runtimePaths().config
+        const check = async (degraded: boolean) => {
+          assert.equal(resolveMode(loadConfig(), workspace, bot), 'off')
+          const state = await worker.request('triad.state.get')
+          assert.equal(state.effective.mode, 'off')
+          assert.equal(state.workspaceOverride, null)
+          assert.equal(state.workspaceMatrix.find(row => row.isFocused)?.mode, 'off')
+          if (degraded) assert.match(state.warnings.join(' '), locked ? /runtime-config.*锁/ : /runtime-config.*无效/)
+          else assert.deepEqual(state.warnings, [])
+          assert.match(String(await worker.command('triad.status')), /^Triad: OFF/)
+          const started = await worker.hooks.fire('agent.launch.before', { ...launch, workspaceId: workspace })
+          assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_MODE, 'off')
+          const tagged = await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev] implement'))
+          assert.equal(tagged.kind, 'deny')
+        }
+        assert.equal((worker.posts.at(-1)?.payload as PanelStateSnapshot).effective.mode, 'off')
+        await check(true)
+        await check(true)
+        assert.equal(readFileSync(file, 'utf8'), disk)
+        assert.deepEqual(worker.host.data().storage.collaborationConfig, collaboration)
+        if (locked) unlinkSync(file + '.lock')
+        else atomicWrite(file, JSON.stringify({ ...defaults, collaboration }))
+        await check(false)
+        assert.deepEqual(runtimeStore().workspaces, {})
+      }, { results, storage }, () => {
+        atomicWrite(runtimePaths().config, disk)
+        if (locked) atomicWrite(runtimePaths().config + '.lock', 'busy')
+      })
+    })
+
+    test(`${scenario} preserves explicit ${workspace} modes including an explicit OFF`, () =>
+      fixture(async worker => {
+        const profiles = scenario === 'startup lock' ? defaults.profiles : malformed
+        for (const mode of ['off', 'duo', 'team'] as const) {
+          const overrides = bot ? { botOverrides: { lead: mode } } : { workspaceModes: { project: mode } }
+          const disk = JSON.stringify({ ...defaults, collaboration, ...overrides, profiles })
+          atomicWrite(runtimePaths().config, disk)
+          const state = await worker.request('triad.state.get')
+          assert.equal(state.effective.mode, mode)
+          assert.equal(state.workspaceOverride?.enabled, mode !== 'off')
+          assert.equal(readFileSync(runtimePaths().config, 'utf8'), disk)
+        }
+      }, { results }, () => {
+        if (scenario === 'startup lock') atomicWrite(runtimePaths().config + '.lock', 'busy')
+      }))
+  }
+
+  test(`empty maps without a disk profile preserve a fresh storage-only ${workspace} override`, () =>
+    fixture(async worker => {
+      const restored = await worker.request('triad.state.get')
+      assert.deepEqual(restored.workspaceOverride, presetProfile('team'))
+      assert.equal(resolveMode(loadConfig(), workspace, bot), 'team')
+    }, { results, storage: { collaborationConfig: collaboration } }, () => {
+      atomicWrite(runtimePaths().config, JSON.stringify(defaults))
+    }))
+
+  test(`a structured-only ${workspace} profile survives startup lock and the first writable mirror`, () =>
+    fixture(async worker => {
+      const initial = await worker.request('triad.state.get')
+      assert.deepEqual(initial.workspaceOverride, presetProfile('team'))
+      unlinkSync(runtimePaths().config + '.lock')
+      const restored = await worker.request('triad.state.get')
+      assert.deepEqual(restored.workspaceOverride, initial.workspaceOverride)
+      assert.equal(resolveMode(loadConfig(), workspace, bot), 'team')
+    }, { results }, () => {
+      atomicWrite(runtimePaths().config, JSON.stringify({ collaboration, leadBotMode: 'off' }))
+      atomicWrite(runtimePaths().config + '.lock', 'busy')
+    }))
+}
+
+test('a mode-only disk file beats stale storage even after startup unlock without a profile baseline', () =>
+  fixture(async worker => {
+    const file = runtimePaths().config
+    const pending = await worker.request('triad.state.get')
+    assert.equal(pending.effective.mode, 'off')
+    assert.equal(pending.effective.mode, resolveMode(loadConfig(), 'project'))
+    assert.deepEqual(pending.workspaceOverride, { ...custom, enabled: false })
+    unlinkSync(file + '.lock')
+    const restored = await worker.request('triad.state.get')
+    assert.equal(restored.effective.mode, 'off')
+    assert.deepEqual(restored.workspaceOverride, { ...custom, enabled: false })
+    assert.deepEqual(restored.warnings, [])
+    assert.equal(resolveMode(loadConfig(), 'project'), 'off')
+  }, { storage: {
+    collaborationConfig: { version: 1, global: presetProfile('team'), workspaces: { project: custom } }
+  } }, () => {
+    atomicWrite(runtimePaths().config, JSON.stringify({ workspaceModes: { project: 'off' } }))
+    atomicWrite(runtimePaths().config + '.lock', 'busy')
+  }))
+
+test('partial repair keeps canonical modes, structured disk roles and direct bot overrides ahead of aliases', () =>
+  fixture(async worker => {
+    const file = runtimePaths().config
+    const before = readFileSync(file, 'utf8')
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.effective.mode, resolveMode(loadConfig(), 'project'))
+    assert.deepEqual(state.workspaceOverride, { ...custom, enabled: false })
+    assert.equal(state.workspaceMatrix.find(row => row.key === 'lead')?.mode, 'duo')
+    assert.equal(readFileSync(file, 'utf8'), before)
+    updateConfig(config => { config.profiles.review = {} })
+    const restored = await worker.request('triad.state.get')
+    assert.deepEqual(restored.warnings, [])
+    assert.deepEqual(restored.workspaceOverride, state.workspaceOverride)
+    assert.equal(resolveMode(loadConfig(), 'project'), 'off')
+    assert.equal(resolveMode(loadConfig(), 'lead', 'lead'), 'duo')
+  }, { storage: { collaborationConfig: {
+    version: 1, global: presetProfile('team'), workspaces: { canonical: presetProfile('team') }
+  } } }, () => atomicWrite(runtimePaths().config, JSON.stringify({
+    ...fromSettings(), workspacePaths: { project: 'canonical' },
+    workspaceModes: { canonical: 'off', project: 'team', lead: 'team' }, botOverrides: { lead: 'duo' },
+    profiles: { ...fromSettings().profiles, review: { effort: 42 } },
+    collaboration: { version: 1, global: presetProfile('team'), workspaces: { canonical: custom, lead: presetProfile('team') } }
+  }))))
+
 test('a locked non-bot workspace edit matches CLI resolveMode while locked and persists after', () =>
   fixture(async worker => {
     await worker.command('triad.mode.team')
@@ -847,9 +1035,7 @@ test('probe failures are nonfatal and a global catalog is reused across focus ch
 })
 
 const requests: ActionRequest[] = [
-  { action: 'sync', workspace: 'work space' }, { action: 'sync-orca', bot: 'lead' },
-  { action: 'sync-orca', bot: 'lead', apply: false }, { action: 'authorize-rework', taskId: 't', gateId: 'g', reason: 'ok' },
-  { action: 'unfreeze', taskId: 't', reason: 'exit confirmed' }, { action: 'stop', taskId: 't' }
+  { action: 'sync-orca', bot: 'lead' }, { action: 'sync-orca', bot: 'lead', apply: false }
 ]
 
 test('Orca Desktop resolves the first Node on PATH, then standard installs, then the binary name', () => {
@@ -885,80 +1071,39 @@ test('bootstrap shims and action arguments never interpolate shell commands', ()
     ['models', '--workspace', 'work space', '--json'])
   assert.deepEqual(actionArgs({ action: 'probe-models' }), ['models', '--json'])
   assert.deepEqual(requests.map(actionArgs), [
-    ['sync', '--workspace', 'work space', '--json'], ['sync-orca', '--bot', 'lead', '--json'],
-    ['sync-orca', '--bot', 'lead', '--json'], ['authorize-rework', 't', '--gate', 'g', '--reason', 'ok', '--json'],
-    ['unfreeze', 't', '--reason', 'exit confirmed', '--json'], ['stop', 't', '--json']
+    ['sync-orca', '--bot', 'lead', '--json'], ['sync-orca', '--bot', 'lead', '--json']
   ])
 })
 
-test('actions serialize, recover from errors, refresh state and preserve reports between requests', async () => {
-  const calls: ActionRequest[] = []
-  let running = 0
-  const runner: Runner = async r => {
-    calls.push(r)
-    assert.equal(++running, 1)
-    await new Promise(resolve => setTimeout(resolve, 3))
-    running--
-    switch (r.action) {
-      case 'sync': {
-        if (!r.workspace) throw new Error('CLI unavailable')
-        if (r.workspace === 'failed') return { errors: ['sync failed'] }
-        atomicWrite(runtimePaths().state, JSON.stringify({ tasks: { t: { status: 'active' } } }))
-        return { text: 'Synced' }
-      }
-      case 'probe-models': return simulate(r)
-      case 'sync-orca': return { dryRun: !r.apply, bots: [], globalDefaultAgent: {
-        current: null, desired: null, writable: false, status: 'skipped' } }
-      default: return { id: r.taskId }
-    }
-  }
+test('rejects retired actions before execution and serializes Bot previews after failures', async () => {
+  let calls = 0, running = 0
   await fixture(async worker => {
-    const run = (request: ActionRequest) => worker.request('triad.action.run', request)
-    await assert.rejects(run({ action: 'sync', fix: true } as ActionRequest), /Unexpected/)
-    await assert.rejects(run({ action: 'stop', taskId: 'a&b' }), /Invalid/)
-    assert.equal(calls.length, 0)
-    await assert.rejects(run({ action: 'sync' }), /CLI unavailable/)
-    await assert.rejects(run({ action: 'sync', workspace: 'failed' }), /sync failed/)
-    const results = await Promise.all(requests.map(run))
-    assert.deepEqual(calls.slice(2), requests)
-    assert.equal(results[0].message, 'Synced')
-    assert.equal(results[0].snapshot.runtime.activeTasks, 1)
-    assert.equal(results[1].snapshot.syncOrca?.dryRun, true)
-    assert.equal(results[2].snapshot.syncOrca?.dryRun, true)
-    const state = await worker.request('triad.state.get')
-    assert.equal(state.syncOrca?.dryRun, true)
-  }, {}, undefined, runner)
-})
-
-test('Overview distinguishes local approval from confirmed native gate resolution', async () => {
-  const request = { action: 'authorize-rework', taskId: 'checkout', gateId: 'gate_checkout', reason: 'fix' } as const
-  for (const [output, message] of [
-    [{ orcaGateResolved: true }, '已批准返工并同步解除 Orca 门禁'],
-    [{ orcaGateResolved: false, orcaGateError: 'offline' }, '本地返工已批准，但 Orca 门禁未同步解除: offline'],
-    [{}, '已批准返工']
-  ] as const) {
-    await fixture(async worker => {
-      const result = await worker.request('triad.action.run', request)
-      assert.equal(result.message, message)
-    }, {}, undefined, async r => {
-      assert.deepEqual(r, request)
-      return { text: 'authorized revision', ...output }
-    })
-  }
+    for (const action of ['sync', 'authorize-rework', 'unfreeze', 'stop']) {
+      // @ts-expect-error Exercise the IPC boundary with untyped clients.
+      await assert.rejects(worker.request('triad.action.run', { action }), /Unknown action/)
+    }
+    assert.equal(calls, 0)
+    const preview = () => worker.request('triad.action.run', { action: 'sync-orca' })
+    await assert.rejects(preview(), /CLI unavailable/)
+    await Promise.all([preview(), preview()])
+    assert.equal(calls, 3)
+    assert.ok((await worker.request('triad.state.get')).syncOrca)
+  }, {}, undefined, async request => {
+    if (!calls++) throw new Error('CLI unavailable')
+    assert.equal(++running, 1)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    running--
+    return simulate(request)
+  })
 })
 
 test('memory checks serve stored tasks, ignore injected runners and leave the home empty', () =>
   fixture(async worker => {
     const state = await worker.request('triad.state.get')
-    assert.equal(state.gates[0].gateId, 'gate_checkout')
-    assert.equal(state.gates[0].orcaGateId, 'gate_native')
-    const task = state.tasks.find(t => t.id === 'checkout')!
-    assert.equal(task.recipe, 'node-cli')
-    assert.equal(task.orcaTaskId, 'task_checkout')
-    assert.deepEqual(task.deps, ['metrics'])
-    assert.deepEqual(task.orcaDeps, ['task_metrics'])
-    assert.equal(task.gateId, 'gate_native')
-    assert.equal(state.frozenItems[0].id, 'docs')
+    assert.deepEqual(state.gates, [{ id: 'checkout', reason: '已达返工上限 (2/2)：重试时重复扣款' }])
+    assert.deepEqual(state.frozenItems, [{ id: 'docs', reason: '无法确认代理退出' }])
+    assert.deepEqual(state.roleActivity, { dev: 1, review: 1, research: 1 })
+    assert.equal('tasks' in state, false)
     assert.equal(state.agentModels.status, 'ready')
     assert.equal((await worker.request('triad.models.probe', { force: true })).agentModels.status, 'ready')
     const manual = await worker.request('triad.action.run', { action: 'probe-models', workspace: 'example' })
@@ -980,7 +1125,7 @@ test('custom role scenario publishes the occupied roster to the status bar', () 
 
 test('runtime watcher broadcasts external task and mode changes without manual refresh', () =>
   fixture(async worker => {
-    atomicWrite(runtimePaths().state, JSON.stringify({ tasks: { t: { status: 'active', pendingGateId: 'g' } } }))
+    atomicWrite(runtimePaths().state, JSON.stringify({ tasks: { t: { status: 'active', workspace: 'project', pendingGateId: 'g' } } }))
     updateConfig(config => { config.workspaceModes.project = 'duo' })
     for (let i = 0; i < 40; i++) {
       await new Promise(resolve => setTimeout(resolve, 50))
@@ -1158,3 +1303,424 @@ test('only settings and configuration notifications invalidate bot previews', ()
     await api.settings.set('defaultWorkspaceMode', 'duo')
     assert.equal((await worker.request('triad.state.get')).syncOrca, null)
   }, {}, undefined, async () => syncReport([leadChange])))
+
+test('throwing or rejected storage reads keep all registrations functional without writes or CLI calls', async () => {
+  for (const synchronous of [false, true]) {
+    const calls: ActionRequest[] = []
+    const runner: Runner = async request => { calls.push(request); return simulate(request) }
+    const warning = /存储.*内存/
+    await fixture(async worker => {
+      assert.deepEqual(readdirSync(runtimePaths().home), [])
+      assert.equal(worker.host.callsOf('statusBar.update').length, 1)
+      assert.match((worker.posts.at(-1)?.payload as PanelStateSnapshot).warnings.join(' '), warning)
+      for (let i = 0; i < 2; i++) {
+        const state = await worker.request('triad.state.get')
+        assert.equal(state.focusedWorkspace?.key, 'project')
+        assert.equal(state.effective.mode, 'off')
+        assert.equal(state.workflowAvailable, false)
+        assert.match(state.warnings.join(' '), warning)
+      }
+      assert.match(String(await worker.command('triad.status')), warning)
+      const started = await worker.hooks.fire('agent.launch.before', launch)
+      assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_MODE, 'off')
+      assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev]'))).kind, 'deny')
+      await worker.emit('workspace.changed', { context: context('other') })
+      assert.equal((await worker.request('triad.state.get')).focusedWorkspace?.key, 'other')
+      assert.equal(await worker.command('triad.mode.cycle'), 'Triad: TEAM')
+      for (const mode of ['off', 'team', 'duo']) {
+        assert.equal(await worker.command('triad.mode.' + mode), 'Triad: ' + mode.toUpperCase())
+      }
+      assert.equal((await worker.request('triad.mode.set', { scope: 'workspace', mode: 'team' })).effective.mode, 'team')
+      const saved = await worker.request('triad.config.save', { scope: 'workspace', profile: custom })
+      assert.deepEqual(saved.workspaceOverride, custom)
+      assert.equal((await worker.request('triad.workspace.reset', { workspaceKey: 'other' })).workspaceOverride, null)
+      assert.equal((await worker.request('triad.models.probe', { force: true })).agentModels.status, 'error')
+      const probe = await worker.request('triad.action.run', { action: 'probe-models' })
+      assert.match(probe.snapshot.warnings.join(' '), warning)
+      await assert.rejects(worker.request('triad.action.run', syncPreview), warning)
+      assert.deepEqual(calls, [])
+      assert.deepEqual(worker.host.data().storage, {})
+      assert.deepEqual(readdirSync(runtimePaths().home), [])
+    }, {}, undefined, runner, runner, api => ({
+      ...api, storage: { ...api.storage, get() {
+        const error = new Error('storage unavailable')
+        if (synchronous) throw error
+        return Promise.reject(error)
+      } }
+    }))
+  }
+})
+
+test('later startup read failures also isolate the worker before mirroring or probing', async () => {
+  const fail = () => Promise.reject(new Error('host unavailable'))
+  const failures: ((api: OrcaWorkerApi) => OrcaWorkerApi)[] = [
+    api => ({ ...api, settings: { ...api.settings, get: fail } }),
+    api => ({ ...api, storage: { ...api.storage, get: key =>
+      key === 'workspaceModes' ? fail() : api.storage.get(key) } }),
+    api => ({ ...api, host: { ...api.host, call: (name, ...args) => {
+      if (name === 'workspace.readContext') throw new Error('context unavailable')
+      return api.host.call(name, ...args)
+    } } })
+  ]
+  for (const wrap of failures) {
+    let calls = 0
+    const runner: Runner = async request => { calls++; return simulate(request) }
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      assert.match(state.warnings.join(' '), /内存/)
+      assert.equal(state.effective.mode, 'off')
+      assert.ok(worker.host.callsOf('statusBar.update').length >= 2)
+      assert.deepEqual(worker.logs, [])
+      await worker.emit('workspace.changed', { context: context('other') })
+      assert.equal(await worker.command('triad.mode.team'), 'Triad: TEAM')
+      assert.equal((await worker.request('triad.state.get')).effective.mode, 'team')
+      assert.equal(calls, 0)
+      assert.deepEqual(worker.host.data().storage, {})
+      assert.deepEqual(readdirSync(runtimePaths().home), [])
+    }, {}, undefined, runner, runner, wrap)
+  }
+})
+
+test('memory-only state read failures remain nonfatal on every refresh', async () => {
+  let reads = 0
+  await fixture(async worker => {
+    for (let i = 0; i < 2; i++) {
+      const state = await worker.request('triad.state.get')
+      assert.equal(state.workflowAvailable, false)
+      assert.match(state.warnings.join(' '), /存储读取失败/)
+    }
+    assert.ok(reads >= 3)
+    assert.deepEqual(worker.logs, [])
+    assert.deepEqual(readdirSync(runtimePaths().home), [])
+  }, scenarios.defaultTeam, undefined, simulate, simulate, api => ({
+    ...api, storage: { ...api.storage, get(key) {
+      if (key !== '__triadCheckState') return api.storage.get(key)
+      reads++
+      return Promise.reject(new Error('state unavailable'))
+    } }
+  }))
+})
+
+test('corrupt files keep the panel, commands, workspace events and both hooks available until repair', () =>
+  fixture(async worker => {
+    const { config, state } = runtimePaths()
+    const snapshot = await worker.request('triad.state.get')
+    assert.match(snapshot.warnings.join(' '), /runtime-config\.json.*state\.json/)
+    assert.equal(snapshot.workflowAvailable, false)
+    assert.equal(snapshot.focusedWorkspace?.key, 'project')
+    assert.match(String(await worker.command('triad.status')), /state\.json/)
+    const result = await worker.hooks.fire('agent.launch.before', launch)
+    assert.equal(result.kind === 'continue' && result.event.env.TRIAD_WF_MODE, 'off')
+    assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev]'))).kind, 'deny')
+    await worker.emit('workspace.changed', { context: context('other') })
+    assert.equal((await worker.request('triad.state.get')).focusedWorkspace?.key, 'other')
+    assert.equal(readFileSync(config, 'utf8'), '{')
+    assert.equal(readFileSync(state, 'utf8'), '[')
+    atomicWrite(config, '{}')
+    atomicWrite(state, '{"tasks":{}}')
+    assert.deepEqual((await worker.request('triad.state.get')).warnings, [])
+    assert.equal(await worker.command('triad.mode.team'), 'Triad: TEAM')
+  }, {}, () => {
+    atomicWrite(runtimePaths().config, '{')
+    atomicWrite(runtimePaths().state, '[')
+  }))
+
+for (const scope of ['workspace', 'global'] as const) {
+  test(`legacy Custom ${scope} migrates on activation and supports probing and saves`, async () => {
+    const legacy = {
+      enabled: true, preset: 'custom', delegation: 'auto',
+      ...(scope === 'workspace' ? {
+        collaborators: ['codex', 'dsh'], roles: { dev: 'codex', review: 'codex', research: 'dsh' }
+      } : {
+        collaborators: ['codex', 'agy', 'claude', 'agy'],
+        roles: { leader: 'agy', dev: 'agy', review: 'claude', research: 'claude' }
+      })
+    }
+    const collaboration = scope === 'workspace'
+      ? { version: 1, global: presetProfile('duo'), workspaces: { project: legacy } }
+      : { version: 1, global: legacy, workspaces: {} }
+    const expected = normalizeProfile(legacy)
+    const persisted = () => scope === 'workspace' ? runtimeStore().workspaces.project : runtimeStore().global
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      assert.deepEqual(state.warnings, [])
+      assert.equal(state.effective.source, scope)
+      assert.equal(state.effective.profile.roles.leader, 'antigravity')
+      assert.deepEqual(state.effective.profile, expected)
+      assert.deepEqual(persisted(), expected)
+      assert.ok(state.agentModels.status !== 'idle')
+      const probed = await worker.request('triad.models.probe', { force: true })
+      assert.equal(probed.agentModels.status, 'ready')
+      assert.ok(probed.agentModels.agents.codex?.models.length)
+      const profile = { ...expected, delegation: 'required' as const }
+      const saved = await worker.request('triad.config.save', { scope, profile })
+      assert.deepEqual(saved.warnings, [])
+      assert.deepEqual(saved.effective.profile, profile)
+      assert.deepEqual(persisted(), profile)
+    }, {}, () => atomicWrite(runtimePaths().config, JSON.stringify({ collaboration })))
+  })
+}
+
+test('an unknown agent in a legacy Custom override still blocks writes without rewriting the file', async () => {
+  const legacy = { ...custom, collaborators: ['agy', 'codex'], roles: { dev: 'unknown' } }
+  const input = JSON.stringify({ collaboration: {
+    version: 1, global: presetProfile('team'), workspaces: { project: legacy }
+  } })
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.match(state.warnings.join(' '), /runtime-config\.json.*无效/)
+    await assert.rejects(worker.request('triad.config.save', { scope: 'workspace', profile: custom }), /runtime-config\.json/)
+    assert.equal(readFileSync(runtimePaths().config, 'utf8'), input)
+  }, {}, () => atomicWrite(runtimePaths().config, input))
+})
+
+test('repeated live reads normalize nested profiles, warn and keep both hooks and status functional', () =>
+  fixture(async worker => {
+    await worker.command('triad.mode.team')
+    const file = runtimePaths().config
+    const base = loadConfig()
+    const store = base.collaboration!
+    const team = presetProfile('team')
+    const partial = { enabled: true, preset: 'team' }
+    const project = (value: unknown) => ({ collaboration: { ...store, workspaces: { project: value } } })
+    const corruptions = [
+      project({ ...partial, collaborators: team.collaborators }), project(partial),
+      ...[null, 'bad', 42, [], { leader: {}, dev: false }].map(roles => project({ ...team, roles })),
+      ...[null, 'bad', [null, 'invalid']].map(collaborators => project({ ...team, collaborators })),
+      ...[null, 'bad', { dev: null }, { dev: { model: false, effort: [] } }].map(roleModels => project({ ...team, roleModels })),
+      project({ ...custom, roles: null, collaborators: 'bad' }),
+      ...[null, 'bad', { ...team, roles: null }].map(global => ({ collaboration: { ...store, global } })),
+      { collaboration: { ...store, workspaces: { project: team, broken: null, other: 5 } } },
+      ...[null, 'bad', { lead: { enabled: true }, scholar: 'bad' }].map(botOverrides => ({ botOverrides })),
+      { workspacePaths: { project: 123 } }, { workspacePaths: null }, { workspaceModes: { project: {} } },
+      { profiles: null }, { profiles: { dev: { model: 8 }, review: 'bad' } }, { leadBotMode: 'bad' }
+    ]
+    for (const change of corruptions) {
+      const input = JSON.stringify({ ...base, ...change })
+      atomicWrite(file, input)
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const state = await worker.request('triad.state.get')
+        assert.match(state.warnings.join(' '), /runtime-config\.json.*无效/, JSON.stringify(change))
+        assert.equal(state.effective.mode, 'team')
+        assert.equal(state.effective.profile.roles.leader, 'antigravity')
+        assert.ok(Array.isArray(state.effective.profile.collaborators))
+        assert.ok(state.global.roles.dev)
+        assert.ok(state.workspaceMatrix.some(row => row.isFocused && row.rolesSummary.includes('领袖')))
+      }
+      const started = await worker.hooks.fire('agent.launch.before', launch)
+      assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_MODE, 'team')
+      const reviewed = await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=review] inspect'))
+      assert.ok(reviewed.kind === 'continue' && reviewed.event.prompt.startsWith(reviewHeader))
+      assert.match(String(await worker.command('triad.status')), /runtime-config\.json/)
+      assert.equal(readFileSync(file, 'utf8'), input)
+    }
+    atomicWrite(file, JSON.stringify(base))
+    assert.deepEqual((await worker.request('triad.state.get')).warnings, [])
+  }))
+
+test('broken nested data on activation remains visible through automatic refresh and recovers after repair', () =>
+  fixture(async worker => {
+    const file = runtimePaths().config
+    const before = readFileSync(file, 'utf8')
+    const state = await worker.request('triad.state.get')
+    assert.match(state.warnings.join(' '), /runtime-config\.json/)
+    assert.deepEqual(state.workspaceOverride, presetProfile('team'))
+    await worker.emit('workspace.changed', { context: context('project') })
+    const refreshed = worker.posts.at(-1)?.payload as PanelStateSnapshot
+    assert.match(refreshed.warnings.join(' '), /runtime-config\.json/)
+    assert.equal(readFileSync(file, 'utf8'), before)
+    atomicWrite(file, '{}')
+    assert.deepEqual((await worker.request('triad.state.get')).warnings, [])
+  }, {}, () => atomicWrite(runtimePaths().config, JSON.stringify({
+    collaboration: { version: 1, global: presetProfile('duo'), workspaces: { project: { enabled: true, preset: 'team' } } }
+  }))))
+
+test('a fresh lock during startup leaves handlers available and a later refresh retries restoration', () =>
+  fixture(async worker => {
+    assert.match((await worker.request('triad.state.get')).warnings.join(' '), /runtime-config/)
+    unlinkSync(runtimePaths().config + '.lock')
+    assert.deepEqual((await worker.request('triad.state.get')).warnings, [])
+    assert.equal(await worker.command('triad.mode.duo'), 'Triad: DUO')
+  }, {}, () => atomicWrite(runtimePaths().config + '.lock', 'busy')))
+
+function ageFile(path: string, text: string) {
+  const old = new Date(Date.now() - 60_000)
+  atomicWrite(path, text)
+  utimesSync(path, old, old)
+}
+
+test('a concurrent recoverer blocks takeover and its replacement survives the waiting writer', () =>
+  fixture(async worker => {
+    const lock = runtimePaths().config + '.lock'
+    const guard = lock + '.recover'
+    const replacement = JSON.stringify({ token: 'other-owner', at: Date.now() })
+    ageFile(lock, 'abandoned')
+    atomicWrite(guard, 'recovering')
+    let entered = false
+    assert.throws(() => locked(runtimePaths().config, () => { entered = true }), /Busy lock/)
+    assert.equal(readFileSync(lock, 'utf8'), 'abandoned')
+    assert.equal(readFileSync(guard, 'utf8'), 'recovering')
+    const waiting = worker.command('triad.mode.team')
+    setTimeout(() => {
+      // The winning writer has acquired the main lock before dropping its guard.
+      ageFile(lock, replacement)
+      unlinkSync(guard)
+    }, 5)
+    await assert.rejects(waiting, /Busy lock/)
+    assert.equal(entered, false)
+    assert.equal(readFileSync(lock, 'utf8'), replacement)
+    assert.equal(loadConfig().workspaceModes.project, undefined)
+    assert.equal(readJson(guard, null), null)
+  }))
+
+test('recovery rechecks ownership after the initial stale stat and preserves a replaced guard', () =>
+  fixture(async () => {
+    const file = runtimePaths().state
+    const lock = file + '.lock'
+    const guard = lock + '.recover'
+    for (const target of [lock, guard]) {
+      ageFile(lock, 'abandoned')
+      const now = Date.now
+      const replacement = JSON.stringify({ pid: process.pid, token: 'new-owner', at: now() })
+      let replaced = false, entered = false
+      try {
+        // Inject the interleaving at the TTL check under the recovery guard.
+        Date.now = () => {
+          if (!replaced && readJson(guard, null)) {
+            replaced = true
+            atomicWrite(target, replacement)
+          }
+          return now()
+        }
+        assert.throws(() => locked(file, () => { entered = true }), /Busy lock/)
+      } finally { Date.now = now }
+      assert.equal(replaced, true)
+      assert.equal(entered, false)
+      assert.equal(readFileSync(target, 'utf8'), replacement)
+      if (target === guard) {
+        assert.equal(readFileSync(lock, 'utf8'), 'abandoned')
+        unlinkSync(guard)
+      } else assert.equal(readJson(guard, null), null)
+    }
+  }))
+
+test('unique lock owners never release another owner even on failure or same-PID replacement', () =>
+  fixture(async () => {
+    const file = runtimePaths().state
+    const lock = file + '.lock'
+    const replacement = JSON.stringify({ pid: process.pid, token: 'successor', at: Date.now() })
+    const tokens = new Set<string>()
+    for (const fail of [false, true]) {
+      const run = () => locked(file, () => {
+        const owner = JSON.parse(readFileSync(lock, 'utf8'))
+        assert.equal(owner.pid, process.pid)
+        assert.match(owner.token, /^[0-9a-f]{24}$/)
+        tokens.add(owner.token)
+        assert.equal(typeof owner.at, 'number')
+        atomicWrite(lock, replacement)
+        if (fail) throw new Error('callback failed')
+      })
+      if (fail) assert.throws(run, /callback failed/)
+      else run()
+      assert.equal(readFileSync(lock, 'utf8'), replacement)
+      unlinkSync(lock)
+    }
+    assert.equal(tokens.size, 2)
+    locked(file, () => unlinkSync(lock))
+  }))
+
+test('abandoned legacy and JSON locks recover once, including stale recovery guards', () =>
+  fixture(async () => {
+    const file = runtimePaths().state
+    const lock = file + '.lock'
+    const guard = lock + '.recover'
+    const expired = JSON.stringify({ token: 'abandoned', at: Date.now() - 60_000 })
+    let calls = 0
+    for (const text of ['legacy', expired]) {
+      ageFile(lock, text)
+      ageFile(guard, expired)
+      locked(file, () => {
+        calls++
+        assert.equal(readJson(guard, null), null)
+        assert.equal(readJson(guard + '.recover', null), null)
+        assert.throws(() => locked(file, () => { calls++ }), /Busy lock/)
+      })
+      assert.equal(readJson(lock, null), null)
+    }
+    assert.equal(calls, 2)
+    const live = JSON.stringify({ pid: process.pid, token: 'long-running', at: Date.now() - 60_000 })
+    ageFile(lock, live)
+    assert.throws(() => locked(file, () => { calls++ }), /Busy lock/)
+    assert.equal(readFileSync(lock, 'utf8'), live)
+    ageFile(lock, expired)
+    ageFile(guard, JSON.stringify({ token: 'fresh', at: Date.now() }))
+    assert.throws(() => locked(file, () => { calls++ }), /Busy lock/)
+    assert.equal(readFileSync(lock, 'utf8'), expired)
+    assert.equal(calls, 2)
+  }))
+
+test('expired lock from a crash recovers without replaying edits or stealing a live lock', () =>
+  fixture(async worker => {
+    const lock = runtimePaths().config + '.lock'
+    assert.equal(await worker.command('triad.mode.team'), 'Triad: TEAM')
+    assert.equal(readJson(lock, null), null)
+    const old = new Date(Date.now() - 60_000)
+    atomicWrite(lock, String(process.pid))
+    utimesSync(lock, old, old)
+    assert.throws(() => updateConfig(() => {}), /Busy lock/)
+    unlinkSync(lock)
+  }, {}, () => {
+    const lock = runtimePaths().config + '.lock'
+    const old = new Date(Date.now() - 60_000)
+    atomicWrite(lock, 'abandoned')
+    utimesSync(lock, old, old)
+  }))
+
+test('matrix labels match mixed-case Windows paths even without a workspace alias', () => {
+  const config = fromSettings()
+  config.workspaceModes['d:\\work\\demo'] = 'team'
+  const data = buildWorkbenchData({}, config, null, [{ id: 'project', path: 'D:/Work/Demo', name: 'Demo' }])
+  assert.equal(data.workspaceMatrix.at(-1)?.label, 'Demo')
+})
+
+test('state cache reuses the parsed object and reloads on either mtime or size changes and deletion', () =>
+  fixture(async worker => {
+    const file = runtimePaths().state
+    const read = createStateReader()
+    const stamp = new Date('2025-01-02T00:00:00Z')
+    atomicWrite(file, '{"tasks":{}}')
+    utimesSync(file, stamp, stamp)
+    const first = read()
+    assert.equal(read(), first)
+    atomicWrite(file, '{"tasks":{"t":{"workspace":"project","status":"active"}}}')
+    utimesSync(file, stamp, stamp)
+    const second = read()
+    assert.ok(second !== first)
+    assert.equal(read(), second)
+    assert.equal((await worker.request('triad.state.get')).runtime.activeTasks, 1)
+    atomicWrite(file, '{"tasks":{"t":{"workspace":"another","status":"active"}}}')
+    assert.ok(read() !== second)
+    assert.equal((await worker.request('triad.state.get')).runtime.activeTasks, 0)
+    unlinkSync(file)
+    assert.deepEqual(read(), {})
+  }))
+
+test('watch failures close the broken watcher, restart and cancel pending retries on teardown', async () => {
+  let attempts = 0, closes = 0, refreshes = 0
+  let fail!: (error: Error) => void
+  const stop = main.watchRuntime(() => {}, async () => { refreshes++ }, () => {}, () => {
+    attempts++
+    return { unref() {}, close() { closes++ }, on(_, callback) { fail = callback } }
+  })
+  try {
+    fail(new Error('lost subscription'))
+    assert.equal(closes, 1)
+    for (let i = 0; i < 40 && !refreshes; i++) await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(attempts, 2)
+    assert.equal(refreshes, 1)
+    fail(new Error('lost again'))
+  } finally { stop() }
+  await new Promise(resolve => setTimeout(resolve, 550))
+  assert.equal(attempts, 2)
+  assert.equal(closes, 2)
+})

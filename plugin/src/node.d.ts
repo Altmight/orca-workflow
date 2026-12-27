@@ -2,7 +2,8 @@
 // by the trusted worker and its Node test fixture.
 declare module 'node:fs' {
   export function existsSync(path: string): boolean
-  export function statSync(path: string, options: { throwIfNoEntry: false }): { isFile(): boolean } | undefined
+  export function statSync(path: string, options: { throwIfNoEntry: false }): { isFile(): boolean; mtimeMs: number; size: number; ino: number } | undefined
+  export function utimesSync(path: string, atime: Date, mtime: Date): void
   export function watch(path: string, callback: (event: string, file: string | null) => void): {
     unref(): void
     close(): void
@@ -33,10 +34,11 @@ declare module 'node:os' {
   export function homedir(): string
 }
 declare module 'node:crypto' {
+  export function randomBytes(size: number): { toString(encoding: 'hex'): string }
   export function randomUUID(): string
 }
 declare module 'node:process' {
-  const process: { execPath: string; pid: number; platform: string; env: Record<string, string | undefined> }
+  const process: { execPath: string; pid: number; kill(pid: number, signal: 0): boolean; platform: string; env: Record<string, string | undefined> }
   export default process
 }
 interface ImportMeta { readonly dirname: string }

@@ -7,24 +7,27 @@ Lead and scholar default to team. Ordinary workspaces start off.
 
 ## Triad Collaboration
 
-Open **Triad Collaboration** in the right sidebar for the native **Triad Control Center**
-(Triad 工作台). Its two tabs share a live workspace and branch header.
-The workbench remembers the last tab for each workspace.
+Open **Triad Collaboration** in the right sidebar. One view combines live
+status and configuration.
 
-- **总览** shows workers, reviews, verification output and recent tasks.
-  Task rows include the recipe, native task ID and dependencies when present.
-  Pending approvals show the local and native gate IDs. Approval attempts
-  Orca `gate-resolve` and reports whether it succeeded. Local approval
-  stands if remote sync fails.
-  **同步任务状态** reconciles research workers in the selected scope. Enter a
-  reason to approve rework or unfreeze a task. Check worker exit before
-  unfreezing. Stopping a task requires confirmation.
-- **协作** groups agent, model and supported effort choices in four role cards.
-  Drafts survive tab and workspace changes. Expand the workspace and bot table
-  for overrides or **同步领袖到 Orca Bot** for preview and confirmation.
+- **分工与状态** shows the focused workspace, effective mode and saved agent,
+  model and effort for each role. Activity badges and task counts come from
+  the local workflow. Orca reports live agents separately, with up to four
+  names, agent kinds and states plus a count of additional agents.
+- Gate and freeze notices show the affected task and a short reason.
+  The Leader handles rework, human approval, stopping tasks, research sync
+  and recovery in the main chat or CLI. After human approval, run
+  `orca-wf authorize-rework` in the coordinating session and check whether
+  the native gate was resolved. Verify worker exit before unfreezing.
+- **角色分工与模型** groups agent, model and supported effort choices in four
+  role cards. Drafts survive live refreshes, scope changes and workspace changes.
+- **多工作区与 Bot 覆盖** and **Orca Bot 同步** start collapsed. Expand the
+  first to compare assignments or the second to preview changes. Confirmation
+  triggers a fresh comparison. Each write checks `--expected-current` and
+  `--expected-desired` for the confirmed bot.
 
 The worker probes Orca on activation and refreshes workspace-specific catalogs
-on focus changes. Use **重新探测模型** to retry or `orca-wf models --json` to
+on focus changes. Use **刷新模型** to retry or `orca-wf models --json` to
 inspect the catalog. Unavailable saved IDs stay visible. Changing an agent
 clears that role's choices. Changing a model clears an unsupported effort.
 **跟随默认** removes the corresponding override. Model choices preserve Team
@@ -36,11 +39,15 @@ Use `orca-wf recipes --cwd .` to inspect templates, `dispatch dev --recipe`
 to choose one and `--deps` to link Orca prerequisites. For new child worktrees,
 the CLI matches the Git root automatically or accepts an explicit `--repo`.
 
-The worker watches the runtime directory. Use refresh if watching is unavailable.
-Actions use the CLI checkout referenced by the bootstrap shim. Keep that checkout
-available after installing the plugin.
+The panel refreshes on Orca agent and workspace events. The worker watches
+the runtime directory and retries after watcher failures. Use **刷新** to
+check immediately. Unreadable files and malformed nested profiles trigger a warning.
+The panel and hooks use temporary defaults for invalid fields. The worker leaves
+the damaged file intact. Repair it and refresh before saving changes.
+Model probes and bot sync use the CLI
+checkout referenced by the bootstrap shim. Keep it available after installation.
 
-In **协作**, choose **全局默认** for
+In **角色分工与模型**, choose **全局默认** for
 the global default or **当前工作区** to override the focused workspace.
 Team assigns Leader / Planner to AGY (Antigravity), development and independent
 review to Codex, and research to DSH (DeepSeek Harness). Duo pairs AGY leadership
@@ -94,7 +101,7 @@ a workflow or orchestration marker or the environment has a TRIAD_WF tag.
 Untagged interactive launches remain available. The prompt hook checks tagged
 orchestration inputs. READ-ONLY is a prompt policy, not filesystem isolation.
 
-See the [roadmap](../docs/ROADMAP.md) for host limits, approval issues and planned fixes.
+See the [roadmap](../docs/ROADMAP.md) for host limits, stability fixes and planned work.
 
 ## Develop
 

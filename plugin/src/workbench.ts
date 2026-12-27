@@ -1,17 +1,20 @@
-import { collaborators, deriveMode, names, resolveRuntimeCollaboration, type CollaborationProfile } from './collaboration.ts'
+import { collaborators, deriveMode, names, normalizeProfile, resolveRuntimeCollaboration, type Role } from './collaboration.ts'
+import { normalizeRuntimeConfig } from './config.ts'
 import { botName, resolveMode, type Bot, type RuntimeConfig } from './policy.ts'
 import type {
-  ActionRequest, FocusedWorkspaceInfo, FrozenLockInfo, PendingGateInfo,
-  SyncOrcaChanges, SyncOrcaExpectedChange, SyncOrcaPreview, WorkbenchTask, WorkspaceMatrixRow
+  ActionRequest, FocusedWorkspaceInfo, LiveAgent, WorkflowNotice,
+  SyncOrcaChanges, SyncOrcaExpectedChange, SyncOrcaPreview, WorkspaceMatrixRow
 } from './protocol'
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 const str = (v: unknown) => typeof v === 'string' ? v : ''
-const refs = (value: unknown): string[] => Array.isArray(value) ? value.map(str).filter(id => id.trim()) : []
-const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0
-const time = (v: string) => Date.parse(v) || 0
+function compact(value: string, length = 64) {
+  const text = value.replace(/\s+/g, ' ').trim()
+  if (text.length <= length) return text
+  return text.slice(0, length - 1).replace(/[\uD800-\uDBFF]$/, '') + '…'
+}
 
 const unsafeArgument = /^\s*-|[\x00-\x1f\x7f;&|<>$%!"'^()*?{}\x60]/
 
@@ -64,7 +67,6 @@ export function validateActionRequest(input: unknown): ActionRequest {
   }
   switch (action) {
     case 'probe-models':
-    case 'sync':
       allow('workspace')
       return data.workspace === undefined ? { action } : { action, workspace: field('workspace') }
     case 'sync-orca': {
@@ -76,20 +78,12 @@ export function validateActionRequest(input: unknown): ActionRequest {
       if ('expectedChanges' in data) throw new Error('Unexpected expectedChanges')
       return { action, ...(bot && { bot }), ...(apply !== undefined && { apply }) }
     }
-    case 'authorize-rework':
-      allow('taskId', 'gateId', 'reason')
-      return { action, taskId: field('taskId'), gateId: field('gateId'), reason: field('reason') }
-    case 'unfreeze':
-      allow('taskId', 'reason')
-      return { action, taskId: field('taskId'), reason: field('reason') }
-    case 'stop':
-      allow('taskId', 'reason')
-      return { action, taskId: field('taskId'), ...(data.reason !== undefined && { reason: field('reason') }) }
     default: throw new Error('Unknown action')
   }
 }
 
-export function formatRoleChain(profile: CollaborationProfile) {
+export function formatRoleChain(input: unknown) {
+  const profile = normalizeProfile(input)
   if (!profile.enabled) return 'Solo (关闭)'
   const labels = { leader: '领袖', dev: '开发', review: '审阅', research: '调研' }
   const groups = new Map<string, string[]>()
@@ -121,12 +115,15 @@ function matrix(config: RuntimeConfig, focus: FocusedWorkspaceInfo | null, list:
       source: local ? 'workspace' : resolved.source })
   }
   for (const bot of bots) add(paths[bot] ?? bot, bot, focusedBot === bot, bot)
+  const labels = new Map<string, string>()
+  for (const row of list) {
+    for (const key of [row.id, row.path, paths[row.id]]) if (key) labels.set(workspaceKey(key), row.name)
+  }
   const keys = [...Object.keys(config.collaboration?.workspaces ?? {}), ...Object.keys(config.workspaceModes), focused]
   for (const key of new Set(keys.map(id => paths[id] ?? id))) {
     if (!key || botOf(key) || (focusedBot && key === focused)) continue
     const current = key === focused || key === paths[focused]
-    const row = list.find(w => w.path === key || w.id === key || paths[w.id] === key)
-    add(key, (current && focus?.displayName) || row?.name || key, current)
+    add(key, (current && focus?.displayName) || labels.get(workspaceKey(key)) || key, current)
   }
   return rows
 }
@@ -151,6 +148,11 @@ function normalizePath(value: string) {
   return drive || unc || windowsHost ? result.toLowerCase() : result
 }
 
+// Match drive and UNC paths even when rendering fixtures on a different host.
+function workspaceKey(value: string) {
+  return normalizePath(value) || value
+}
+
 export function pathsOverlap(a: string, b: string): boolean {
   if (!a || !b) return false
   if (a === b) return true
@@ -160,80 +162,171 @@ export function pathsOverlap(a: string, b: string): boolean {
   return left === right || left.startsWith(prefix(right)) || right.startsWith(prefix(left))
 }
 
-export function buildWorkbenchData(stateJson: unknown, config: RuntimeConfig,
-  focus: FocusedWorkspaceInfo | null, workspaceList: WorkspaceList = []) {
-  const state = record(stateJson)
-  const audit = (Array.isArray(state.audit) ? state.audit : []).map(item => {
-    const a = record(item)
-    return { at: str(a.at), task: str(a.task), action: str(a.action), reason: str(a.reason).slice(0, 400) }
-  }).reverse().sort((a, b) => time(b.at) - time(a.at))
-  const current = new Set([focus?.key, focus?.path, focus?.workspaceId, focus?.bot].filter((id): id is string => !!id))
-  for (const id of [...current]) {
-    const path = config.workspacePaths[id]
-    if (typeof path === 'string' && path) current.add(path)
+export function summarizeAgents(input: unknown, focus: FocusedWorkspaceInfo | null) {
+  const agents: LiveAgent[] = []
+  let activeAgents = 0, totalAgents = 0
+  const keys = new Set([focus?.key, focus?.workspaceId, focus?.path, focus?.bot]
+    .filter((key): key is string => !!key).map(workspaceKey))
+  for (const entry of Array.isArray(input) ? input : []) {
+    const row = record(entry)
+    const id = str(row.id) || str(row.terminalId) || str(row.sessionId)
+    const name = str(row.displayName) || str(row.name) || str(row.title) || str(record(row.task).title)
+    const agent = str(row.agent) || str(row.type) || str(row.agentType)
+    const status = (str(row.state) || str(row.status)).trim()
+    if (!(id || name || agent) || /^(done|completed|stopped|exited|failed|cancelled|canceled)$/i.test(status)) continue
+    totalAgents++
+    const nested = record(row.workspace)
+    const scopes = [row.workspaceId, row.workspace, row.workspacePath, nested.id, nested.path].map(str).filter(Boolean)
+    // Orca already scopes agents.list to the focus. Additional workspace fields may further disambiguate.
+    if (focus && scopes.length && !scopes.some(key => keys.has(workspaceKey(key)))) continue
+    activeAgents++
+    if (agents.length < 4) agents.push({
+      id: compact(id), name: compact(name), agent: compact(agent), status: compact(status),
+      workspace: compact(scopes[0] || '')
+    })
   }
+  return { agents, activeAgents, totalAgents }
+}
+
+function reviewFailure(dev: Record<string, unknown>, id: string, tasks: Record<string, unknown>) {
+  function detail(key: unknown, latest: boolean) {
+    if (typeof key !== 'string' || !Object.hasOwn(tasks, key)) return ''
+    const review = record(tasks[key])
+    if ((review.role && review.role !== 'review') || (review.parent && review.parent !== id) ||
+        review.status === 'stale' || review.status === 'stopped') return ''
+    const verdict = str(review.verdict).trim()
+    if (verdict === 'fail' || verdict === 'blocked') return str(review.summary).trim() || verdict
+    return latest && !verdict ? str(review.summary).trim() : ''
+  }
+  const latest = detail(dev.latestReview, true)
+  if (latest) return latest
+  const children = Array.isArray(dev.children) ? dev.children : []
+  for (let i = children.length - 1; i >= 0; i--) {
+    const failure = detail(children[i], false)
+    if (failure) return failure
+  }
+  return ''
+}
+
+const gateActions = new Set(['human-gate', 'gate-create', 'gate-required', 'finish-fail', 'finish-blocked',
+  'review-fail', 'review-failed', 'review-blocked'])
+
+function auditFailure(dev: Record<string, unknown>, id: string, audit: unknown[]) {
+  for (let i = audit.length - 1; i >= 0; i--) {
+    const event = record(audit[i])
+    const action = str(event.action).replaceAll('_', '-')
+    if (event.task !== id || !gateActions.has(action)) continue
+    // The CLI's gate-required reason is only a local gate ID.
+    for (const field of [event.note, action === 'gate-required' ? undefined : event.reason, event.summary, event.detail]) {
+      const text = str(field).trim()
+      if (text && text !== dev.pendingGateId && text !== dev.gateId) return text
+    }
+  }
+  return ''
+}
+
+function gateReason(dev: Record<string, unknown>, id: string, tasks: Record<string, unknown>, audit: unknown[]) {
+  const { reworkUsed, maxRework } = dev
+  const limit = typeof reworkUsed === 'number' && typeof maxRework === 'number' && reworkUsed >= maxRework
+    ? '已达返工上限 (' + reworkUsed + '/' + maxRework + ')' : ''
+  const packet = record(dev.lastReworkPacket)
+  const detail = reviewFailure(dev, id, tasks) || str(packet.gateReason).trim() || str(packet.summary).trim() ||
+    auditFailure(dev, id, audit)
+  return compact([limit, detail].filter(Boolean).join('：') || '需要 Leader 处理人工门禁', 120)
+}
+
+function freezeNotices(frozen: unknown, localTasks: Map<string, Record<string, unknown>>, audit: unknown[],
+  local: (key: string) => boolean, paths: RuntimeConfig['workspacePaths']) {
+  const lockKey = (key: string) => workspaceKey(paths[key] ?? key)
+  const byKey = new Map<string, Set<string>>()
+  for (const [key, value] of Object.entries(record(frozen))) {
+    const inWorkspace = local(key)
+    const ids = Array.isArray(value) ? value.filter((id): id is string => !!str(id)) : []
+    // A CLI freeze can be keyed by the task itself or reference it from any
+    // path. Only a local path also anchors orphan IDs after tasks disappear.
+    if (!inWorkspace && !localTasks.has(key) && !ids.some(id => localTasks.has(id))) continue
+    const normalized = lockKey(key)
+    const members = byKey.get(normalized) ?? new Set<string>()
+    if (localTasks.has(key)) members.add(key)
+    for (const id of ids) if (inWorkspace || localTasks.has(id)) members.add(id)
+    byKey.set(normalized, members)
+  }
+
+  // One task may hold locks for workspace, cwd and actual dispatch path.
+  // Keep an empty physical lock visible even when there are no recorded IDs.
+  const frozenIds = new Set<string>()
+  for (const [key, members] of byKey) {
+    if (!members.size) members.add(key)
+    for (const id of members) frozenIds.add(id)
+  }
+  for (const [id, task] of localTasks) {
+    if (str(task.status).toLowerCase() === 'frozen') frozenIds.add(id)
+  }
+  const frozenItems = [...frozenIds].slice(0, 3).map(id => {
+    const task = localTasks.get(id)
+    let reason = ''
+    for (let i = audit.length - 1; i >= 0; i--) {
+      const event = record(audit[i])
+      if (event.action !== 'freeze' || !str(event.reason).trim()) continue
+      if (event.task === id || byKey.get(lockKey(str(event.task)))?.has(id)) {
+        reason = str(event.reason)
+        break
+      }
+    }
+    const detail = reason || str(task?.summary) || str(task?.note) || str(task?.goal) || '冻结原因未记录'
+    return { id: compact(id), reason: compact(detail, 120) }
+  })
+  return { frozenItems, frozenLocks: frozenIds.size }
+}
+
+export function buildWorkbenchData(stateJson: unknown, input: unknown,
+  focus: FocusedWorkspaceInfo | null, workspaceList: WorkspaceList = []) {
+  const { config } = normalizeRuntimeConfig(input)
+  const state = record(stateJson)
+  const tasks = record(state.tasks)
+  const audit = Array.isArray(state.audit) ? state.audit : []
+  const current = new Set([focus?.key, focus?.path, focus?.workspaceId, focus?.bot].filter((id): id is string => !!id))
+  for (const id of [...current]) if (config.workspacePaths[id]) current.add(config.workspacePaths[id])
+  const aliases = new Set([...current].map(workspaceKey))
   for (const row of workspaceList) {
-    if (current.has(row.id) || current.has(row.path)) {
+    if (current.has(row.id) || aliases.has(workspaceKey(row.path))) {
       current.add(row.id)
       current.add(row.path)
     }
   }
   const focusedPaths = [...current]
-  const frozen = new Map<string, string>()
-  for (const [workspace, ids] of Object.entries(record(state.frozen))) {
-    if (Array.isArray(ids)) for (const id of ids) if (str(id)) frozen.set(id, workspace)
+  function local(path: string) {
+    const mapped = config.workspacePaths[path]
+    return !!path && focusedPaths.some(key => pathsOverlap(path, key) || (typeof mapped === 'string' && pathsOverlap(mapped, key)))
   }
-  const tasks: WorkbenchTask[] = Object.entries(record(state.tasks)).map(([key, value]) => {
-    const t = record(value)
-    const id = str(t.id) || key
-    const workspace = str(t.workspace), cwd = str(t.cwd)
-    const status = str(t.status)
-    if (status.toLowerCase() === 'frozen') frozen.set(id, workspace || cwd)
-    const v = record(t.verifyResult)
-    const verifyResult = typeof v.ok === 'boolean' ? {
-      ok: v.ok, at: str(v.at), exitCode: typeof v.exitCode === 'number' ? v.exitCode : null,
-      summary: str(v.summary).slice(0, 1500)
-    } : undefined
-    const recipe = str(t.recipe), orcaTaskId = str(t.orcaTaskId), gateId = str(t.gateId)
-    const deps = refs(t.deps), orcaDeps = refs(t.orcaDeps)
-    const parent = str(t.parent), pendingGateId = str(t.pendingGateId), verdict = str(t.verdict)
-    return {
-      id, workspace, cwd, status, mode: str(t.mode), role: str(t.role), agent: str(t.agent),
-      ...(recipe && { recipe }), ...(orcaTaskId && { orcaTaskId }), ...(gateId && { gateId }),
-      ...(deps.length && { deps }), ...(orcaDeps.length && { orcaDeps }),
-      ...(parent && { parent }), ...(pendingGateId && { pendingGateId }),
-      rev: count(t.rev) || 1, reworkUsed: count(t.reworkUsed), maxRework: count(t.maxRework),
-      createdAt: str(t.createdAt), updatedAt: str(t.updatedAt) || str(t.completedAt) || str(t.createdAt),
-      reworkHistoryCount: Array.isArray(t.reworkHistory) ? t.reworkHistory.length : 0,
-      summary: (str(t.summary) || str(t.note) || str(t.goal)).slice(0, 400),
-      ...(verdict && { verdict }), ...(verifyResult && { verifyResult }),
-      isCurrentWorkspace: [workspace, cwd, config.workspacePaths[workspace], config.workspacePaths[cwd]]
-        .some(path => typeof path === 'string' && focusedPaths.some(key => pathsOverlap(path, key)))
+
+  const roleActivity: Partial<Record<Role, number>> = {}
+  const gates: WorkflowNotice[] = []
+  const localTasks = new Map<string, Record<string, unknown>>()
+  let activeTasks = 0, pendingGates = 0
+  for (const [key, value] of Object.entries(tasks)) {
+    const task = record(value)
+    if (!local(str(task.workspace)) && !local(str(task.cwd))) continue
+    const id = str(task.id) || key
+    localTasks.set(id, task)
+    const status = str(task.status).toLowerCase()
+    const gate = str(task.pendingGateId)
+    if (status === 'active') {
+      activeTasks++
+      const role = task.role === 'sub-research' ? 'research' : task.role
+      if (role === 'dev' || role === 'review' || role === 'research' || role === 'leader') {
+        roleActivity[role] = (roleActivity[role] ?? 0) + 1
+      }
     }
-  })
-  tasks.sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active') ||
-    time(b.updatedAt) - time(a.updatedAt))
-  const byId = new Map(tasks.map(t => [t.id, t]))
-  const gates: PendingGateInfo[] = []
-  for (const t of tasks) {
-    const { id, pendingGateId, workspace, rev, reworkUsed, maxRework, summary } = t
-    if (pendingGateId) gates.push({ taskId: id, gateId: pendingGateId, ...(t.gateId && { orcaGateId: t.gateId }),
-      workspace, rev, reworkUsed, maxRework, summary })
+    if (gate) {
+      pendingGates++
+      if (gates.length < 3) gates.push({ id: compact(id), reason: gateReason(task, id, tasks, audit) })
+    }
   }
-  const frozenItems: FrozenLockInfo[] = Array.from(frozen, ([id, path]) => {
-    const t = byId.get(id)
-    const event = audit.find(a => a.task === id && a.action === 'freeze')
-    return { id, workspace: t?.workspace || path, reason: event?.reason || t?.summary || '冻结原因未记录',
-      at: event?.at || t?.updatedAt || '' }
-  })
-  const active = tasks.filter(t => t.status === 'active')
-  // Keep recent history bounded for Orca's 256 KiB event limit. Parent IDs link review and research rows.
-  const recent = tasks.filter(t => t.status !== 'active')
-  const local = new Set(recent.filter(t => t.isCurrentWorkspace).slice(0, 15))
+  const { frozenItems, frozenLocks } = freezeNotices(state.frozen, localTasks, audit, local, config.workspacePaths)
   return {
-    tasks: [...active, ...recent.filter((t, i) => i < 20 || local.has(t))], gates, frozenItems,
+    roleActivity, gates, frozenItems,
     workspaceMatrix: matrix(config, focus, workspaceList),
-    runtimeCounts: { activeTasks: active.length, pendingReviews: active.filter(t => t.role === 'review').length,
-      pendingGates: gates.length, frozenLocks: frozenItems.length }
+    runtimeCounts: { activeTasks, pendingReviews: roleActivity.review ?? 0, pendingGates, frozenLocks }
   }
 }

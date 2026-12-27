@@ -1,12 +1,13 @@
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { botName, fromSettings, isMode, modes, promptPolicy, resolveMode, taggedLaunch, type Bot, type RuntimeConfig as Config } from './policy.ts'
-import { loadConfig as loadRuntime, readJson, runtimePaths, updateConfig, workspaceKey as canonicalPath } from './runtime.ts'
+import { readJson, createStateReader, isMap, runtimePaths, updateConfig, workspaceKey as canonicalPath } from './runtime.ts'
+import { normalizeRuntimeConfig } from './config.ts'
 import {
   deriveMode, formatPromptPolicyAddendum, formatStatusBar, normalizeProfile, normalizeStore, profileFromMode,
   resolveRuntimeCollaboration, type CollaborationProfile, type CollaborationStore, type Mode
 } from './collaboration.ts'
 import { watch } from 'node:fs'
-import { buildWorkbenchData, driftChanges, validateActionRequest, type WorkspaceList } from './workbench.ts'
+import { buildWorkbenchData, summarizeAgents, driftChanges, validateActionRequest, type WorkspaceList } from './workbench.ts'
 import { readAgentModels, simulatedModels } from './models.ts'
 import { runCli, simulate, type Runner } from './actions.ts'
 import type { ActionRequest, PanelStateSnapshot, Scope, AgentModelsState, SyncOrcaPreview } from './protocol'
@@ -14,12 +15,13 @@ import type { ActionRequest, PanelStateSnapshot, Scope, AgentModelsState, SyncOr
 type Context = PluginEvents['workspace.changed']['context']
 type Target = { id: string; bot?: Bot }
 type ModeMaps = Pick<Config, 'workspaceModes' | 'botOverrides'>
+const repairWarning = 'runtime-config.json 部分配置无效，已临时修复或忽略。请检查文件后刷新。'
 
 function busyLock(error: unknown) {
   return error instanceof Error && error.message.startsWith('Busy lock:')
 }
 
-async function writeRuntime(change: (config: Config) => void): Promise<Config> {
+async function writeRuntime(change: (config: Config, source: unknown) => void): Promise<Config> {
   for (let attempt = 1; ; attempt++) {
     try { return updateConfig(change) }
     catch (error) {
@@ -31,26 +33,55 @@ async function writeRuntime(change: (config: Config) => void): Promise<Config> {
 
 let stopWatching: (() => void) | undefined
 export function deactivate() {
-  stopWatching?.()
+  const stop = stopWatching
   stopWatching = undefined
+  stop?.()
 }
 
-function watchRuntime(invalidate: (file: string | null) => void, refresh: () => Promise<unknown>,
-  log: (message: string) => void) {
+export function watchRuntime(invalidate: (file: string | null) => void, refresh: () => Promise<unknown>,
+  log: (message: string) => void, subscribe = watch) {
   let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const watcher = watch(runtimePaths().home, (_, file) => {
-      if (file && file !== 'state.json' && file !== 'runtime-config.json') return
-      invalidate(file)
-      clearTimeout(timer)
-      timer = setTimeout(() => void refresh().catch(error => log(String(error))), 150)
-    })
-    const stop = () => { clearTimeout(timer); watcher.close() }
-    watcher.on('error', error => { stop(); log(String(error)) })
-    watcher.unref()
-    return stop
-  } catch (error) {
-    log('Automatic refresh unavailable. ' + String(error))
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let watcher: ReturnType<typeof watch> | undefined
+  let delay = 250
+  let stopped = false
+
+  function changed(file: string | null) {
+    if (stopped || (file && file !== 'state.json' && file !== 'runtime-config.json')) return
+    invalidate(file)
+    clearTimeout(timer)
+    timer = setTimeout(() => void refresh().catch(error => log(String(error))), 150)
+  }
+  function restart(error: unknown) {
+    if (stopped || retry) return
+    log('Automatic refresh will retry. ' + String(error))
+    retry = setTimeout(start, delay)
+    delay = Math.min(delay * 2, 10_000)
+    watcher?.close()
+    watcher = undefined
+  }
+  function start() {
+    const recovering = !!retry
+    retry = undefined
+    if (stopped) return
+    try {
+      const next = subscribe(runtimePaths().home, (_, file) => {
+        delay = 250
+        changed(file)
+      })
+      watcher = next
+      next.on('error', error => { if (watcher === next) restart(error) })
+      next.unref()
+      if (recovering) changed(null) // Catch up on changes missed during the outage.
+    } catch (error) { restart(error) }
+  }
+  start()
+  return () => {
+    stopped = true
+    clearTimeout(timer)
+    clearTimeout(retry)
+    watcher?.close()
+    watcher = undefined
   }
 }
 
@@ -59,17 +90,24 @@ export default async function activate(orca: OrcaWorkerApi) {
 }
 
 export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
-  deactivate() // A reactivation in the same process replaces the previous subscription.
+  // A broken watcher from an earlier activation must not block registration.
+  let watchWarning = ''
+  try { deactivate() } catch { watchWarning = '上次文件监听未能正常关闭。' }
   const { host, storage, settings, panels } = orca
-  // Orca activates the real worker when rendering panel.check.ts scenarios.
-  let memory: Config | null = await storage.get('__triadCheckMemoryOnly') === true ? fromSettings() : null
-  const workspaceKey = memory ? (path: string) => path : canonicalPath
-  const execute = memory ? simulate : runner
-  const readState = () => memory ? storage.get('__triadCheckState') : readJson(runtimePaths().state, {})
+  let fallback = fromSettings()
+  // Start isolated. Only a successful host handshake can enable disk and CLI access.
+  let memory: Config | null = fallback
+  let startupWarning = ''
+  const workspaceKey = (path: string) => memory ? path : canonicalPath(path)
+  const readDiskState = createStateReader()
+  const execute: Runner = async request => {
+    if (startupWarning) throw new Error(startupWarning)
+    return memory ? simulate(request) : runner(request)
+  }
+  let mirrorWarning = ''
   let workspaceList: WorkspaceList = []
   let syncOrca: SyncOrcaPreview | null = null
-  let agentModels: AgentModelsState = memory
-    ? { status: 'ready', ...readAgentModels(simulatedModels()) } : { status: 'idle', agents: {} }
+  let agentModels: AgentModelsState = { status: 'idle', agents: {} }
   let focusedPath: string | undefined
   let requestedPath: string | undefined
   let probing: Promise<void> | undefined
@@ -83,6 +121,12 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   // alias on initial restore is not a new CLI edit.
   let last: ModeMaps | undefined
   const bots: Bot[] = ['lead', 'scholar']
+
+  function useMemory(reason: string) {
+    startupWarning ||= reason + '，本次仅使用内存配置，更改不会保存。请重新加载插件。'
+    memory = fromSettings()
+    agentModels = { status: 'error', agents: {}, error: '模型探测暂不可用。' }
+  }
 
   function botFor(config: Config, key: string) {
     return botName(key) ?? botName(config.workspacePaths[key]) ??
@@ -115,18 +159,19 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   // The CLI updates only mode fields. After a restart the structured disk
   // profiles still describe the last mirrored modes. Unmatched legacy aliases
   // have no such baseline and must not override a restored profile.
-  function diskBaseline(config: Config): ModeMaps | undefined {
-    if (!config.collaboration || memory) return
+  function diskBaseline(config: Config, source: unknown): ModeMaps | undefined {
+    if (!config.collaboration || memory || !isMap(source)) return
     const workspaceModes = { ...config.workspaceModes }
     const botOverrides = { ...config.botOverrides }
-    const store = normalizeStore(config.collaboration, config.defaultWorkspaceMode)
-    for (const [key, profile] of Object.entries(store.workspaces)) {
+    // Only a missing key in a supplied map means deletion. An omitted map
+    // or an invalid entry discarded by normalization carries no such signal.
+    const tracked = (map: unknown, key: string) =>
+      isMap(map) && (!Object.hasOwn(map, key) || isMode(map[key]))
+    for (const [key, profile] of Object.entries(config.collaboration.workspaces)) {
       const bot = botFor(config, key)
       const mode = deriveMode(profile)
-      // Unconditionally record the last mirrored state so deleting both CLI
-      // mode entries still reads as a deletion instead of disappearing.
-      workspaceModes[key] = mode
-      if (bot) botOverrides[bot] = mode
+      if (tracked(source.workspaceModes, key)) workspaceModes[key] = mode
+      if (bot && tracked(source.botOverrides, bot)) botOverrides[bot] = mode
     }
     return { workspaceModes, botOverrides }
   }
@@ -165,55 +210,60 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     return edits
   }
 
-  function reconcile(config: Config, baseline = last, legacy?: unknown, locked = false) {
+  function reconcile(config: Config, baseline: ModeMaps | undefined, legacy?: unknown, locked = false) {
     applyPaths(config)
     const edits = externalEdits(config, baseline, locked)
+    const edited = edits.size > 0
     const store = config.collaboration ??= normalizeStore(null, config.defaultWorkspaceMode)
     const profiles: CollaborationStore['workspaces'] = Object.create(null)
     for (const [alias, profile] of Object.entries(store.workspaces)) {
       const key = keyFor(config, alias)
       if (alias === key || !profiles[key]) profiles[key] = profile
     }
-    // Only initial restoration imports legacy data wholesale. Later reads
-    // adopt just the changed keys, including deletions, from the CLI.
-    if (!last) {
-      for (const [bot, mode] of Object.entries(config.botOverrides)) {
-        if (isMode(mode)) profiles[keyFor(config, bot)] ??= profileFromMode(mode, store.global)
-      }
+    // A read-only snapshot or first restore cannot rely on a previous mirror.
+    // Overlay explicit CLI modes even when a structured profile already exists.
+    // This projection alone must never schedule a write.
+    if (locked || !last) {
       for (const [alias, mode] of Object.entries(config.workspaceModes)) {
-        if (isMode(mode)) profiles[keyFor(config, alias)] ??= profileFromMode(mode, store.global)
-      }
-      // Storage's legacy mode map is only a lowest-priority fallback for keys
-      // not already restored, present in the disk baseline, or externally edited.
-      if (legacy && typeof legacy === 'object') {
-        for (const [alias, mode] of Object.entries(legacy)) {
-          if (!isMode(mode)) continue
-          const key = keyFor(config, alias)
-          if (Object.hasOwn(profiles, key) || edits.has(key)) continue
-          const bot = botFor(config, alias)
-          if (baseline && (Object.hasOwn(baseline.workspaceModes, alias) ||
-              Object.hasOwn(baseline.workspaceModes, key) ||
-              (bot && Object.hasOwn(baseline.botOverrides, bot)))) continue
-          profiles[key] = profileFromMode(mode, store.global)
+        const key = keyFor(config, alias)
+        if (botFor(config, alias)) {
+          // Only a writable first restore can migrate an unmatched legacy bot alias.
+          if (!locked) profiles[key] ??= profileFromMode(mode, store.global)
+        } else {
+          edits.set(key, config.workspaceModes[key] ?? mode)
         }
+      }
+      for (const bot of bots) {
+        const key = keyFor(config, bot)
+        const mode = config.botOverrides[bot]
+        // A writable mirror can propagate a changed alias. Until then the CLI
+        // always uses the live bot override, regardless of the workspace map.
+        if (isMode(mode) && (locked || !edits.has(key))) edits.set(key, mode)
+      }
+    }
+    // Storage's legacy mode map is only a lowest-priority fallback for keys
+    // not already restored, present in the disk baseline, or externally edited.
+    if (!last && legacy && typeof legacy === 'object') {
+      for (const [alias, mode] of Object.entries(legacy)) {
+        if (!isMode(mode)) continue
+        const key = keyFor(config, alias)
+        if (Object.hasOwn(profiles, key) || edits.has(key)) continue
+        const bot = botFor(config, alias)
+        if (baseline && (Object.hasOwn(baseline.workspaceModes, alias) ||
+            Object.hasOwn(baseline.workspaceModes, key) ||
+            (bot && Object.hasOwn(baseline.botOverrides, bot)))) continue
+        profiles[key] = profileFromMode(mode, store.global)
       }
     }
     for (const [key, mode] of edits) {
       if (mode === undefined) delete profiles[key]
-      else profiles[key] = profileFromMode(mode, profiles[key] ?? store.global)
-    }
-    // While a locked read cannot propagate workspaceModes into botOverrides,
-    // a live bot override is the exact mode the CLI resolves for that bot.
-    if (locked) {
-      for (const bot of bots) {
-        const mode = config.botOverrides[bot]
-        if (!isMode(mode)) continue
-        const key = keyFor(config, bot)
-        profiles[key] = profileFromMode(mode, profiles[key] ?? store.global)
+      else if (!profiles[key] || deriveMode(profiles[key]) !== mode) {
+        const previous = profiles[key] ?? fallback.collaboration?.workspaces[key] ?? store.global
+        profiles[key] = profileFromMode(mode, previous)
       }
     }
     store.workspaces = profiles
-    return edits.size > 0
+    return edited
   }
 
   function syncModes(config: Config) {
@@ -228,10 +278,22 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   }
 
   function readCurrent(locked = false) {
-    const config: Config = memory ? structuredClone(memory) : loadRuntime()
-    const edited = reconcile(config, last, undefined, locked)
-    syncModes(config)
-    return { config, edited }
+    try {
+      const source = memory ?? readJson<unknown>(runtimePaths().config, {})
+      const { config, repaired } = normalizeRuntimeConfig(source)
+      // A blocked first mirror or partial repair can still see CLI deletions
+      // against the disk profiles. Keep this projection strictly read-only.
+      const readOnly = locked || repaired || !last
+      const baseline = repaired || !last ? diskBaseline(config, source) : last
+      const edited = reconcile(config, baseline, undefined, readOnly)
+      syncModes(config)
+      return { config, edited: edited && !readOnly, warning: repaired ? repairWarning : '' }
+    } catch {
+      // Hooks can use the last successful mirror. Writes always re-read under lock.
+      const config = structuredClone(fallback)
+      applyPaths(config)
+      return { config, edited: false, warning: 'runtime-config.json 无法读取或格式损坏，暂用上次配置或默认值。请修复后刷新。' }
+    }
   }
 
   function loadConfig() {
@@ -241,9 +303,14 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   }
 
   async function writeConfig(change?: (config: Config) => void, legacy?: unknown) {
-    const edit = (current: Config) => {
+    const edit = (current: Config, source: unknown = current) => {
+      // Never silently persist fallback values over a damaged file during
+      // activation, workspace switches or background synchronization.
+      const { config, repaired } = normalizeRuntimeConfig(current)
+      if (repaired) throw new Error(repairWarning)
+      Object.assign(current, config)
       // Re-read edits under the runtime lock, before any explicit panel edit.
-      const baseline = last ?? diskBaseline(current)
+      const baseline = last ?? diskBaseline(current, source)
       if (last) reconcile(current, baseline)
       change?.(current)
       if (!last) reconcile(current, baseline, legacy)
@@ -255,9 +322,10 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       memory = next
     }
     const config = memory ?? await writeRuntime(edit)
+    fallback = config
     pendingPaths.clear()
     last = { workspaceModes: config.workspaceModes, botOverrides: config.botOverrides }
-    await persist(config)
+    if (!memory) await persist(config)
     return config
   }
 
@@ -277,12 +345,16 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     return result
   }
 
-  async function snapshot(): Promise<PanelStateSnapshot> {
-    let { config, edited } = readCurrent()
-    if (edited) {
+  async function snapshot(readOnly = false): Promise<PanelStateSnapshot> {
+    const warnings = startupWarning ? [startupWarning] : []
+    if (watchWarning) warnings.push(watchWarning)
+    let { config, edited, warning } = readCurrent(readOnly)
+    if (warning) warnings.push(warning)
+    else if (mirrorWarning) warnings.push(mirrorWarning)
+    if (edited && !readOnly) {
       try { config = await writeConfig() }
       catch (error) {
-        if (!busyLock(error)) throw error
+        warnings.push('runtime-config.json 暂时无法同步，请稍后刷新。')
         config = readCurrent(true).config
         orca.log('CLI mode changes will sync on the next refresh. ' + String(error))
       }
@@ -292,21 +364,35 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       workspaceId: active.id, displayName: focused.displayName, branch: focused.branch,
       key: keyFor(config, active.id), path: config.workspacePaths[active.id] ?? null, bot: active.bot ?? null
     } : null
-    const { runtimeCounts, ...data } = buildWorkbenchData(await readState(), config, focusedWorkspace, workspaceList)
-    const { agents } = await host.call('agents.list').catch(() => ({ agents: [] }))
+    let workflowAvailable = !startupWarning
+    let state: unknown
+    try {
+      if (workflowAvailable) state = memory ? await storage.get('__triadCheckState') : readDiskState()
+    } catch {
+      workflowAvailable = false
+      warnings.push(memory ? 'Orca 存储读取失败，流程状态暂不可用。' :
+        'state.json 无法读取或格式损坏，流程状态暂不可用。请修复后刷新。')
+    }
+    const { runtimeCounts, ...data } = buildWorkbenchData(state, config, focusedWorkspace, workspaceList)
+    let live
+    try { live = await host.call('agents.list') } catch { /* Warn below. */ }
+    if (!Array.isArray(live?.agents)) warnings.push('Orca 代理状态暂不可用。')
+    const { activeAgents, agents, totalAgents } = summarizeAgents(live?.agents, focusedWorkspace)
     return {
-      focusedWorkspace, effective, ...data, syncOrca, agentModels,
+      focusedWorkspace, effective, ...data, syncOrca, agentModels, warnings, workflowAvailable, agents, totalAgents,
       global: config.collaboration?.global ?? profileFromMode(config.defaultWorkspaceMode),
       workspaceOverride: effective.hasWorkspaceOverride ? effective.profile : null,
-      runtime: { activeAgents: agents.filter(agent => agent.state !== 'done').length, ...runtimeCounts }
+      runtime: { activeAgents, ...runtimeCounts }
     }
   }
 
   async function refresh(broadcast = true) {
     const state = await snapshot()
-    await host.call('statusBar.update', {
-      id: 'triad-mode', ...formatStatusBar(state.effective, state.focusedWorkspace?.displayName)
-    })
+    try {
+      await host.call('statusBar.update', {
+        id: 'triad-mode', ...formatStatusBar(state.effective, state.focusedWorkspace?.displayName)
+      })
+    } catch { state.warnings.push('Orca 状态栏暂时无法更新。') }
     if (broadcast) panels.post('triad.state.changed', state)
     return state
   }
@@ -317,16 +403,32 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   }
 
   async function mirror(changed?: string) {
-    const defaults = fromSettings(await settings.get())
-    const saved = last ? null : await storage.get('collaborationConfig')
-    const legacy = last ? null : await storage.get('workspaceModes')
+    let defaults: Config
+    let saved: unknown, legacy: unknown
+    try {
+      defaults = startupWarning ? fromSettings() : fromSettings(await settings.get())
+      if (!last && !startupWarning) {
+        saved = await storage.get('collaborationConfig')
+        legacy = await storage.get('workspaceModes')
+      }
+    } catch (error) {
+      if (last) throw error
+      useMemory('Orca 设置或存储读取失败')
+      defaults = fromSettings()
+      saved = undefined
+    }
+    // A mode-only disk file can still reuse saved role assignments while the
+    // initial mirror is blocked. Never use those assignments to infer a mode.
+    if (!last) {
+      fallback = saved ? { ...defaults, collaboration: normalizeStore(saved, defaults.defaultWorkspaceMode) } : defaults
+    }
     await writeConfig(current => {
       if (!last) {
         const input = saved ?? current.collaboration
         const restored = normalizeStore(input, defaults.defaultWorkspaceMode)
         if (saved && current.collaboration) {
           const previous = normalizeStore(current.collaboration, defaults.defaultWorkspaceMode)
-          restored.workspaces = { ...previous.workspaces, ...restored.workspaces }
+          restored.workspaces = { ...restored.workspaces, ...previous.workspaces }
         }
         if (!input || (typeof input === 'object' && 'globalSaved' in input && input.globalSaved === false)) {
           restored.globalSaved = false
@@ -343,26 +445,29 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       current.leadBotMode = store.globalSaved === false ? defaults.leadBotMode : current.defaultWorkspaceMode
       current.scholarBotMode = store.globalSaved === false ? defaults.scholarBotMode : current.defaultWorkspaceMode
     }, legacy)
+    mirrorWarning = ''
     syncOrca = null
   }
 
-  async function focus(context: Context) {
+  async function focus(context: Context, initial = false) {
     const id = context?.workspaceId ?? context?.displayName ?? ''
-    const list = id ? await host.call('workspace.list').catch(() => null) : null
+    let list
+    try { list = id ? await host.call('workspace.list') : null }
+    catch { if (initial) useMemory('Orca 工作区列表读取失败') }
     if (list) workspaceList = list.workspaces.filter(row => !row.hostId || row.hostId === 'local')
     for (const row of list?.workspaces ?? []) {
       if (!row.hostId || row.hostId === 'local') pendingPaths.set(row.id, workspaceKey(row.path))
     }
     const path = id.split('::').at(-1) ?? id
     if (botName(path) && /[\\/]bots[\\/]/i.test(path)) pendingPaths.set(id, workspaceKey(path))
+    if (initial) await restore()
     const switched = active.id !== id
     focused = context
     active = { id, bot: botName(id) ?? botName(context?.displayName) ?? botName(keyFor(loadConfig(), id)) }
     for (const terminal of context?.terminals ?? []) terminals.set(terminal.id, active)
-    if (pendingPaths.size) {
+    if (!initial && last && pendingPaths.size) {
       try { await writeConfig() }
       catch (error) {
-        if (!busyLock(error)) throw error
         orca.log('Workspace paths will sync on the next write. ' + String(error))
       }
     }
@@ -375,6 +480,7 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   }
 
   async function change(scope: Scope, requestedKey: string | undefined, value: CollaborationProfile | Mode | null) {
+    if (!last) await mirror()
     if (scope !== 'workspace' && scope !== 'global') throw new Error('Invalid scope')
     await writeConfig(current => {
       const key = keyFor(current, active.id)
@@ -424,6 +530,7 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   }
 
   function probe(workspace = focusedPath, force = false) {
+    if (startupWarning || !last) return
     const changed = requestedPath !== workspace
     const scoped = Object.values(agentModels.agents).some(row => row.modelsDifferByWorkspace)
     if (!force && agentModels.status === 'ready' && (!changed || !scoped)) return
@@ -503,32 +610,28 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
 
   async function runAction(input: unknown) {
     const request = validateActionRequest(input)
-    const output: Record<string, unknown> = request.action === 'sync-orca'
-      ? await syncBots(request) : await execute(request)
-    if (typeof output.error === 'string') throw new Error(output.error)
-    if (request.action === 'sync' && Array.isArray(output.errors) && output.errors.length) {
-      await refresh()
-      throw new Error('部分调研任务同步失败 · ' + output.errors.slice(0, 3).join(' / '))
-    }
-    let message = typeof output.text === 'string' ? output.text : request.action + ' 已完成'
-    if (request.action === 'authorize-rework') {
-      message = output.orcaGateResolved === true ? '已批准返工并同步解除 Orca 门禁'
-        : output.orcaGateResolved === false ? '本地返工已批准，但 Orca 门禁未同步解除: ' +
-          (typeof output.orcaGateError === 'string' && output.orcaGateError.trim() || '未收到解除确认')
-        : '已批准返工'
-    }
-    return { snapshot: await refresh(), output, message }
+    if (request.action !== 'sync-orca') throw new Error('Invalid sync request')
+    const output = await syncBots(request)
+    return { snapshot: await refresh(), output, message: output.text ?? '已检查同步状态' }
   }
 
-  await mirror()
-  await focus(await host.call('workspace.readContext').catch(() => null))
-  const stop = memory ? undefined : watchRuntime(file => {
-    // Invalidate every event, even when changes to both files share one debounce window.
-    void enqueue(async () => {
-      if (!file || file === 'runtime-config.json') syncOrca = null
-    })
-  }, () => enqueue(() => refresh(true)), message => orca.log(message))
-  stopWatching = () => { disposed = true; stop?.() }
+  async function restore() {
+    try { await mirror() }
+    catch (error) {
+      mirrorWarning = busyLock(error)
+        ? 'runtime-config.json 写入锁被占用，暂时无法同步，请稍后刷新。'
+        : 'runtime-config.json 暂时无法同步，请稍后刷新。'
+      orca.log(String(error))
+    }
+  }
+  async function reload(broadcast: boolean) {
+    if (!last) {
+      await restore()
+      if (last) void probe()
+    }
+    return refresh(broadcast)
+  }
+
   orca.events.on('workspace.changed', ({ context }) => enqueue(() => focus(context)))
   settings.onDidChange(({ key }) => {
     void enqueue(async () => { await mirror(key); await refresh() }).catch(error => orca.log(String(error)))
@@ -541,7 +644,7 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     return { snapshot, output: snapshot.agentModels, message: snapshot.agentModels.error ?? '已探测模型' }
   })
   // A manual refresh can also discover CLI changes to legacy modes.
-  panels.handle('triad.state.get', () => enqueue(() => refresh(false)))
+  panels.handle('triad.state.get', () => enqueue(() => reload(false)))
   panels.handle('triad.config.save', ({ scope, workspaceKey, profile }) => {
     if (!profile || typeof profile.enabled !== 'boolean') throw new Error('Invalid collaboration profile')
     return enqueue(() => change(scope, workspaceKey, profile))
@@ -560,11 +663,10 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     }))
   }
   orca.commands.register('triad.status', async () => {
-    const config = loadConfig()
-    const { activeTasks, frozenLocks: frozen } = buildWorkbenchData(await readState(), config, null).runtimeCounts
-    const { agents } = await host.call('agents.list')
-    const body = formatStatusBar(resolve(config, active)).text + ' | active ' + activeTasks +
-      ' | frozen ' + frozen + ' | agents ' + agents.length
+    const state = await enqueue(() => snapshot(true))
+    const { activeTasks, frozenLocks, activeAgents } = state.runtime
+    const body = formatStatusBar(state.effective).text + ' | active ' + activeTasks +
+      ' | frozen ' + frozenLocks + ' | agents ' + activeAgents + (state.warnings.length ? ' · ' + state.warnings.join(' ') : '')
     await host.call('notifications.show', { title: 'Triad Workflow', body })
     return body
   })
@@ -597,5 +699,39 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     const addendum = formatPromptPolicyAddendum(resolved)
     const prompt = decision?.prompt ?? event.prompt
     if (addendum || decision?.prompt) return next({ ...event, prompt: addendum ? prompt + '\n' + addendum : prompt })
+  })
+
+  // Register the full API first, even when local files or the workspace host are unavailable.
+  let stop: (() => void) | undefined
+  stopWatching = () => { disposed = true; stop?.() }
+  await enqueue(async () => {
+    // Orca activates the real worker when rendering panel.check.ts scenarios.
+    // A failed check flag read must never be interpreted as permission to run live.
+    try {
+      if (await storage.get('__triadCheckMemoryOnly') !== true) memory = null
+    } catch { useMemory('Orca 存储读取失败') }
+    let context: Context = null
+    try { context = await host.call('workspace.readContext') }
+    catch { useMemory('Orca 工作区上下文读取失败') }
+    try { await focus(context, true) }
+    catch (error) {
+      useMemory('Orca 工作区初始化失败')
+      orca.log(String(error))
+      await refresh().catch(error => orca.log(String(error)))
+    }
+    if (!memory && !disposed) {
+      try {
+        stop = watchRuntime(file => {
+          watchWarning = ''
+          if (!file || file === 'runtime-config.json') void enqueue(async () => { syncOrca = null })
+        }, () => enqueue(() => reload(true)), message => {
+          watchWarning = '文件监听中断，正在重试。可手动刷新。'
+          orca.log(message)
+        })
+      } catch (error) {
+        watchWarning = '文件监听启动失败，请手动刷新。'
+        orca.log(String(error))
+      }
+    }
   })
 }

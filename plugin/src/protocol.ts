@@ -1,5 +1,5 @@
 import type { Bot } from './policy'
-import type { CollaborationProfile, CollaboratorId, Mode, ResolvedCollaboration } from './collaboration'
+import type { CollaborationProfile, CollaboratorId, Mode, Role, ResolvedCollaboration } from './collaboration'
 
 export type FocusedWorkspaceInfo = {
   workspaceId?: string
@@ -29,35 +29,8 @@ export type AgentModelsState = {
   fetchedAt?: string
   error?: string
 }
-export type WorkbenchTask = {
-  id: string
-  parent?: string
-  role: string
-  agent: string
-  mode: string
-  status: string
-  workspace: string
-  cwd: string
-  rev: number
-  reworkUsed: number
-  maxRework: number
-  pendingGateId?: string
-  gateId?: string
-  recipe?: string
-  orcaTaskId?: string
-  deps?: string[]
-  orcaDeps?: string[]
-  verdict?: string
-  summary: string
-  verifyResult?: { ok: boolean; exitCode: number | null; summary: string; at: string }
-  reworkHistoryCount: number
-  updatedAt: string
-  createdAt: string
-  isCurrentWorkspace: boolean
-}
-export type PendingGateInfo = Pick<WorkbenchTask, 'workspace' | 'rev' | 'reworkUsed' | 'maxRework' | 'summary'> &
-  { taskId: string; gateId: string; orcaGateId?: string }
-export type FrozenLockInfo = { id: string; workspace: string; reason: string; at: string }
+export type LiveAgent = { id: string; name: string; agent: string; status: string; workspace: string }
+export type WorkflowNotice = { id: string; reason: string }
 export type WorkspaceMatrixRow = {
   key: string
   label: string
@@ -83,12 +56,8 @@ export type SyncOrcaPreview = {
   globalDefaultAgent: Comparison & { writable: false }
 }
 export type ActionRequest =
-  | { action: 'sync'; workspace?: string }
   | { action: 'sync-orca'; bot?: Bot; apply?: false; expectedChanges?: never }
   | { action: 'sync-orca'; bot?: Bot; apply: true; expectedChanges: SyncOrcaChanges }
-  | { action: 'authorize-rework'; taskId: string; gateId: string; reason: string }
-  | { action: 'unfreeze'; taskId: string; reason: string }
-  | { action: 'stop'; taskId: string; reason?: string }
   | { action: 'probe-models'; workspace?: string }
 export type PanelStateSnapshot = {
   focusedWorkspace: FocusedWorkspaceInfo | null
@@ -96,9 +65,13 @@ export type PanelStateSnapshot = {
   workspaceOverride: CollaborationProfile | null
   effective: ResolvedCollaboration
   runtime: { activeAgents: number; activeTasks: number; pendingReviews: number; frozenLocks: number; pendingGates: number }
-  tasks: WorkbenchTask[]
-  gates: PendingGateInfo[]
-  frozenItems: FrozenLockInfo[]
+  agents: LiveAgent[]
+  totalAgents: number
+  roleActivity: Partial<Record<Role, number>>
+  gates: WorkflowNotice[]
+  frozenItems: WorkflowNotice[]
+  workflowAvailable: boolean
+  warnings: string[]
   workspaceMatrix: WorkspaceMatrixRow[]
   agentModels: AgentModelsState
   syncOrca?: SyncOrcaPreview | null

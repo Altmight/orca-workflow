@@ -1,38 +1,197 @@
 import { assert, test } from 'orca/testing'
 import { applyRoleChange, presetProfile } from './collaboration.ts'
 import { fromSettings } from './policy.ts'
-import { buildWorkbenchData, formatRoleChain, pathsOverlap, validateActionRequest } from './workbench.ts'
+import { normalizeRuntimeConfig } from './config.ts'
+import { buildWorkbenchData, formatRoleChain, pathsOverlap, summarizeAgents, validateActionRequest } from './workbench.ts'
 
 const team = presetProfile('team')
 const duo = presetProfile('duo')
 const focus = { key: '/work', workspaceId: 'w', displayName: 'Current' }
 const at = '2026-11-01T00:00:00Z'
 
-test('links review rows, de-duplicates physical freezes and finds freeze reasons behind newer events', () => {
+test('counts only local activity and de-duplicates frozen paths, including orphaned locks', () => {
   const data = buildWorkbenchData({
     tasks: {
-      done: { status: 'accepted', updatedAt: '2026-11-20' },
-      dev: { role: 'dev', status: 'active', workspace: '/work', pendingGateId: 'g',
-        reworkUsed: 2, maxRework: 2, reworkHistory: [{}, {}], summary: 'fix', updatedAt: at,
-        verifyResult: { ok: true, at, exitCode: 0, summary: 'verified', baselineSha: 'internal' } },
-      review: { role: 'review', status: 'active', parent: 'dev', cwd: '/work' },
-      blocked: { status: 'FROZEN', workspace: '/other' }, legacy: { status: 'frozen' }
+      done: { status: 'accepted', workspace: '/work' },
+      dev: { role: 'dev', status: 'active', workspace: '/work', pendingGateId: 'g', lastReworkPacket: { summary: 'fix' } },
+      review: { role: 'review', status: 'active', cwd: '/work' },
+      blocked: { status: 'FROZEN', workspace: '/work' }, legacy: { status: 'frozen', workspace: 'w' },
+      elsewhere: { status: 'active', workspace: '/other', pendingGateId: 'hidden' }
     },
-    frozen: { '/other': ['blocked'], '/child': ['blocked', 'orphan'] },
+    frozen: { '/work': ['blocked'], '/work/child': ['blocked', 'orphan'], '/other': ['external'] },
     audit: [{ at, task: 'blocked', action: 'freeze', reason: 'uncertain exit' },
-      ...Array.from({ length: 28 }, (_, i) => ({ at: new Date(Date.parse(at) + (28 - i) * 1000).toISOString(),
-        action: 'sync', task: String(i), reason: 'done' }))]
+      { action: 'sync', task: 'blocked', reason: 'done' }]
   }, fromSettings(), focus)
   assert.deepEqual(data.runtimeCounts, { activeTasks: 2, pendingReviews: 1, pendingGates: 1, frozenLocks: 3 })
-  assert.deepEqual(data.tasks.slice(0, 3).map(t => t.id), ['dev', 'review', 'done'])
-  assert.equal(data.tasks[1].parent, 'dev')
-  assert.equal(data.tasks[1].isCurrentWorkspace, true)
-  assert.equal(data.tasks[2].isCurrentWorkspace, false)
-  assert.equal(data.tasks[0].reworkHistoryCount, 2)
-  assert.deepEqual(data.tasks[0].verifyResult, { ok: true, at, exitCode: 0, summary: 'verified' })
-  assert.deepEqual(data.gates, [{ taskId: 'dev', gateId: 'g', workspace: '/work', rev: 1,
-    reworkUsed: 2, maxRework: 2, summary: 'fix' }])
-  assert.deepEqual(data.frozenItems[0], { id: 'blocked', workspace: '/other', reason: 'uncertain exit', at })
+  assert.deepEqual(data.roleActivity, { dev: 1, review: 1 })
+  assert.deepEqual(data.gates, [{ id: 'dev', reason: 'fix' }])
+  assert.deepEqual(data.frozenItems[0], { id: 'blocked', reason: 'uncertain exit' })
+})
+
+const checkout = { id: 'checkout', status: 'active', workspace: '/work', role: 'dev' }
+
+for (const [kind, frozen] of [
+  ['task ID', { checkout: ['checkout'] }],
+  ['task ID with no values', { checkout: [] }],
+  ['opaque key', { 'opaque-key': ['checkout'] }],
+  ['non-overlapping path referencing a local task', { '/elsewhere': ['checkout'] }]
+] as const) {
+  test(`detects a local active task frozen by ${kind}`, () => {
+    const data = buildWorkbenchData({
+      tasks: { checkout }, frozen,
+      audit: [{ action: 'freeze', task: 'checkout', reason: 'worker still running' }]
+    }, fromSettings(), focus)
+    assert.equal(data.runtimeCounts.activeTasks, 1)
+    assert.equal(data.runtimeCounts.frozenLocks, 1)
+    assert.deepEqual(data.frozenItems, [{ id: 'checkout', reason: 'worker still running' }])
+  })
+}
+
+test('a freeze can reference a completed task scoped only by cwd and record its reason against the lock key', () => {
+  const data = buildWorkbenchData({
+    tasks: { stored: { ...checkout, workspace: '/elsewhere', cwd: '/work/sub', status: 'completed' } },
+    frozen: { 'opaque-key': ['checkout'] },
+    audit: [
+      { action: 'freeze', task: 'opaque-key', reason: 'obsolete' },
+      { action: 'freeze', task: 'opaque-key', reason: 'uncertain exit' },
+      { action: 'sync', task: 'checkout', reason: 'unrelated' }
+    ]
+  }, fromSettings(), focus)
+  assert.equal(data.runtimeCounts.activeTasks, 0)
+  assert.deepEqual(data.frozenItems, [{ id: 'checkout', reason: 'uncertain exit' }])
+})
+
+test('status-only freezes are local and unrelated paths, task keys and references stay hidden', () => {
+  for (const status of ['FROZEN', 'frozen']) {
+    const data = buildWorkbenchData({
+      tasks: { checkout: { ...checkout, status, note: 'verify exit' }, remote: { workspace: '/work-2', status } },
+      frozen: { '/work-2': ['elsewhere'], remote: ['remote'], opaque: ['remote'] }
+    }, fromSettings(), focus)
+    assert.equal(data.runtimeCounts.frozenLocks, 1)
+    assert.deepEqual(data.frozenItems, [{ id: 'checkout', reason: 'verify exit' }])
+  }
+})
+
+test('orphaned workspace locks retain their reasons and normalized path duplicates count once', () => {
+  const data = buildWorkbenchData({
+    frozen: { 'D:/Work': ['old-deleted-task'], 'd:/work/.': ['old-deleted-task'], 'D:/Work/sub': [], 'd:/work/sub/': [] },
+    audit: [{ action: 'freeze', task: 'D:/WORK/', reason: 'dispatch lost' }]
+  }, fromSettings(), { path: 'd:/work', displayName: 'work' })
+  assert.equal(data.runtimeCounts.frozenLocks, 2)
+  assert.deepEqual(data.frozenItems[0], { id: 'old-deleted-task', reason: 'dispatch lost' })
+})
+
+test('task status, task key and multiple path aliases share one bounded freeze notice per task', () => {
+  const data = buildWorkbenchData({
+    tasks: { checkout: { ...checkout, status: 'FROZEN' } },
+    frozen: { checkout: ['checkout'], '/work': ['checkout', 'checkout'], opaque: ['checkout'],
+      '/work/sub': Array.from({ length: 1000 }, (_, i) => 'orphan-' + i) },
+    audit: [{ action: 'freeze', task: 'opaque', reason: 'x'.repeat(2000) }]
+  }, fromSettings(), focus)
+  assert.equal(data.runtimeCounts.frozenLocks, 1001)
+  assert.equal(data.frozenItems.length, 3)
+  assert.deepEqual(data.frozenItems[0], { id: 'checkout', reason: 'x'.repeat(119) + '…' })
+  assert.ok(JSON.stringify(data).length < 2048)
+})
+
+const gatedDev = {
+  id: 'checkout', role: 'dev', status: 'active', workspace: '/work', cwd: '/work/src',
+  goal: 'ORIGINAL GOAL '.repeat(100), reworkUsed: 2, maxRework: 2,
+  pendingGateId: 'gate_local', gateId: 'native-42', latestReview: 'r2', children: ['r1', 'r2']
+}
+const failedReview = { role: 'review', parent: 'checkout', status: 'completed', verdict: 'fail' }
+const gateEvent = { task: 'checkout', action: 'gate-required', reason: 'gate_local', at }
+
+function notice(dev: Record<string, unknown>, reviews = {}, audit: unknown[] = [gateEvent]) {
+  const data = buildWorkbenchData({ tasks: { checkout: dev, ...reviews }, audit }, fromSettings(), focus)
+  assert.equal(data.runtimeCounts.pendingGates, 1)
+  assert.equal(data.gates[0].id, 'checkout')
+  assert.equal(JSON.stringify(data.gates).includes('ORIGINAL GOAL'), false)
+  return data.gates[0].reason
+}
+
+test('CLI rework exhaustion shows the linked failed review and limit, never the original dev goal', () => {
+  const dev = { ...gatedDev, lastReworkPacket: { summary: 'earlier attempt' } }
+  const reviews = {
+    r1: { ...failedReview, id: 'r1', summary: 'older review' },
+    r2: { ...failedReview, id: 'r2', summary: '  重试时\n重复扣款  ' }
+  }
+  assert.equal(notice(dev, reviews, [
+    { task: 'checkout', action: 'finish-fail', reason: 'audit excerpt', at }, gateEvent
+  ]), '已达返工上限 (2/2)：重试时 重复扣款')
+  assert.equal(notice(dev, { r2: { ...failedReview, summary: ' ' } }), '已达返工上限 (2/2)：fail')
+  assert.equal(notice(gatedDev), '已达返工上限 (2/2)')
+  assert.equal(notice({ ...gatedDev, reworkUsed: 0, maxRework: 0 }), '已达返工上限 (0/0)')
+  assert.equal(notice({ ...gatedDev, reworkUsed: 3 }), '已达返工上限 (3/2)')
+})
+
+test('missing or stale latest review falls back to the newest linked failed or blocked review child', () => {
+  const dev = { ...gatedDev, children: ['r1', 'blocked', 'passed', 'unrelated', 'research', 'r2', null] }
+  const reviews = {
+    r1: { ...failedReview, summary: 'first failure' },
+    blocked: { ...failedReview, verdict: 'blocked', summary: '缺少验收数据' },
+    passed: { ...failedReview, verdict: 'pass', summary: 'passed' },
+    unrelated: { ...failedReview, parent: 'other', summary: 'another task' },
+    research: { ...failedReview, role: 'research', summary: 'unrelated research' },
+    r2: { ...failedReview, status: 'stale', summary: 'stale result' }
+  }
+  assert.equal(notice(dev, reviews), '已达返工上限 (2/2)：缺少验收数据')
+  assert.equal(notice({ ...dev, latestReview: 'r1' }, reviews), '已达返工上限 (2/2)：first failure')
+})
+
+test('gate detail prefers packet fields then the latest relevant audit text and skips bare gate IDs', () => {
+  const dev = { ...gatedDev, reworkUsed: 1 }
+  const audit = [
+    { task: 'checkout', action: 'finish-fail', reason: '测试失败' },
+    { task: 'other', action: 'human-gate', summary: 'unrelated' },
+    { task: 'checkout', action: 'sync', reason: 'sync done' },
+    { task: 'checkout', action: 'gate-create', reason: 'native-42' }, gateEvent
+  ]
+  const lastReworkPacket = { gateReason: '  验证失败  ', summary: '校验未通过' }
+  assert.equal(notice({ ...dev, lastReworkPacket }, {}, audit), '验证失败')
+  assert.equal(notice({ ...dev, lastReworkPacket: { ...lastReworkPacket, gateReason: ' ' } }, {}, audit), '校验未通过')
+  assert.equal(notice(dev, {}, audit), '测试失败')
+  for (const [action, field] of [['human_gate', 'note'], ['human-gate', 'reason'], ['gate-create', 'summary'],
+    ['finish-blocked', 'detail']]) {
+    assert.equal(notice(dev, {}, [...audit, { task: 'checkout', action, [field]: '  新原因  ' }]), '新原因')
+  }
+  assert.equal(notice(dev), '需要 Leader 处理人工门禁')
+  assert.equal(notice({ workspace: '/work', pendingGateId: 'gate_local' }), '需要 Leader 处理人工门禁')
+})
+
+test('long review summaries keep the rework prefix and truncate without breaking a surrogate pair', () => {
+  const prefix = '已达返工上限 (2/2)：'
+  const text = 'x'.repeat(118 - prefix.length)
+  const reason = notice(gatedDev, { r2: { ...failedReview, summary: text + '🚧'.repeat(100) } })
+  assert.equal(reason, prefix + text + '…')
+  assert.ok(reason.length <= 120)
+})
+
+test('large histories and long details produce a bounded summary', () => {
+  const tasks = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [i, {
+    status: 'active', workspace: '/work', role: 'sub-research', pendingGateId: 'gate',
+    lastReworkPacket: { summary: 'x'.repeat(2000) }
+  }]))
+  const data = buildWorkbenchData({ tasks }, fromSettings(), focus)
+  assert.equal(data.runtimeCounts.pendingGates, 1000)
+  assert.equal(data.roleActivity.research, 1000)
+  assert.equal(data.gates.length, 3)
+  assert.match(data.gates[0].reason, /…$/)
+  assert.ok(JSON.stringify(data).length < 2048)
+  assert.equal(buildWorkbenchData({ tasks }, fromSettings(), null).runtimeCounts.activeTasks, 0)
+})
+
+test('live agents tolerate variants and malformed entries and cap details after filtering', () => {
+  const data = summarizeAgents([null, {}, { agent: {}, id: 1 }, { name: 'gone', status: 'done' },
+    { name: 'other', workspaceId: 'other' }, { id: 'dev', displayName: 'Coding', type: 'codex', status: 'working', workspace: { id: 'w' } },
+    ...Array.from({ length: 5 }, (_, i) => ({ terminalId: String(i), title: 'Probe', agent: 'dsh', state: 'idle' }))
+  ], focus)
+  assert.equal(data.totalAgents, 7)
+  assert.equal(data.activeAgents, 6)
+  assert.equal(data.agents.length, 4)
+  assert.deepEqual(data.agents[0], { id: 'dev', name: 'Coding', agent: 'codex', status: 'working', workspace: 'w' })
+  assert.equal(summarizeAgents([{ task: { title: 'Research' }, state: 'waiting' }], focus).agents[0].name, 'Research')
+  assert.equal(summarizeAgents({}, null).totalAgents, 0)
 })
 
 test('workspace matrix resolves physical bot aliases, overrides, inherited focus and display labels', () => {
@@ -49,6 +208,77 @@ test('workspace matrix resolves physical bot aliases, overrides, inherited focus
   assert.equal(buildWorkbenchData({}, config, { ...focus, key: '/bots/lead', bot: 'lead' }).workspaceMatrix[0].isFocused, true)
 })
 
+test('matrix and role summaries handle raw broken profiles and ignore malformed maps', () => {
+  const partial = { enabled: true, preset: 'team' }
+  for (const profile of [partial, { ...team, roles: null }, { ...team, roles: 'bad' },
+    { ...team, collaborators: 'bad' }, { ...team, roleModels: { dev: { model: false } } }]) {
+    const raw = {
+      collaboration: { version: 1, global: null, workspaces: { '/work': profile, other: 'bad', unknown: null } },
+      workspacePaths: { w: null, lead: {} }, workspaceModes: null, profiles: 'bad',
+      botOverrides: { lead: { roles: null }, scholar: 'oops' }
+    }
+    const { config, repaired } = normalizeRuntimeConfig(raw)
+    assert.equal(repaired, true)
+    assert.deepEqual(config.collaboration?.workspaces['/work'], team)
+    assert.equal(config.collaboration?.workspaces.other, undefined)
+    assert.equal(config.botOverrides.lead, undefined)
+    assert.deepEqual(config.profiles, fromSettings().profiles)
+    assert.equal(formatRoleChain(profile), formatRoleChain(team))
+    const { workspaceMatrix } = buildWorkbenchData({}, raw, focus)
+    assert.deepEqual(workspaceMatrix.map(row => row.mode), ['team', 'team', 'team'])
+    assert.equal(workspaceMatrix[2].rolesSummary, formatRoleChain(team))
+  }
+  for (const bad of [null, false, 1, 'bad', []]) {
+    const config = { collaboration: { global: bad, workspaces: bad }, profiles: bad,
+      botOverrides: bad, workspaceModes: bad, workspacePaths: bad }
+    assert.equal(normalizeRuntimeConfig(config).repaired, true)
+    assert.equal(buildWorkbenchData({}, config, focus).workspaceMatrix.length, 3)
+  }
+})
+
+test('partial Custom overrides inherit omitted roles while legacy leaders and removed agents migrate', () => {
+  const global = { ...team, preset: 'custom', roles: { ...team.roles, dev: 'dsh', review: 'none' } }
+  const workspaces = {
+    partial: { ...global, roles: { leader: 'none' } },
+    legacy: { ...global, roles: {} },
+    removed: { ...global, collaborators: ['claude', 'dsh'], roles: { leader: 'claude' } }
+  }
+  const { config, repaired } = normalizeRuntimeConfig({ collaboration: { version: 1, global, workspaces } })
+  assert.equal(repaired, false)
+  const profiles = config.collaboration!.workspaces
+  assert.deepEqual(profiles.partial.roles, { ...global.roles, leader: 'none' })
+  assert.deepEqual(profiles.legacy.roles, global.roles)
+  assert.deepEqual(profiles.removed.collaborators, ['dsh'])
+  assert.equal(profiles.removed.roles.leader, 'dsh')
+})
+
+test('migration never masks malformed Custom fields or unknown agent IDs', () => {
+  const legacy = { ...team, preset: 'custom', collaborators: ['agy', 'codex'], roles: { dev: 'agy' } }
+  const { roles, ...missingRoles } = legacy
+  for (const profile of [
+    missingRoles, ...[null, [], 'bad', 42, { dev: 'unknown' }, { review: null }, { extra: 'agy' }]
+      .map(roles => ({ ...legacy, roles })),
+    ...[null, 'codex', ['agy', 'unknown']].map(collaborators => ({ ...legacy, collaborators })),
+    { ...legacy, preset: 'bad' }, { ...legacy, delegation: 'bad' },
+    { ...legacy, roleModels: { dev: { effort: 42 } } }
+  ]) {
+    const collaboration = { version: 1, global: team, workspaces: { project: profile } }
+    assert.equal(normalizeRuntimeConfig({ collaboration }).repaired, true, JSON.stringify(profile))
+  }
+})
+
+test('normalization preserves valid custom profiles, role models and bot defaults independent of field order', () => {
+  const profile = { roleModels: { review: { effort: 'high', model: 'saved' } }, ...team, preset: 'custom' }
+  const input = { ...fromSettings(), collaboration: {
+    version: 1, globalSaved: false, global: profile, workspaces: { '/work': duo }
+  }, botOverrides: { lead: 'duo' } }
+  const { config, repaired } = normalizeRuntimeConfig(input)
+  assert.equal(repaired, false)
+  assert.deepEqual(config.collaboration?.global, profile)
+  assert.equal(config.collaboration?.globalSaved, false)
+  assert.equal(config.botOverrides.lead, 'duo')
+})
+
 test('groups roles by agent in pipeline order', () => {
   assert.equal(formatRoleChain(team), 'AGY(领袖) → Codex(开发/审阅) · DSH(调研)')
   assert.equal(formatRoleChain(applyRoleChange(team, 'research', 'codex')), 'AGY(领袖) → Codex(开发/审阅/调研)')
@@ -56,13 +286,12 @@ test('groups roles by agent in pipeline order', () => {
 })
 
 test('strict action validation trims fields and disallows flags, shell syntax and extra parameters', () => {
-  const gate = { action: 'authorize-rework', taskId: ' t ', gateId: ' g ', reason: ' 核实后同意 ' }
-  assert.deepEqual(validateActionRequest(gate), { action: gate.action, taskId: 't', gateId: 'g', reason: '核实后同意' })
   for (const input of [
     null, {}, { action: 'shell' }, { action: 'doctor', fix: true }, { action: 'sync-orca', bot: 'other' },
     { action: 'sync-orca', apply: 'true' }, { action: 'stop', taskId: '--help' }, { action: 'stop', taskId: ' ' },
     { action: 'unfreeze', taskId: 't', reason: '' }, { action: 'sync', workspace: '/tmp;del' },
-    { ...gate, gateId: '' }, { ...gate, reason: '$(id)' }, { ...gate, taskId: 'a|b' },
+    { action: 'sync' }, { action: 'authorize-rework', taskId: 't', gateId: 'g', reason: 'ok' },
+    { action: 'stop', taskId: 't' }, { action: 'unfreeze', taskId: 't', reason: 'ok' },
     { action: 'prune', dryRun: true }, { action: 'doctor' },
     { action: 'probe-models', workspace: '--help' }, { action: 'probe-models', agent: 'shell' }
   ]) assert.throws(() => validateActionRequest(input))
@@ -92,19 +321,19 @@ test('current workspace includes nested and parent research paths but excludes s
   const config = fromSettings()
   config.workspacePaths = { project: 'D:\\repo', nested: 'd:/Repo/packages/sub/' }
   const data = buildWorkbenchData({ tasks: {
-    nested: { role: 'research', workspace: 'D:\\repo\\packages\\sub' },
-    sibling: { role: 'research', workspace: 'D:\\repo-2' },
-    cwd: { role: 'research', workspace: 'other', cwd: 'd:/REPO/packages/sub/' },
-    mapped: { role: 'research', workspace: 'nested' },
-    mappedCwd: { role: 'research', cwd: 'nested' }
+    nested: { status: 'active', role: 'research', workspace: 'D:\\repo\\packages\\sub' },
+    sibling: { status: 'active', role: 'research', workspace: 'D:\\repo-2' },
+    cwd: { status: 'active', role: 'research', workspace: 'other', cwd: 'd:/REPO/packages/sub/' },
+    mapped: { status: 'active', role: 'research', workspace: 'nested' },
+    mappedCwd: { status: 'active', role: 'research', cwd: 'nested' }
   } }, config, { displayName: 'repo', path: 'D:\\repo\\' })
-  assert.deepEqual(data.tasks.map(t => t.isCurrentWorkspace), [true, false, true, true, true])
-  const parent = buildWorkbenchData({ tasks: { t: { role: 'research', workspace: 'D:\\repo' } } }, config,
+  assert.equal(data.roleActivity.research, 4)
+  const parent = buildWorkbenchData({ tasks: { t: { status: 'active', role: 'research', workspace: 'D:\\repo' } } }, config,
     { displayName: 'nested', key: 'nested' })
-  assert.equal(parent.tasks[0].isCurrentWorkspace, true)
-  const child = buildWorkbenchData({ tasks: { t: { role: 'research', cwd: 'nested' } } }, config,
+  assert.equal(parent.roleActivity.research, 1)
+  const child = buildWorkbenchData({ tasks: { t: { status: 'active', role: 'research', cwd: 'nested' } } }, config,
     { displayName: 'project', workspaceId: 'project' })
-  assert.equal(child.tasks[0].isCurrentWorkspace, true)
+  assert.equal(child.roleActivity.research, 1)
 })
 
 test('overlap preserves filesystem roots, segment boundaries and exact opaque identities', () => {
@@ -137,9 +366,9 @@ test('workspace filtering resolves parent traversals before testing path boundar
     ['opaque', 'opaque/./sub', false]
   ]
   for (const [root, task, expected] of cases) {
-    const { tasks } = buildWorkbenchData({ tasks: { research: { workspace: task, role: 'research' } } },
+    const { roleActivity } = buildWorkbenchData({ tasks: { research: { status: 'active', workspace: task, role: 'research' } } },
       fromSettings(), { displayName: 'focused', path: root })
-    assert.equal(tasks[0].isCurrentWorkspace, expected, root + ' vs ' + task)
+    assert.equal(!!roleActivity.research, expected, root + ' vs ' + task)
     assert.equal(pathsOverlap(task, root), expected)
   }
 })

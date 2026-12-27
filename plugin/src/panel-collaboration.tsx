@@ -1,6 +1,6 @@
 import {
   atom, read, set, update, plugin, Badge, Box, Button, Callout, Card, Checkbox, Collapsible, EmptyState, KeyValue,
-  RadioGroup, Row, Select, Stack, Switch, Tab, Table, Tabs, Text
+  RadioGroup, Row, Select, Stack, Table, Text
 } from 'orca'
 import {
   applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, retainAssignedModels, collaborators, eligible, names, presetProfile,
@@ -29,7 +29,7 @@ const descriptions = {
   codex: '代码实现、独立审阅或规划协作',
   dsh: '只读源码调研 / 轻量开发（亦可担任领袖或独立审阅）'
 }
-const roleLabels = { leader: '领袖 / 计划者', dev: '开发', review: '独立审阅', research: '只读调研' }
+const roleLabels = { leader: '领袖 / 计划者', dev: '开发协作者', review: '独立审阅协作者', research: '只读调研协作者' }
 
 async function reprobe() {
   try {
@@ -42,8 +42,8 @@ function probeHeader({ status, agents, error }: AgentModelsState) {
   const count = catalogs.reduce((n, row) => n + row.models.length, 0)
   return <Stack gap="xs">
     <Row justify="between" align="center" wrap>
-      <Text weight="semibold">角色分工与模型</Text>
-      <Button size="sm" variant="ghost" disabled={status === 'loading'} onPress={reprobe}>重新探测模型</Button>
+      <Text weight="semibold">可用模型</Text>
+      <Button size="sm" variant="ghost" disabled={status === 'loading'} onPress={reprobe}>刷新模型</Button>
     </Row>
     <Text muted size="sm">{status === 'loading' ? '正在探测可用模型...' :
       error ? '探测失败 · ' + error : '已探测 ' + count + ' 个模型'}</Text>
@@ -126,23 +126,18 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
       <Text tone="warning">{changed ? '配置已在外部更新，仍显示未保存的草稿。' : '有未保存的更改'}</Text>
       <Button variant="ghost" size="sm" disabled={busy} onPress={() => discard(key)}>放弃草稿</Button>
     </Row>}
-    <Card title="协作模式">
-      <Stack gap="xs">
-        <Switch label="开启多智能体协作" checked={profile.enabled} disabled={busy}
-          onChange={enabled => edit({ ...profile, enabled })} />
-        <Text muted size="sm">{profile.enabled ? '开启后按下方协作者与角色分工执行' : '关闭时由当前代理独立完成，不派发协作代理'}</Text>
-      </Stack>
-    </Card>
-    {profile.enabled && <Card title="预设与分工">
+    <RadioGroup label="协作预设" value={profile.enabled ? profile.preset : 'off'} disabled={busy} options={[
+      { value: 'team', label: 'Team · 三代理全协作' }, { value: 'duo', label: 'Duo · 双代理轻协作' },
+      { value: 'custom', label: 'Custom · 自定义' }, { value: 'off', label: 'Off · 独立完成' }
+    ]} onChange={value => {
+      if (value === 'off') edit({ ...profile, enabled: false })
+      else if (value === profile.preset) edit({ ...profile, enabled: true })
+      else if (value === 'team' || value === 'duo') edit(retainAssignedModels(profile, presetProfile(value)))
+      else edit({ ...profile, enabled: true, preset: 'custom' })
+    }} />
+    {profile.enabled && <Card title="参与协作者">
       <Stack gap="md">
-        <RadioGroup label="协作预设" value={profile.preset} disabled={busy} options={[
-          { value: 'team', label: '三代理全协作 (AGY + Codex + DSH)' },
-          { value: 'duo', label: '双代理轻协作 (AGY + DSH)' },
-          { value: 'custom', label: '自定义协作者分工' }
-        ]} onChange={value => edit(value === 'team' || value === 'duo'
-          ? retainAssignedModels(profile, presetProfile(value)) : { ...profile, preset: 'custom' })} />
         <Stack gap="sm">
-          <Text weight="semibold">选择参与协作者</Text>
           {collaborators.map(id => <Checkbox key={id} label={id === 'dsh' ? 'DSH (DeepSeek Harness)' : labels[id]}
             description={descriptions[id]} checked={profile.collaborators.includes(id)} disabled={busy}
             onChange={checked => edit(applyCollaboratorToggle(profile, id, checked))} />)}
@@ -153,7 +148,7 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
           { value: 'auto', label: '自动 (auto)' }, { value: 'required', label: '必须 (required)' },
           { value: 'forbidden', label: '禁止 (forbidden)' }
         ]} onChange={value => edit({ ...profile, preset: 'custom', delegation: value as DelegationPolicy })} />
-        <Text muted size="sm">auto 按需委派，required 必须委派，forbidden 禁止委派。</Text>
+        <Text muted size="sm">自动时按需委派调研，必须时每次都委派，禁止时由当前代理自行调研。</Text>
       </Stack>
     </Card>}
     <Row wrap>
@@ -169,15 +164,15 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
 export function collaboration(snapshot: PanelStateSnapshot) {
   const target = read(scope)
   return <Stack gap="md">
-    <Tabs label="配置范围" value={target} onChange={value => {
+    <Text weight="semibold">角色分工与模型</Text>
+    <RadioGroup label="配置范围" value={target} disabled={read(saving)} options={[
+      { value: 'workspace', label: '当前工作区' }, { value: 'global', label: '全局默认' }
+    ]} onChange={value => {
       set(scope, value as Scope)
       clearNotice()
-    }}>
-      <Tab value="workspace" label="当前工作区" disabled={read(saving)}>{target === 'workspace' && form(snapshot, target)}</Tab>
-      <Tab value="global" label="全局默认" disabled={read(saving)}>{target === 'global' && form(snapshot, target)}</Tab>
-    </Tabs>
-    <Text muted size="sm">保存后，状态栏、TRIAD_WF_* 钩子与 CLI 共用 runtime-config.json。</Text>
-    <Collapsible title="多工作区与 Bot 覆盖总表" defaultOpen={false}>
+    }} />
+    {form(snapshot, target)}
+    <Collapsible title="多工作区与 Bot 覆盖" defaultOpen={false}>
       <Table label="工作区与 Bot 覆盖" columns={[
         { key: 'name', label: '目标' }, { key: 'mode', label: '模式 / 预设' }, { key: 'roles', label: '分工', minWidth: 'md' }
       ]} rows={snapshot.workspaceMatrix.map(r => ({ key: r.key, cells: {
@@ -208,7 +203,7 @@ function botSync(s: PanelStateSnapshot) {
   const expectedChanges = report && driftChanges(report)
   const confirm = read(confirmingSync)
   const busy = read(saving)
-  return <Collapsible title="同步领袖到 Orca Bot" defaultOpen={false}>
+  return <Collapsible title="Orca Bot 同步" defaultOpen={false}>
     <Stack gap="sm">
       <Text size="sm" muted>检查 lead 与 scholar 是否使用各自的领袖代理。全局及新标签默认代理只读，请在 Orca 设置中修改。</Text>
       <Button disabled={busy} onPress={() => {

@@ -63,7 +63,6 @@ function script() {
 export function actionArgs(r: ActionRequest): string[] {
   switch (r.action) {
     case 'probe-models': return ['models', ...(r.workspace ? ['--workspace', r.workspace] : []), '--json']
-    case 'sync': return ['sync', ...(r.workspace ? ['--workspace', r.workspace] : []), '--json']
     case 'sync-orca': {
       if (!r.apply) return ['sync-orca', ...(r.bot ? ['--bot', r.bot] : []), '--json']
       if (r.expectedChanges?.length !== 1) throw new Error('A sync-orca write requires exactly one transition')
@@ -71,9 +70,6 @@ export function actionArgs(r: ActionRequest): string[] {
       if (r.bot !== undefined && r.bot !== bot) throw new Error('Mismatched sync-orca bot')
       return ['sync-orca', '--bot', bot, '--apply', '--expected-current', current, '--expected-desired', desired, '--json']
     }
-    case 'authorize-rework': return [r.action, r.taskId, '--gate', r.gateId, '--reason', r.reason, '--json']
-    case 'unfreeze': return [r.action, r.taskId, '--reason', r.reason, '--json']
-    case 'stop': return [r.action, r.taskId, ...(r.reason ? ['--reason', r.reason] : []), '--json']
   }
 }
 
@@ -102,7 +98,5 @@ export const simulate: Runner = async request => {
       return { dryRun: !request.apply, globalDefaultAgent: { ...comparison, writable: false },
         bots: (request.bot ? [request.bot] : ['lead', 'scholar']).map(bot => ({ bot, ...comparison, applied: false })) }
     }
-    case 'sync': return { synced: 0, checked: 0, errors: [] }
-    default: return { id: request.taskId, action: request.action }
   }
 }
