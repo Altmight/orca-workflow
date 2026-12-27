@@ -1,4 +1,4 @@
-import type { RuntimeConfig, Bot } from './policy'
+import type { Bot } from './policy'
 import type { CollaborationProfile, CollaboratorId, Mode, ResolvedCollaboration } from './collaboration'
 
 export type FocusedWorkspaceInfo = {
@@ -9,7 +9,26 @@ export type FocusedWorkspaceInfo = {
   key?: string | null
   bot?: 'lead' | 'scholar' | null
 }
-export type Profiles = RuntimeConfig['profiles']
+export type AgentModelOption = {
+  id: string
+  label: string
+  description?: string
+  isDefault: boolean
+  efforts: { value: string; label: string }[]
+  defaultEffort?: string
+}
+export type AgentModelCatalog = {
+  agent: CollaboratorId
+  models: AgentModelOption[]
+  error?: string
+  modelsDifferByWorkspace?: boolean
+}
+export type AgentModelsState = {
+  status: 'idle' | 'loading' | 'ready' | 'error'
+  agents: Partial<Record<CollaboratorId, AgentModelCatalog>>
+  fetchedAt?: string
+  error?: string
+}
 export type WorkbenchTask = {
   id: string
   parent?: string
@@ -45,7 +64,6 @@ export type WorkspaceMatrixRow = {
   source: ResolvedCollaboration['source']
   isFocused: boolean
 }
-export type AuditEntryInfo = { at: string; task: string; action: string; reason: string }
 type Comparison = {
   current: string | null
   desired: string | null
@@ -59,19 +77,6 @@ export type SyncOrcaPreview = {
   bots: (Comparison & { bot: Bot; applied: boolean })[]
   globalDefaultAgent: Comparison & { writable: false }
 }
-export type DoctorReport = {
-  healthy: boolean
-  checks: { name: string; ok: boolean; error?: string; detail?: string; version?: string }[]
-}
-export type PrunePreview = {
-  dryRun: boolean
-  archivedTasks: number
-  archivedAudit: number
-  archivedGroups?: number
-  skippedNoTimestamp: number
-  prunedTaskIds: string[]
-  archivePath: string
-}
 export type ActionRequest =
   | { action: 'sync'; workspace?: string }
   | { action: 'sync-orca'; bot?: Bot; apply?: false; expectedChanges?: never }
@@ -79,8 +84,7 @@ export type ActionRequest =
   | { action: 'authorize-rework'; taskId: string; gateId: string; reason: string }
   | { action: 'unfreeze'; taskId: string; reason: string }
   | { action: 'stop'; taskId: string; reason?: string }
-  | { action: 'prune'; dryRun: boolean; olderThan?: string }
-  | { action: 'doctor' }
+  | { action: 'probe-models'; workspace?: string }
 export type PanelStateSnapshot = {
   focusedWorkspace: FocusedWorkspaceInfo | null
   global: CollaborationProfile
@@ -91,18 +95,15 @@ export type PanelStateSnapshot = {
   gates: PendingGateInfo[]
   frozenItems: FrozenLockInfo[]
   workspaceMatrix: WorkspaceMatrixRow[]
-  profiles: Profiles
-  audit: AuditEntryInfo[]
+  agentModels: AgentModelsState
   syncOrca?: SyncOrcaPreview | null
-  doctor?: DoctorReport | null
-  prunePreview?: PrunePreview | null
 }
 export type Scope = 'global' | 'workspace'
 type Target = { scope: Scope; workspaceKey?: string }
 
 declare module 'orca' {
   interface PluginRequests {
-    'triad.profiles.save': { input: { profiles: Profiles }; output: PanelStateSnapshot }
+    'triad.models.probe': { input: { workspace?: string; force?: boolean }; output: PanelStateSnapshot }
     'triad.action.run': {
       input: ActionRequest
       output: { snapshot: PanelStateSnapshot; output: Record<string, unknown>; message: string }

@@ -91,9 +91,18 @@ function hasKey(path: string, group: string, key: string) {
   return false
 }
 
+function modelProvider(model: string) {
+  if (!model.startsWith('[')) return /^([\w.-]+)\/.+/.exec(model)?.[1]
+  try {
+    const tuple: unknown = JSON.parse(model)
+    if (Array.isArray(tuple) && tuple.length === 2 && typeof tuple[0] === 'string' &&
+        /^[\w.-]+$/.test(tuple[0]) && typeof tuple[1] === 'string' && tuple[1].trim()) return tuple[0]
+  } catch { /* Malformed IDs use the configured route. */ }
+}
+
 export function checkDshPreflight(env = process.env, requestedModel?: string): Check {
   const home = env.DSH_HOME || join(homedir(),'.dsh')
-  const provider = /^([\w.-]+)\/.+/.exec(requestedModel?.trim() ?? '')?.[1] ||
+  const provider = modelProvider(requestedModel?.trim() ?? '') ||
     patchProvider(join(home,'profiles','acp','cordis.patch.yml')) || 'deepseek-official'
   const credentials = join(home,'.credentials.yaml')
   let missing

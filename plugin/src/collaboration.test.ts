@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import {
-  activeRoleAgents, applyCollaboratorToggle, applyRoleChange, deriveMode, formatPromptPolicyAddendum, formatStatusBar,
+  activeRoleAgents, applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, deriveMode, formatPromptPolicyAddendum, formatStatusBar,
   collaborators, eligible, normalizeProfile, normalizeStore, presetProfile, profileFromMode, resolveCollaboration,
   type CollaborationProfile
 } from './collaboration.ts'
@@ -173,4 +173,31 @@ test('only nonstandard enabled policies add a single line to orchestration promp
   assert.ok(line && !line.includes('\n'))
   assert.match(line, /required/)
   assert.equal(formatPromptPolicyAddendum(resolve(profileFromMode('off', custom))), null)
+})
+
+test('role selections stay normalized across presets and never affect mode or policy', () => {
+  for (const profile of [team, duo, { ...team, preset: 'custom' as const }]) {
+    const result = normalizeProfile({ ...profile, roleModels: {
+      dev: { model: ' model ', effort: ' high ' }, review: { effort: ' low ' },
+      leader: { model: 1, effort: '  ' }, research: { model: ' ', effort: false }, bogus: { model: 'x' }
+    } })
+    assert.deepEqual(result, { ...profile, roleModels: { dev: { model: 'model', effort: 'high' },
+      ...(profile === duo ? {} : { review: { effort: 'low' } }) } })
+    assert.equal(formatPromptPolicyAddendum(resolve(result)), null)
+    assert.deepEqual(formatStatusBar(resolve(result)), formatStatusBar(resolve(profile)))
+    assert.deepEqual(normalizeProfile({ ...profile, roleModels: { dev: {} } }), profile)
+  }
+  assert.equal(applyRoleModelChange(duo, 'review', { model: 'ignored' }), duo)
+})
+
+test('changing a role or removing an agent clears only the affected selections', () => {
+  const dev = applyRoleModelChange(team, 'dev', { model: ' code ', effort: ' high ' })
+  assert.deepEqual(dev, { ...team, roleModels: { dev: { model: 'code', effort: 'high' } } })
+  assert.deepEqual(applyRoleModelChange(dev, 'dev', { model: '  ' }), team)
+  const profile = applyRoleModelChange(applyRoleModelChange(dev, 'review', { model: 'judge' }), 'leader', { effort: 'low' })
+  assert.deepEqual(applyRoleChange(profile, 'dev', 'dsh').roleModels, { review: { model: 'judge' }, leader: { effort: 'low' } })
+  assert.deepEqual(applyCollaboratorToggle(profile, 'codex', false).roleModels, { leader: { effort: 'low' } })
+  assert.equal(applyRoleChange(profile, 'dev', 'codex'), profile)
+  assert.deepEqual(profile.roleModels?.dev, { model: 'code', effort: 'high' })
+  assert.equal(Object.hasOwn(team, 'roleModels'), false)
 })

@@ -1,6 +1,7 @@
+import { simulatedModels } from './models.ts'
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, isAbsolute, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import process from 'node:process'
 import { runtimePaths } from './runtime.ts'
 import type { ActionRequest } from './protocol'
@@ -16,7 +17,7 @@ export function shimEntry(text: string) {
   return sh?.[1].replaceAll("'\\''", "'")
 }
 
-function script(doctor: boolean) {
+function script() {
   const bin = join(runtimePaths().home, 'bin')
   const candidates: string[] = []
   for (const name of process.platform === 'win32' ? ['orca-wf.cmd', 'orca-wf'] : ['orca-wf', 'orca-wf.cmd']) {
@@ -26,16 +27,13 @@ function script(doctor: boolean) {
     if (entry && isAbsolute(entry)) candidates.push(entry)
   }
   candidates.push(join(import.meta.dirname, '..', '..', 'cli', 'bin', 'orca-wf.mjs'))
-  for (const entry of candidates) {
-    const path = doctor ? join(dirname(entry), '..', '..', 'scripts', 'doctor.mjs') : entry
-    if (existsSync(path)) return path
-  }
+  for (const entry of candidates) if (existsSync(entry)) return entry
   throw new Error('找不到 Triad CLI，请先运行仓库中的 scripts/bootstrap.mjs 安装命令。')
 }
 
 export function actionArgs(r: ActionRequest): string[] {
   switch (r.action) {
-    case 'doctor': return ['--json']
+    case 'probe-models': return ['models', ...(r.workspace ? ['--workspace', r.workspace] : []), '--json']
     case 'sync': return ['sync', ...(r.workspace ? ['--workspace', r.workspace] : []), '--json']
     case 'sync-orca': {
       if (!r.apply) return ['sync-orca', ...(r.bot ? ['--bot', r.bot] : []), '--json']
@@ -47,13 +45,11 @@ export function actionArgs(r: ActionRequest): string[] {
     case 'authorize-rework': return [r.action, r.taskId, '--gate', r.gateId, '--reason', r.reason, '--json']
     case 'unfreeze': return [r.action, r.taskId, '--reason', r.reason, '--json']
     case 'stop': return [r.action, r.taskId, ...(r.reason ? ['--reason', r.reason] : []), '--json']
-    case 'prune': return ['prune', ...(r.dryRun ? ['--dry-run'] : []),
-      ...(r.olderThan ? ['--older-than', r.olderThan] : []), '--json']
   }
 }
 
 export const runCli: Runner = request => new Promise((resolve, reject) => {
-  const path = script(request.action === 'doctor')
+  const path = script()
   execFile(process.execPath, [path, ...actionArgs(request)], {
     shell: false, timeout: 30000, maxBuffer: 2 * 1024 * 1024, env: process.env
   }, (error, stdout, stderr) => {
@@ -71,9 +67,7 @@ export const runCli: Runner = request => new Promise((resolve, reject) => {
 
 export const simulate: Runner = async request => {
   switch (request.action) {
-    case 'doctor': return { healthy: true, checks: [{ name: 'node', ok: true }] }
-    case 'prune': return { dryRun: request.dryRun, archivedTasks: 0, archivedGroups: 0,
-      archivedAudit: 0, prunedTaskIds: [], skippedNoTimestamp: 0, archivePath: 'state-archive.jsonl' }
+    case 'probe-models': return simulatedModels()
     case 'sync-orca': {
       const comparison = { current: 'codex', desired: 'codex', status: 'in_sync' }
       return { dryRun: !request.apply, globalDefaultAgent: { ...comparison, writable: false },

@@ -96,8 +96,9 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   const delegation = dev && mode === 'team' ? o.delegation || collaboration.delegation || 'auto' : 'forbidden'
   if (!['auto','required','forbidden'].includes(delegation)) throw new Error('Invalid delegation')
   const profile = config.profiles[dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research']
-  const model = o.model ?? profile?.model
-  const effort = o.effort ?? profile?.effort
+  const roleSel = collaboration.roleModels?.[assignment]
+  const model = o.model ?? roleSel?.model ?? profile?.model
+  const effort = o.effort ?? roleSel?.effort ?? profile?.effort
   const item = parent?.item ?? o.item
   if (item && !/^\d+$/.test(item)) throw new Error('Invalid --item')
   if (o['goal-file']) {

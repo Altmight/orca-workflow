@@ -8,19 +8,24 @@ Lead and scholar default to team. Ordinary workspaces start off.
 ## Triad Collaboration
 
 Open **Triad Collaboration** in the right sidebar for the native **Triad Control Center**
-(Triad 工作台). Its four tabs share a live workspace and branch header.
+(Triad 工作台). Its two tabs share a live workspace and branch header.
+The workbench remembers the last tab for each workspace.
 
-- **总览** shows active workers, pending review, verification output and recent
-  tasks. Enter a reason to approve a rework revision or unfreeze a task. Check
-  worker exit before unfreezing. Confirm before stopping a task. The research
-  sync button follows the current workspace filter.
-- **协作** edits profiles and shows overrides for workspaces, lead and scholar.
-  Drafts survive tab and workspace changes. Discard a draft to load external edits.
-- **模型与同步** saves Dev, Review, Research and DuoDev models and effort to
-  Orca Settings and the runtime mirror. Clear a field to inherit defaults.
-  Preview bot drift before confirming changes.
-- **诊断** runs doctor, lists the latest 25 audit events and previews archival
-  of completed task groups older than seven days. Confirm to archive.
+- **总览** shows workers, reviews, verification output and recent tasks.
+  **同步任务状态** reconciles research workers in the selected scope. Enter a
+  reason to approve rework or unfreeze a task. Check worker exit before
+  unfreezing. Stopping a task requires confirmation.
+- **协作** groups agent, model and supported effort choices in four role cards.
+  Drafts survive tab and workspace changes. Expand the workspace and bot table
+  for overrides or **同步领袖到 Orca Bot** for preview and confirmation.
+
+The worker probes Orca on activation and refreshes workspace-specific catalogs
+on focus changes. Use **重新探测模型** to retry or `orca-wf models --json` to
+inspect the catalog. Unavailable saved IDs stay visible. Changing an agent
+clears that role's choices. Changing a model clears an unsupported effort.
+**跟随默认** removes the corresponding override. Model choices preserve Team
+and Duo presets. Dispatch resolves each field from explicit flags, then
+`roleModels`, then legacy Settings. DSH accepts both slash and JSON pair IDs.
 
 The worker watches the runtime directory. Use refresh if watching is unavailable.
 Actions use the CLI checkout referenced by the bootstrap shim. Keep that checkout
@@ -53,7 +58,8 @@ The CLI reads role assignments for each dispatch, including review from
 `orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]` compares each bot's
 current agent with its Leader / Planner. Preview is read-only. Add `--apply`
 to update differing agents via `orca bot set`. Switching an agent clears the
-bot's previous model and options. Missing bots, disabled collaboration
+bot's previous model and options and applies any saved leader model and effort.
+Missing bots, disabled collaboration
 and unassigned leaders cause no bot changes. Saving a profile leaves bots unchanged. Change Orca's global and new-tab default agent in Settings. There is
 no public plugin or CLI write API for it.
 

@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { botName, isMode, resolveMode, type Bot } from '../../plugin/src/policy.ts'
 import { loadConfig, locked, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
 import { resolveRuntimeCollaboration, type RuntimeContext } from '../../plugin/src/collaboration.ts'
+import { probeModels } from './models.ts'
 import { syncOrca } from './sync-orca.ts'
 import { parse } from './arguments.ts'
 import { dispatch } from './dispatch.ts'
@@ -95,6 +96,7 @@ function summary(tasks: Task[], mode: string) {
 export function execute(argv: string[], call: Adapter = orca, timing: Timing = {}, hostCall = orcaCli) {
   const input = parse(argv)
   const {positionals:[command, arg, value], options:o, required} = input
+  if (command === 'models') return probeModels(o.agent, o.workspace, hostCall)
   const config = loadConfig()
   if (command === 'sync-orca') return syncOrca(config,{
     bot:o.bot as Bot | undefined, apply:!!o.apply,

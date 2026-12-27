@@ -1,5 +1,8 @@
+import { collaborators } from '../../plugin/src/collaboration.ts'
+
 export const help = [
   'orca-wf <command> [--json]',
+  '  models [--agent antigravity|codex|dsh] [--workspace path] [--json]',
   '  mode [show|set team|duo|off] [--workspace path|id] [--bot lead|scholar]',
   '  dispatch research --cwd abs --task id --goal text [--item n] [--worktree selector]',
   '  dispatch dev --cwd abs --task id --goal text --writable paths... [--delegation auto|required|forbidden]',
@@ -35,7 +38,7 @@ export function parse(args: string[]) {
   const writable: string[] = []
   const booleans = ['isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply']
   const expectations = ['expected-current','expected-desired']
-  const values = 'workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
+  const values = 'agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (!arg.startsWith('--')) { positionals.push(arg); continue }
@@ -58,6 +61,13 @@ export function parse(args: string[]) {
     return options[key]
   }
   if (positionals.length > (positionals[0] === 'mode' ? 3 : 2)) throw new Error('Unexpected argument')
+  if (options.agent && (positionals[0] !== 'models' || !collaborators.some(id => id === options.agent))) {
+    throw new Error('Expected models --agent antigravity|codex|dsh')
+  }
+  if (positionals[0] === 'models' && (positionals.length !== 1 || writable.length ||
+      Object.keys(options).some(key => !['workspace','agent','json'].includes(key)))) {
+    throw new Error('Expected models [--agent antigravity|codex|dsh] [--workspace path] [--json]')
+  }
   if (expectations.some(key => key in options) &&
       (positionals[0] !== 'sync-orca' || !options.apply || !options.bot || !expectations.every(key => key in options))) {
     throw new Error('--expected-current and --expected-desired require each other and sync-orca --apply --bot')

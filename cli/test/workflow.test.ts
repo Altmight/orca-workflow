@@ -2124,3 +2124,115 @@ test('Orca timeout leaves research active and sync returns a bounded summary',t 
   assert.match(errors[0],/worker-show failed.*timed out/)
   assert.equal(state().tasks.pending.status,'active')
 })
+
+const dshTuple = '["deepseek-account","deepseek-flash"]'
+
+test('models reads Orca envelopes, limits agents and validates opaque choices', t => {
+  const {adapter} = setup(t)
+  const host = (args: string[]) => {
+    assert.deepEqual(args, ['agent','models'])
+    return { ok:true, result: [
+      { agent:'antigravity', models:[{id:'neon',label:'Neon',isDefault:true}] },
+      { agent:'codex', modelsDifferByWorkspace:true, models:[
+        null, {id:' '}, {id:42}, {id:'astra',label:'Astra',description:'Example',isDefault:true,
+          defaultEffort:'high',efforts:[null,{value:1},{value:'high',label:'High',description:'details'},{value:'high'}]},
+        {id:'astra',label:'Duplicate'}
+      ] },
+      { agent:'dsh', models:[{id:dshTuple,label:'Flash'}] },
+      { agent:'unrelated', models:[{id:'other'}] }, null
+    ] }
+  }
+  const result = execute(['models','--json'],adapter,{},host) as any
+  assert.ok(Number.isFinite(Date.parse(result.fetchedAt)))
+  assert.deepEqual(Object.keys(result.agents), ['antigravity','codex','dsh'])
+  assert.deepEqual(result.agents.codex, { agent:'codex', modelsDifferByWorkspace:true, models:[
+    {id:'astra',label:'Astra',description:'Example',isDefault:true,defaultEffort:'high',efforts:[{value:'high',label:'High'}]}
+  ] })
+  assert.deepEqual(result.agents.dsh.models, [{id:dshTuple,label:'Flash',isDefault:false,efforts:[]}])
+  assert.equal(result.agents.antigravity.models[0].label,'Neon')
+  assert.throws(() => parse(['models','--agent','other']),/--agent/)
+  assert.throws(() => parse(['models','--apply']),/Expected models/)
+  assert.throws(() => parse(['dispatch','dev','--agent','codex']),/--agent/)
+})
+
+test('models retries unscoped after a failed worktree lookup and handles empty or partial catalogs', t => {
+  const {adapter,cwd} = setup(t)
+  const calls: string[][] = []
+  const host = (args: string[]) => {
+    calls.push(args)
+    if (args.includes('--worktree')) throw new Error('Not a worktree')
+    return {ok:true,result:{agent:'dsh',models:[{id:dshTuple,label:'Flash'}]}}
+  }
+  const result = execute(['models','--agent','dsh','--workspace',cwd,'--json'],adapter,{},host) as any
+  const base = ['agent','models','--agent','dsh']
+  assert.deepEqual(calls, [[...base,'--worktree','path:'+cwd],base])
+  assert.equal(result.agents.dsh.models[0].id,dshTuple)
+  assert.deepEqual(result.agents.codex.models,[])
+  const empty = execute(['models'],adapter,{},() => ({ok:true,result:[]})) as any
+  assert.deepEqual(empty.agents.antigravity.models,[])
+  const single = execute(['models','--agent','codex'],adapter,{},() => ({agent:'codex',models:[{id:'single'}]})) as any
+  assert.equal(single.agents.codex.models[0].label,'single')
+  assert.throws(() => execute(['models'],adapter,{},() => ({ok:false,error:'offline'})),/offline/)
+})
+
+test('dispatch uses per-role selections ahead of legacy defaults and below explicit flags', t => {
+  const f = setup(t)
+  f.mode('team')
+  updateConfig(config => {
+    config.profiles.dev = {model:'old-dev',effort:'low'}
+    config.profiles.review = {model:'legacy-judge',effort:'low'}
+    config.collaboration = {version:1,global:{...presetProfile('team'),roleModels:{
+      dev:{model:'astra',effort:'high'}, review:{effort:'medium'}, research:{model:dshTuple,effort:'max'}
+    }},workspaces:{}}
+  })
+  const verify = (task: Task, model: string, effort: string) => {
+    assert.deepEqual([task.model,task.effort],[model,effort])
+    const args = f.calls.filter(c => c[0] === 'worker-start').at(-1)!
+    assert.deepEqual([flag(args,'--model'),flag(args,'--effort')],[model,effort])
+  }
+  verify(f.dev(),'astra','high')
+  verify(f.sub('dev'),dshTuple,'max')
+  verify(f.start('research','read'),dshTuple,'max')
+  verify(f.start('research','override','--model','explicit','--effort','low'),'explicit','low')
+  verify(f.start('research','one','--effort','low'),dshTuple,'low')
+  writeFileSync(join(f.cwd,'src'),'changed')
+  verify(f.review(),'legacy-judge','medium')
+})
+
+test('DSH preflight recognizes tuple providers and falls back on malformed tuples', t => {
+  const {root} = setup(t)
+  const env = {DSH_HOME:join(root,'dsh')}
+  const check = (model: string) => checkDshPreflight(env,model)
+  assert.equal(check(' '+dshTuple+' ').resolved,'deepseek-account')
+  assert.equal(check(dshTuple).ok,false)
+  assert.equal(check('deepseek-account/flash').resolved,'deepseek-account')
+  for (const bad of ['[','["deepseek-account"]','["deepseek-account"," "]','["x/y","z"]',
+    '["deepseek-account",0]','["deepseek-account","a","b"]']) {
+    assert.equal(check(bad).resolved,'deepseek-official')
+  }
+  mkdirSync(env.DSH_HOME)
+  writeFileSync(join(env.DSH_HOME,'.credentials.yaml'),'records:\n  deepseek-account-platform/default: {}\n')
+  assert.equal(check(dshTuple).ok,true)
+})
+
+test('guarded sync-orca forwards only explicit leader options for a drifting bot', t => {
+  const {adapter} = setup(t)
+  const calls:string[][] = []
+  const host = (args:string[]) => {
+    calls.push(args)
+    if (args[0] === 'agent') return {agents:[{id:'codex'}]}
+    if (args[1] === 'list') return {bots:[{name:'lead',agent:'antigravity'}]}
+    return {bot:{name:'lead',agent:'codex'}}
+  }
+  for (const leader of [{model:'astra',effort:'high'},{model:'fast'},{effort:'low'},{}]) {
+    updateConfig(config => {
+      config.collaboration = {version:1,global:presetProfile('team'),workspaces:{
+        'bot:lead':{...custom,roleModels:{leader,dev:{model:'unrelated'}}}
+      }}
+    })
+    execute(['sync-orca','--bot','lead','--apply','--expected-current','antigravity','--expected-desired','codex'],
+      adapter,{},host)
+    assert.deepEqual(calls.at(-1),['bot','set','--bot','lead','--agent','codex',
+      ...(leader.model ? ['--model',leader.model] : []),...(leader.effort ? ['--effort',leader.effort] : [])])
+  }
+})

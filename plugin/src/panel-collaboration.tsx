@@ -1,13 +1,14 @@
 import {
-  atom, read, set, update, plugin, Box, Button, Card, Checkbox, Collapsible, EmptyState, Grid,
+  atom, read, set, update, plugin, Badge, Box, Button, Callout, Card, Checkbox, Collapsible, EmptyState, KeyValue,
   RadioGroup, Row, Select, Stack, Switch, Tab, Table, Tabs, Text
 } from 'orca'
 import {
-  applyCollaboratorToggle, applyRoleChange, collaborators, eligible, names, presetProfile,
-  type CollaborationProfile, type DelegationPolicy, type RoleAgent
+  applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, retainAssignedModels, collaborators, eligible, names, presetProfile,
+  type CollaborationProfile, type DelegationPolicy, type Role, type RoleAgent
 } from './collaboration'
-import type { PanelStateSnapshot, Scope } from './protocol'
-import { clearNotice, saving, submit } from './panel-state'
+import type { PanelStateSnapshot, Scope, SyncOrcaPreview, AgentModelsState } from './protocol'
+import { driftChanges } from './workbench'
+import { clearNotice, confirmingSync, runAction, saving, submit, receive, error } from './panel-state'
 
 type Draft = { base: CollaborationProfile; profile: CollaborationProfile }
 const scope = atom<Scope>('scope', 'workspace')
@@ -28,7 +29,68 @@ const descriptions = {
   codex: '代码实现、独立审阅或规划协作',
   dsh: '只读源码调研 / 轻量开发（亦可担任领袖或独立审阅）'
 }
-const roleLabels = { leader: '领袖 / 计划者 (Leader / Planner)', dev: '开发协作者 (Dev)', review: '独立审阅协作者 (Review)', research: '只读调研协作者 (Research)' }
+const roleLabels = { leader: '领袖 / 计划者', dev: '开发', review: '独立审阅', research: '只读调研' }
+
+async function reprobe() {
+  try {
+    receive(await plugin.request('triad.models.probe', { force: true }, { timeoutMs: 65000 }))
+  } catch (reason) { set(error, String(reason)) }
+}
+
+function probeHeader({ status, agents, error }: AgentModelsState) {
+  const catalogs = Object.values(agents)
+  const count = catalogs.reduce((n, row) => n + row.models.length, 0)
+  return <Stack gap="xs">
+    <Row justify="between" align="center" wrap>
+      <Text weight="semibold">角色分工与模型</Text>
+      <Button size="sm" variant="ghost" disabled={status === 'loading'} onPress={reprobe}>重新探测模型</Button>
+    </Row>
+    <Text muted size="sm">{status === 'loading' ? '正在探测可用模型...' :
+      error ? '探测失败 · ' + error : '已探测 ' + count + ' 个模型'}</Text>
+    {catalogs.map(row => row.error && <Text key={row.agent} muted size="sm">{names[row.agent] + ' · ' + row.error}</Text>)}
+  </Stack>
+}
+
+function roleCard(role: Role, profile: CollaborationProfile, catalog: AgentModelsState,
+  edit: (next: CollaborationProfile) => void) {
+  const title = roleLabels[role]
+  const agent = profile.roles[role]
+  const models = agent === 'none' ? [] : catalog.agents[agent]?.models ?? []
+  const saved = profile.roleModels?.[role]
+  const defaultModel = models.find(m => m.isDefault)
+  const selected = (value?: string) => value ? models.find(m => m.id === value) : defaultModel
+  const efforts = selected(saved?.model)?.efforts ?? []
+  // Orca rejects empty Select IDs. Keep the UI-only ID distinct from opaque saved values.
+  let inherit = '__inherit__'
+  while (models.some(m => m.id === inherit) || efforts.some(e => e.value === inherit) ||
+      saved?.model === inherit || saved?.effort === inherit) inherit += '_'
+  const options = [
+    { value: inherit, label: defaultModel ? '跟随默认 (' + defaultModel.label + ')' : '跟随默认' },
+    ...models.map(m => ({ value: m.id, label: m.label + (m.isDefault ? ' · 默认' : '') }))
+  ]
+  if (saved?.model && !selected(saved.model)) options.push({ value: saved.model, label: saved.model + ' (已保存)' })
+  const effortOptions = [{ value: inherit, label: '跟随默认' }, ...efforts]
+  if (saved?.effort && !efforts.some(e => e.value === saved.effort)) {
+    effortOptions.push({ value: saved.effort, label: saved.effort + ' (已保存)' })
+  }
+  const busy = read(saving)
+  return <Box key={role} border padding="sm" radius="md" gap="xs">
+    <Select label={title} value={agent} disabled={busy}
+      options={[...eligible[role].map(value => ({ value, label: labels[value] })), { value: 'none', label: '无' }]}
+      onChange={value => edit(applyRoleChange(profile, role, value as RoleAgent))} />
+    {agent !== 'none' && <Select label={title + ' · 模型'} value={saved?.model ?? inherit} options={options}
+      disabled={busy} onChange={value => {
+        const model = value === inherit ? undefined : value
+        const effort = selected(model)?.efforts.find(e => e.value === saved?.effort)?.value
+        edit(applyRoleModelChange(profile, role, { model, effort }))
+      }} />}
+    {efforts.length > 0 && <Select label={title + ' · 思考深度'} value={saved?.effort ?? inherit}
+      options={effortOptions} disabled={busy}
+      onChange={value => edit(applyRoleModelChange(profile, role, {
+        model: saved?.model, effort: value === inherit ? undefined : value
+      }))} />}
+  </Box>
+}
 
 function form(snapshot: PanelStateSnapshot, target: Scope) {
   const local = target === 'workspace'
@@ -75,19 +137,15 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
           { value: 'duo', label: '双代理轻协作 (AGY + DSH)' },
           { value: 'custom', label: '自定义协作者分工' }
         ]} onChange={value => edit(value === 'team' || value === 'duo'
-          ? presetProfile(value) : { ...profile, preset: 'custom' })} />
+          ? retainAssignedModels(profile, presetProfile(value)) : { ...profile, preset: 'custom' })} />
         <Stack gap="sm">
           <Text weight="semibold">选择参与协作者</Text>
           {collaborators.map(id => <Checkbox key={id} label={id === 'dsh' ? 'DSH (DeepSeek Harness)' : labels[id]}
             description={descriptions[id]} checked={profile.collaborators.includes(id)} disabled={busy}
             onChange={checked => edit(applyCollaboratorToggle(profile, id, checked))} />)}
         </Stack>
-        <Grid columns={2} gap="sm">
-          {(['leader', 'dev', 'review', 'research'] as const).map(role =>
-            <Box key={role} border padding="sm" radius="md"><Select label={roleLabels[role]} value={profile.roles[role]} disabled={busy}
-              options={[...eligible[role].map(value => ({ value, label: labels[value] })), { value: 'none', label: '无' }]}
-              onChange={value => edit(applyRoleChange(profile, role, value as RoleAgent))} /></Box>)}
-        </Grid>
+        {probeHeader(snapshot.agentModels)}
+        {(['leader', 'dev', 'review', 'research'] as const).map(role => roleCard(role, profile, snapshot.agentModels, edit))}
         <Select label="调研委派策略 (Delegation)" value={profile.delegation} disabled={busy} options={[
           { value: 'auto', label: '自动 (auto)' }, { value: 'required', label: '必须 (required)' },
           { value: 'forbidden', label: '禁止 (forbidden)' }
@@ -116,7 +174,7 @@ export function collaboration(snapshot: PanelStateSnapshot) {
       <Tab value="global" label="全局默认" disabled={read(saving)}>{target === 'global' && form(snapshot, target)}</Tab>
     </Tabs>
     <Text muted size="sm">保存后，状态栏、TRIAD_WF_* 钩子与 CLI 共用 runtime-config.json。</Text>
-    <Collapsible title="工作区与 Bot 覆盖" defaultOpen>
+    <Collapsible title="多工作区与 Bot 覆盖总表" defaultOpen={false}>
       <Table label="工作区与 Bot 覆盖" columns={[
         { key: 'name', label: '目标' }, { key: 'mode', label: '模式 / 预设' }, { key: 'roles', label: '分工', minWidth: 'md' }
       ]} rows={snapshot.workspaceMatrix.map(r => ({ key: r.key, cells: {
@@ -124,5 +182,52 @@ export function collaboration(snapshot: PanelStateSnapshot) {
         mode: r.mode.toUpperCase() + ' / ' + r.preset, roles: r.rolesSummary
       } }))} />
     </Collapsible>
+    {botSync(snapshot)}
   </Stack>
+}
+
+function comparison(label: string, row: SyncOrcaPreview['globalDefaultAgent'] | SyncOrcaPreview['bots'][number]) {
+  const ok = row.status === 'in_sync' || row.status === 'synced'
+  return <Box key={label} border radius="md" padding="sm" gap="xs">
+    <Row justify="between" wrap>
+      <Text weight="semibold">{label}</Text>
+      <Badge tone={ok ? 'success' : row.status === 'skipped' ? 'neutral' : 'warning'}>{row.status}</Badge>
+    </Row>
+    <KeyValue items={[
+      { label: row.status === 'synced' ? '切换前' : '当前', value: row.current ?? '—' },
+      { label: '目标', value: row.desired ?? '—' }
+    ]} />
+  </Box>
+}
+
+function botSync(s: PanelStateSnapshot) {
+  const report = s.syncOrca
+  const expectedChanges = report && driftChanges(report)
+  const confirm = read(confirmingSync)
+  const busy = read(saving)
+  return <Collapsible title="同步领袖到 Orca Bot" defaultOpen={false}>
+    <Stack gap="sm">
+      <Text size="sm" muted>检查 lead 与 scholar 是否使用各自的领袖代理。全局及新标签默认代理只读，请在 Orca 设置中修改。</Text>
+      <Button disabled={busy} onPress={() => {
+        set(confirmingSync, false)
+        return runAction({ action: 'sync-orca' })
+      }}>检查同步状态</Button>
+      {report?.bots.map(row => comparison(row.bot, row))}
+      {report && comparison('全局默认代理 · 只读', report.globalDefaultAgent)}
+      {expectedChanges && <Callout tone="warning">
+        <Stack gap="sm">
+          <Text>切换代理会清除原有模型与选项，并应用已保存的领袖模型与思考深度。</Text>
+          {expectedChanges.map(({ bot, current, desired }) =>
+            <Text key={bot}>{bot + ': ' + current + ' -> ' + desired}</Text>)}
+          <Row wrap>
+            <Button disabled={busy} tone="warning" onPress={() => {
+              set(confirmingSync, !confirm)
+              if (confirm) return runAction({ action: 'sync-orca', apply: true, expectedChanges })
+            }}>{confirm ? '确认应用同步' : '应用同步到 Orca Bot'}</Button>
+            {confirm && <Button onPress={() => set(confirmingSync, false)}>取消</Button>}
+          </Row>
+        </Stack>
+      </Callout>}
+    </Stack>
+  </Collapsible>
 }

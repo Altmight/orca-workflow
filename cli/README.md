@@ -63,6 +63,15 @@ Assigning a reviewer enables team mode. Team and Duo defaults stay unchanged.
 and review for `advance`. An unassigned role blocks that dispatch.
 Team dev inherits research delegation unless you pass `--delegation`.
 
+The sidebar has two tabs. **总览** includes **同步任务状态** for research tasks.
+**协作** probes Orca automatically for all four role cards. To inspect the catalog,
+run `orca-wf models --json`. Add `--agent antigravity|codex|dsh` or `--workspace path`
+to narrow the probe. A failed workspace lookup retries without the worktree.
+Dispatch resolves model and effort independently from `--model` and `--effort`,
+then `roleModels[role]` in the effective profile, then legacy Settings (including
+DuoDev). Sub-research uses the research selection. DSH preflight reads the provider
+from `provider/model` or a JSON ID such as `["deepseek-account","deepseek-flash"]`.
+
 ```sh
 orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]
 ```
@@ -76,7 +85,8 @@ both bots. JSON includes CLI dispatch, plugin hooks, bot comparisons and the
 global default. The first two describe the shared configuration path. They
 do not probe plugin activation. Only `--apply` calls `orca bot set` for drift
 from the effective Leader / Planner. Switching agents clears the bot's old model
-and options for future chats and automations. Missing bots, disabled collaboration and
+and options. The same write includes any explicit `roleModels.leader` fields. A model-only
+change does not trigger a bot write. Missing bots, disabled collaboration and
 unassigned leaders are left alone. Install the target agent before applying.
 Orca exposes no public plugin or CLI write API for the global and new-tab
 default agent. Change it in Orca Settings.

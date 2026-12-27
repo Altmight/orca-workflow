@@ -2,7 +2,7 @@ import { atom, read, set, update, plugin } from 'orca'
 import type { ActionRequest, PanelStateSnapshot } from './protocol'
 
 export const state = atom<PanelStateSnapshot | null>('snapshot', null)
-export const tab = atom('workbenchTab', 'overview')
+export const tab = atom('workbenchTab', 'overview', { persist: 'workspace' })
 export const saving = atom('saving', false)
 export const error = atom('error', '')
 export const success = atom('success', '')

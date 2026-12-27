@@ -6,9 +6,10 @@ import {
   resolveRuntimeCollaboration, type CollaborationProfile, type CollaborationStore, type Mode
 } from './collaboration.ts'
 import { watch } from 'node:fs'
-import { buildWorkbenchData, driftChanges, normalizeProfiles, profileKeys, profileNames, validateActionRequest, type WorkspaceList } from './workbench.ts'
+import { buildWorkbenchData, driftChanges, validateActionRequest, type WorkspaceList } from './workbench.ts'
+import { readAgentModels, simulatedModels } from './models.ts'
 import { runCli, simulate, type Runner } from './actions.ts'
-import type { ActionRequest, PanelStateSnapshot, Scope, Profiles, SyncOrcaPreview, DoctorReport, PrunePreview } from './protocol'
+import type { ActionRequest, PanelStateSnapshot, Scope, AgentModelsState, SyncOrcaPreview } from './protocol'
 
 type Context = PluginEvents['workspace.changed']['context']
 type Target = { id: string; bot?: Bot }
@@ -67,8 +68,12 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   const readState = () => memory ? storage.get('__triadCheckState') : readJson(runtimePaths().state, {})
   let workspaceList: WorkspaceList = []
   let syncOrca: SyncOrcaPreview | null = null
-  let doctor: DoctorReport | null = null
-  let prunePreview: PrunePreview | null = null
+  let agentModels: AgentModelsState = memory
+    ? { status: 'ready', ...readAgentModels(simulatedModels()) } : { status: 'idle', agents: {} }
+  let focusedPath: string | undefined
+  let requestedPath: string | undefined
+  let probing: Promise<void> | undefined
+  let disposed = false
   let active: Target = { id: '' }
   let focused: Context = null
   const terminals = new Map<string, Target>()
@@ -290,8 +295,7 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     const { runtimeCounts, ...data } = buildWorkbenchData(await readState(), config, focusedWorkspace, workspaceList)
     const { agents } = await host.call('agents.list').catch(() => ({ agents: [] }))
     return {
-      focusedWorkspace, effective, ...data, syncOrca, doctor, prunePreview,
-      profiles: normalizeProfiles(config.profiles),
+      focusedWorkspace, effective, ...data, syncOrca, agentModels,
       global: config.collaboration?.global ?? profileFromMode(config.defaultWorkspaceMode),
       workspaceOverride: effective.hasWorkspaceOverride ? effective.profile : null,
       runtime: { activeAgents: agents.filter(agent => agent.state !== 'done').length, ...runtimeCounts }
@@ -351,6 +355,7 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     }
     const path = id.split('::').at(-1) ?? id
     if (botName(path) && /[\\/]bots[\\/]/i.test(path)) pendingPaths.set(id, workspaceKey(path))
+    const switched = active.id !== id
     focused = context
     active = { id, bot: botName(id) ?? botName(context?.displayName) ?? botName(keyFor(loadConfig(), id)) }
     for (const terminal of context?.terminals ?? []) terminals.set(terminal.id, active)
@@ -360,6 +365,11 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
         if (!busyLock(error)) throw error
         orca.log('Workspace paths will sync on the next write. ' + String(error))
       }
+    }
+    const target = loadConfig().workspacePaths[id] ?? (id || undefined)
+    if (switched || target !== focusedPath || agentModels.status === 'idle') {
+      focusedPath = target
+      void probe()
     }
     await refresh()
   }
@@ -392,39 +402,49 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     return refresh()
   }
 
-  let savingProfiles = false
-  async function saveProfiles(input: Profiles) {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid profiles')
-    const profiles = normalizeProfiles(input)
-    // Acquire the runtime lock before changing any Settings. A busy file leaves both copies intact.
-    const before = memory ? {} : await settings.get()
-    let previous: Profiles
-    await writeConfig(config => {
-      previous = config.profiles
-      config.profiles = profiles
-    })
-    if (!memory) {
-      const written: string[] = []
-      savingProfiles = true
+  // Keep host I/O outside the serialized config queue. While one probe runs,
+  // coalesce all workspace changes into a single latest target.
+  async function probeLoop() {
+    while (!disposed) {
+      const workspace = requestedPath
+      let next: AgentModelsState
       try {
-        for (const key of profileKeys) {
-          for (const field of ['model', 'effort'] as const) {
-            const name = field + profileNames[key]
-            const value = profiles[key][field] ?? ''
-            if (before[name] === value) continue
-            await settings.set(name, value)
-            written.push(name)
-          }
-        }
+        const result = await execute({ action: 'probe-models', ...(workspace && { workspace }) })
+        next = { status: 'ready', ...readAgentModels(result) }
       } catch (error) {
-        for (const name of written.reverse()) {
-          await settings.set(name, before[name] ?? '').catch(reason => orca.log(String(reason)))
-        }
-        await writeConfig(config => { config.profiles = previous })
-        throw error
-      } finally { savingProfiles = false }
+        next = { ...agentModels, status: 'error', error: String(error).slice(0, 240) }
+      }
+      if (disposed) return
+      if (workspace !== requestedPath) continue
+      agentModels = next
+      probing = undefined
+      void enqueue(() => refresh()).catch(error => orca.log(String(error)))
+      return
     }
-    return refresh()
+  }
+
+  function probe(workspace = focusedPath, force = false) {
+    const changed = requestedPath !== workspace
+    const scoped = Object.values(agentModels.agents).some(row => row.modelsDifferByWorkspace)
+    if (!force && agentModels.status === 'ready' && (!changed || !scoped)) return
+    requestedPath = workspace
+    if (memory) {
+      agentModels = { status: 'ready', ...readAgentModels(simulatedModels()) }
+      return
+    }
+    agentModels = { status: 'loading', agents: changed && scoped ? {} : agentModels.agents }
+    probing ??= Promise.resolve().then(probeLoop)
+    return probing
+  }
+
+  async function manualProbe({ workspace, force = false }: { workspace?: string; force?: boolean } = {}) {
+    if (typeof force !== 'boolean') throw new Error('Invalid force')
+    if (workspace !== undefined) validateActionRequest({ action: 'probe-models', workspace })
+    const previous = probing
+    const result = probe(workspace?.trim(), force)
+    if (result && result !== previous) void enqueue(() => refresh()).catch(error => orca.log(String(error)))
+    await result
+    return enqueue(() => refresh(!!memory && force))
   }
 
   async function readSyncReport(request: Extract<ActionRequest, { action: 'sync-orca' }>) {
@@ -490,35 +510,31 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       await refresh()
       throw new Error('部分调研任务同步失败 · ' + output.errors.slice(0, 3).join(' / '))
     }
-    if (request.action === 'doctor') {
-      if (!Array.isArray(output.checks)) throw new Error('Invalid doctor report')
-      doctor = output as DoctorReport
-    }
-    if (request.action === 'prune') {
-      if (!Array.isArray(output.prunedTaskIds)) throw new Error('Invalid prune report')
-      prunePreview = request.dryRun ? output as PrunePreview : null
-    }
     const message = typeof output.text === 'string' ? output.text : request.action + ' 已完成'
     return { snapshot: await refresh(), output, message }
   }
 
   await mirror()
   await focus(await host.call('workspace.readContext').catch(() => null))
-  if (!memory) stopWatching = watchRuntime(file => {
+  const stop = memory ? undefined : watchRuntime(file => {
     // Invalidate every event, even when changes to both files share one debounce window.
     void enqueue(async () => {
       if (!file || file === 'runtime-config.json') syncOrca = null
-      if (!file || file === 'state.json') prunePreview = null
     })
   }, () => enqueue(() => refresh(true)), message => orca.log(message))
+  stopWatching = () => { disposed = true; stop?.() }
   orca.events.on('workspace.changed', ({ context }) => enqueue(() => focus(context)))
   settings.onDidChange(({ key }) => {
-    if (savingProfiles && /^(model|effort)/.test(key)) return
     void enqueue(async () => { await mirror(key); await refresh() }).catch(error => orca.log(String(error)))
   })
+  panels.handle('triad.models.probe', manualProbe)
+  panels.handle('triad.action.run', async input => {
+    if (input?.action !== 'probe-models') return enqueue(() => runAction(input))
+    validateActionRequest(input)
+    const snapshot = await manualProbe({ workspace: input.workspace, force: true })
+    return { snapshot, output: snapshot.agentModels, message: snapshot.agentModels.error ?? '已探测模型' }
+  })
   // A manual refresh can also discover CLI changes to legacy modes.
-  panels.handle('triad.profiles.save', ({ profiles }) => enqueue(() => saveProfiles(profiles)))
-  panels.handle('triad.action.run', input => enqueue(() => runAction(input)))
   panels.handle('triad.state.get', () => enqueue(() => refresh(false)))
   panels.handle('triad.config.save', ({ scope, workspaceKey, profile }) => {
     if (!profile || typeof profile.enabled !== 'boolean') throw new Error('Invalid collaboration profile')

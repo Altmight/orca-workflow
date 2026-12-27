@@ -111,7 +111,7 @@ export function overview(s: PanelStateSnapshot) {
     </Box>
     <Toolbar label="任务操作">
       <Button disabled={read(saving)} onPress={() => runAction(local ? { action: 'sync', workspace } : { action: 'sync' })}>
-        同步调研
+        同步任务状态
       </Button>
       <Button disabled={!workspace} onPress={() => set(all, local)}>{local ? '查看全部任务' : '仅当前工作区'}</Button>
     </Toolbar>

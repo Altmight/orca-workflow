@@ -22,10 +22,15 @@ prompt rules still require appropriate host permissions and sandboxing.
 ## Collaboration profiles
 
 Open **Triad Collaboration** in the right sidebar for the native **Triad Control Center** (Triad 工作台).
-**总览** shows live tasks, verification, human gates and frozen locks. Use **协作**
-to save global defaults or focused workspace overrides. **模型与同步** edits models
-and effort and previews bot changes. **诊断** shows health checks, audit history
-and an archive preview.
+Its two tabs share the focused workspace. **总览** shows live tasks, verification,
+human gates and frozen locks. **同步任务状态** reconciles research workers.
+In **协作**, save global or workspace role assignments, choose each role's model
+and effort from Orca's live catalog, and expand **同步领袖到 Orca Bot** to preview changes.
+
+`orca-wf models --json` lists the available models. Dispatch uses explicit flags,
+then saved `roleModels`, then legacy Settings for each field. DSH preflight accepts
+both `provider/model` and Orca's JSON pair IDs.
+
 The status bar and launch and prompt hooks reflect the saved profile. The CLI reads
 `~/.orca-workflow/runtime-config.json` when selecting each worker.
 
@@ -42,7 +47,8 @@ the agents holding roles. Moving research from DSH to Codex in Team leaves
 
 `orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]` previews each bot's
 agent against its Leader / Planner. Only `--apply` updates differing bots via
-`orca bot set`. Switching a bot's agent clears its previous model and options.
+`orca bot set`. Switching a bot's agent clears its previous options
+and applies any explicit leader model and effort.
 Set the global and new-tab default agent in Orca Settings.
 Orca provides no public plugin or CLI write API for that preference.
 

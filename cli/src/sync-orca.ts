@@ -1,4 +1,4 @@
-import { normalizeStore, resolveRuntimeCollaboration, type CollaborationProfile } from '../../plugin/src/collaboration.ts'
+import { normalizeStore, resolveRuntimeCollaboration, type CollaborationProfile, type RoleModelSelection } from '../../plugin/src/collaboration.ts'
 import { resolveMode, type Bot, type RuntimeConfig } from '../../plugin/src/policy.ts'
 import { checkBotChain, collectBotIdentities, exactToken, getOuterEnvelope, hostResult, hostRows, orcaCli } from './orca-adapter.ts'
 
@@ -21,8 +21,11 @@ function listedAgent(rows: ReturnType<typeof hostRows>, bot: Bot, failure?: Erro
   return row.agent
 }
 
-function setBotAgent(runCli: typeof orcaCli, bot: Bot, desired: string) {
-  const report = runCli(['bot','set','--bot',bot,'--agent',desired])
+function setBotAgent(runCli: typeof orcaCli, bot: Bot, desired: string, selection?: RoleModelSelection) {
+  const args = ['bot','set','--bot',bot,'--agent',desired]
+  if (selection?.model) args.push('--model', selection.model)
+  if (selection?.effort) args.push('--effort', selection.effort)
+  const report = runCli(args)
   const result = hostResult(report)
   const failure = new Error('Orca did not confirm bot update for ' + bot)
   for (const layer of new Set([getOuterEnvelope(report) ?? report,result])) {
@@ -50,10 +53,12 @@ export function syncOrca(config: RuntimeConfig, options: SyncOptions, runCli = o
   const checkedAgents = guarded ? installedAgents() : undefined
   const live = hostRows(runCli(['bot','list']), 'bots',targets)
   const installed = checkedAgents ?? installedAgents()
+  const selections = new Map<Bot, RoleModelSelection>()
   const bots = targets.map(bot => {
     const { profile, source } = resolveRuntimeCollaboration(config, {
       bot, workspace: bot, mode: resolveMode(config,bot,bot)
     })
+    if (profile.roleModels?.leader) selections.set(bot, profile.roleModels.leader)
     const desired = desiredLeader(profile)
     const current = listedAgent(live,bot)
     const status = !desired ? 'skipped' : !current ? 'missing' : current === desired ? 'in_sync' : 'drift'
@@ -72,7 +77,7 @@ export function syncOrca(config: RuntimeConfig, options: SyncOptions, runCli = o
       if (!installed.some(agent => agent.id === desired)) throw new Error('Orca agent not installed: ' + desired)
     }
     for (const change of changes) {
-      setBotAgent(runCli, change.bot, change.desired!)
+      setBotAgent(runCli, change.bot, change.desired!, selections.get(change.bot))
       change.status = 'synced'
       change.applied = true
     }

@@ -6,11 +6,14 @@ export type RoleAgent = CollaboratorId | 'none'
 export type CollaborationPreset = 'team' | 'duo' | 'custom'
 export type DelegationPolicy = 'auto' | 'required' | 'forbidden'
 export type Mode = 'team' | 'duo' | 'off'
+export type RoleModelSelection = { model?: string; effort?: string }
+export type RoleModels = Partial<Record<Role, RoleModelSelection>>
 export type CollaborationProfile = {
   enabled: boolean
   preset: CollaborationPreset
   collaborators: CollaboratorId[]
   roles: { leader: RoleAgent; dev: RoleAgent; review: RoleAgent; research: RoleAgent }
+  roleModels?: RoleModels
   delegation: DelegationPolicy
 }
 export type CollaborationStore = {
@@ -27,7 +30,7 @@ export type ResolvedCollaboration = {
   hasWorkspaceOverride: boolean
 }
 
-type Role = keyof CollaborationProfile['roles']
+export type Role = keyof CollaborationProfile['roles']
 export const names = { antigravity: 'AGY', codex: 'Codex', dsh: 'DSH', none: 'None' } as const
 export const eligible: Record<Role, CollaboratorId[]> = {
   leader: ['antigravity', 'codex', 'dsh'],
@@ -55,12 +58,47 @@ function record(input: unknown): Record<string, unknown> {
   return input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {}
 }
 
+export function normalizeRoleModels(input: unknown, roles: CollaborationProfile['roles']): RoleModels | undefined {
+  const data = record(input)
+  const selections: RoleModels = {}
+  for (const role of Object.keys(eligible) as Role[]) {
+    if (roles[role] === 'none') continue
+    const { model, effort } = record(data[role])
+    const selection: RoleModelSelection = {}
+    if (typeof model === 'string' && model.trim()) selection.model = model.trim()
+    if (typeof effort === 'string' && effort.trim()) selection.effort = effort.trim()
+    if (selection.model || selection.effort) selections[role] = selection
+  }
+  return Object.keys(selections).length ? selections : undefined
+}
+
+function withModels(profile: CollaborationProfile, input: unknown) {
+  const next = { ...profile }
+  const models = normalizeRoleModels(input, next.roles)
+  if (models) next.roleModels = models
+  else delete next.roleModels
+  return next
+}
+
+export function applyRoleModelChange(profile: CollaborationProfile, role: Role, selection: RoleModelSelection) {
+  if (profile.roles[role] === 'none') return profile
+  return withModels(profile, { ...profile.roleModels, [role]: selection })
+}
+
+export function retainAssignedModels(previous: CollaborationProfile, next: CollaborationProfile) {
+  const selections = { ...previous.roleModels }
+  for (const role of Object.keys(eligible) as Role[]) {
+    if (previous.roles[role] !== next.roles[role]) delete selections[role]
+  }
+  return withModels(next, selections)
+}
+
 export function normalizeProfile(input: unknown, fallback = presetProfile('team')): CollaborationProfile {
   const data = record(input)
   const enabled = typeof data.enabled === 'boolean' ? data.enabled : fallback.enabled
   const preset = data.preset === 'team' || data.preset === 'duo' || data.preset === 'custom'
     ? data.preset : fallback.preset
-  if (preset !== 'custom') return presetProfile(preset, enabled)
+  if (preset !== 'custom') return withModels(presetProfile(preset, enabled), data.roleModels)
 
   const selected = Array.isArray(data.collaborators) ? data.collaborators : fallback.collaborators
   const roles = record(data.roles)
@@ -76,12 +114,12 @@ export function normalizeProfile(input: unknown, fallback = presetProfile('team'
     return options.find(id => id === value) ?? options[0] ?? 'none'
   }
   const { delegation } = data
-  return {
+  return withModels({
     enabled, preset, collaborators: roster,
     roles: { leader: assign('leader'), dev: assign('dev'), review: assign('review'), research: assign('research') },
     delegation: delegation === 'auto' || delegation === 'required' || delegation === 'forbidden'
       ? delegation : fallback.delegation
-  }
+  }, data.roleModels)
 }
 
 export function normalizeStore(input: unknown, defaultMode: Mode = 'off'): CollaborationStore {
@@ -111,10 +149,10 @@ export function applyCollaboratorToggle(profile: CollaborationProfile, id: Colla
       if (roles[role] === 'none' && eligible[role].includes(id)) roles[role] = id
     }
   }
-  return normalizeProfile({
+  return retainAssignedModels(profile, normalizeProfile({
     ...profile, preset: 'custom', roles,
     collaborators: included ? [...profile.collaborators, id] : profile.collaborators.filter(item => item !== id)
-  })
+  }))
 }
 
 export function activeRoleAgents(profile: CollaborationProfile): CollaboratorId[] {
@@ -125,7 +163,7 @@ export function activeRoleAgents(profile: CollaborationProfile): CollaboratorId[
 export function applyRoleChange(profile: CollaborationProfile, role: Role, agent: RoleAgent) {
   if (profile.roles[role] === agent || (agent !== 'none' && !eligible[role].includes(agent))) return profile
   const next = { ...profile, roles: { ...profile.roles, [role]: agent } }
-  return normalizeProfile({ ...next, preset: 'custom', collaborators: activeRoleAgents(next) })
+  return retainAssignedModels(profile, normalizeProfile({ ...next, preset: 'custom', collaborators: activeRoleAgents(next) }))
 }
 
 export function resolveCollaboration(params: {

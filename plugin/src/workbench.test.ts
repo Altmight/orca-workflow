@@ -1,14 +1,14 @@
 import { assert, test } from 'orca/testing'
 import { applyRoleChange, presetProfile } from './collaboration.ts'
 import { fromSettings } from './policy.ts'
-import { buildWorkbenchData, formatRoleChain, normalizeProfiles, pathsOverlap, validateActionRequest } from './workbench.ts'
+import { buildWorkbenchData, formatRoleChain, pathsOverlap, validateActionRequest } from './workbench.ts'
 
 const team = presetProfile('team')
 const duo = presetProfile('duo')
 const focus = { key: '/work', workspaceId: 'w', displayName: 'Current' }
 const at = '2026-11-01T00:00:00Z'
 
-test('links review rows, de-duplicates physical freezes and keeps recent audit newest first', () => {
+test('links review rows, de-duplicates physical freezes and finds freeze reasons behind newer events', () => {
   const data = buildWorkbenchData({
     tasks: {
       done: { status: 'accepted', updatedAt: '2026-11-20' },
@@ -33,9 +33,6 @@ test('links review rows, de-duplicates physical freezes and keeps recent audit n
   assert.deepEqual(data.gates, [{ taskId: 'dev', gateId: 'g', workspace: '/work', rev: 1,
     reworkUsed: 2, maxRework: 2, summary: 'fix' }])
   assert.deepEqual(data.frozenItems[0], { id: 'blocked', workspace: '/other', reason: 'uncertain exit', at })
-  assert.equal(data.audit.length, 25)
-  assert.equal(data.audit[0].task, '0')
-  assert.equal(data.audit[24].task, '24')
 })
 
 test('workspace matrix resolves physical bot aliases, overrides, inherited focus and display labels', () => {
@@ -52,9 +49,7 @@ test('workspace matrix resolves physical bot aliases, overrides, inherited focus
   assert.equal(buildWorkbenchData({}, config, { ...focus, key: '/bots/lead', bot: 'lead' }).workspaceMatrix[0].isFocused, true)
 })
 
-test('normalizes model settings and groups roles by agent in pipeline order', () => {
-  assert.deepEqual(normalizeProfiles({ dev: { model: ' model ', effort: '  ' }, review: { effort: ' high ' },
-    duoDev: { model: 42 }, extra: true }), { dev: { model: 'model' }, review: { effort: 'high' }, research: {}, duoDev: {} })
+test('groups roles by agent in pipeline order', () => {
   assert.equal(formatRoleChain(team), 'AGY(领袖) → Codex(开发/审阅) · DSH(调研)')
   assert.equal(formatRoleChain(applyRoleChange(team, 'research', 'codex')), 'AGY(领袖) → Codex(开发/审阅/调研)')
   assert.equal(formatRoleChain({ ...team, enabled: false }), 'Solo (关闭)')
@@ -68,13 +63,11 @@ test('strict action validation trims fields and disallows flags, shell syntax an
     { action: 'sync-orca', apply: 'true' }, { action: 'stop', taskId: '--help' }, { action: 'stop', taskId: ' ' },
     { action: 'unfreeze', taskId: 't', reason: '' }, { action: 'sync', workspace: '/tmp;del' },
     { ...gate, gateId: '' }, { ...gate, reason: '$(id)' }, { ...gate, taskId: 'a|b' },
-    { action: 'prune' }, { action: 'prune', dryRun: 1 },
-    ...['1y', '0m', '1.5h', '7d --all'].map(olderThan => ({ action: 'prune', dryRun: true, olderThan }))
+    { action: 'prune', dryRun: true }, { action: 'doctor' },
+    { action: 'probe-models', workspace: '--help' }, { action: 'probe-models', agent: 'shell' }
   ]) assert.throws(() => validateActionRequest(input))
-  for (const olderThan of ['7d', '1h', '30m']) {
-    const input = { action: 'prune', dryRun: false, olderThan }
-    assert.deepEqual(validateActionRequest(input), input)
-  }
+  assert.deepEqual(validateActionRequest({ action: 'probe-models', workspace: ' /my repo ' }),
+    { action: 'probe-models', workspace: '/my repo' })
 })
 
 test('sync apply requires exact, unique transitions and rejects unexpected scopes', () => {

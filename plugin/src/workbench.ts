@@ -1,7 +1,7 @@
 import { collaborators, deriveMode, names, resolveRuntimeCollaboration, type CollaborationProfile } from './collaboration.ts'
 import { botName, resolveMode, type Bot, type RuntimeConfig } from './policy.ts'
 import type {
-  ActionRequest, AuditEntryInfo, FocusedWorkspaceInfo, FrozenLockInfo, PendingGateInfo, Profiles,
+  ActionRequest, FocusedWorkspaceInfo, FrozenLockInfo, PendingGateInfo,
   SyncOrcaChanges, SyncOrcaExpectedChange, SyncOrcaPreview, WorkbenchTask, WorkspaceMatrixRow
 } from './protocol'
 
@@ -11,21 +11,6 @@ function record(value: unknown): Record<string, unknown> {
 const str = (v: unknown) => typeof v === 'string' ? v : ''
 const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0
 const time = (v: string) => Date.parse(v) || 0
-
-export const profileNames = { dev: 'Dev', review: 'Review', research: 'Research', duoDev: 'DuoDev' } as const
-export const profileKeys = Object.keys(profileNames) as (keyof Profiles)[]
-
-export function normalizeProfiles(input: unknown): Profiles {
-  const profiles: Profiles = { dev: {}, review: {}, research: {}, duoDev: {} }
-  for (const key of profileKeys) {
-    const row = record(record(input)[key])
-    for (const field of ['model', 'effort'] as const) {
-      const value = str(row[field]).trim()
-      if (value) profiles[key][field] = value
-    }
-  }
-  return profiles
-}
 
 const unsafeArgument = /^\s*-|[\x00-\x1f\x7f;&|<>$%!"'^()*?{}\x60]/
 
@@ -77,9 +62,7 @@ export function validateActionRequest(input: unknown): ActionRequest {
     return value
   }
   switch (action) {
-    case 'doctor':
-      allow()
-      return { action }
+    case 'probe-models':
     case 'sync':
       allow('workspace')
       return data.workspace === undefined ? { action } : { action, workspace: field('workspace') }
@@ -101,14 +84,6 @@ export function validateActionRequest(input: unknown): ActionRequest {
     case 'stop':
       allow('taskId', 'reason')
       return { action, taskId: field('taskId'), ...(data.reason !== undefined && { reason: field('reason') }) }
-    case 'prune': {
-      allow('dryRun', 'olderThan')
-      const dryRun = flag('dryRun')
-      if (data.olderThan === undefined) return { action, dryRun }
-      const olderThan = str(data.olderThan)
-      if (!/^\d+[mhd]$/.test(olderThan) || !Number.isSafeInteger(parseInt(olderThan, 10)) || !parseInt(olderThan, 10)) throw new Error('Invalid olderThan')
-      return { action, dryRun, olderThan }
-    }
     default: throw new Error('Unknown action')
   }
 }
@@ -187,7 +162,7 @@ export function pathsOverlap(a: string, b: string): boolean {
 export function buildWorkbenchData(stateJson: unknown, config: RuntimeConfig,
   focus: FocusedWorkspaceInfo | null, workspaceList: WorkspaceList = []) {
   const state = record(stateJson)
-  const audit: AuditEntryInfo[] = (Array.isArray(state.audit) ? state.audit : []).map(item => {
+  const audit = (Array.isArray(state.audit) ? state.audit : []).map(item => {
     const a = record(item)
     return { at: str(a.at), task: str(a.task), action: str(a.action), reason: str(a.reason).slice(0, 400) }
   }).reverse().sort((a, b) => time(b.at) - time(a.at))
@@ -251,7 +226,7 @@ export function buildWorkbenchData(stateJson: unknown, config: RuntimeConfig,
   const local = new Set(recent.filter(t => t.isCurrentWorkspace).slice(0, 15))
   return {
     tasks: [...active, ...recent.filter((t, i) => i < 20 || local.has(t))], gates, frozenItems,
-    workspaceMatrix: matrix(config, focus, workspaceList), audit: audit.slice(0, 25),
+    workspaceMatrix: matrix(config, focus, workspaceList),
     runtimeCounts: { activeTasks: active.length, pendingReviews: active.filter(t => t.role === 'review').length,
       pendingGates: gates.length, frozenLocks: frozenItems.length }
   }

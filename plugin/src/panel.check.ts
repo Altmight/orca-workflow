@@ -42,11 +42,23 @@ function scenario(global: CollaborationProfile, override?: CollaborationProfile,
   }
 }
 
+const selected: CollaborationProfile = {
+  ...custom, roleModels: {
+    leader: { model: 'gpt-6.3-astra', effort: 'high' }, dev: { model: 'orchestrator' },
+    review: { model: 'fast', effort: 'low' }, research: { model: 'gemini-4-neon', effort: 'low' }
+  }
+}
+
 export default defineCheck({
   defaultTeam: scenario(team),
   workspaceOverrideDuo: scenario(team, duo),
   collaborationOff: scenario(presetProfile('team', false)),
   customCollaborators: scenario(team, custom),
+  selectedModelsAndGates: scenario(team, selected, true, true),
+  roleModelPickers: {
+    ...scenario(team, selected),
+    persisted: { workspace: { workbenchTab: 'collaboration' } }
+  },
   customRoleStatusSync: scenario(team, applyRoleChange(team, 'research', 'codex')),
   activeGateAndFrozen: scenario(team, undefined, true, true),
   noWorkspace: scenario(team, undefined, false)
