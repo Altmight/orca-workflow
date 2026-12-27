@@ -144,11 +144,13 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
     parent = verified.dev
     snapshot = verified.baseline
     changedPaths = verified.changedPaths
-    criteria = o.criteria ?? parent.reviewCriteria ?? (advancing ?
-      ['Check correctness, scope, tests and regressions for ' + parent.id,
-        'Writable: ' + JSON.stringify(parent.writable), 'Changed: ' + JSON.stringify(changedPaths.slice(0,50)),
-        parent.verifyCmd && 'Verify: ' + parent.verifyCmd].filter(Boolean).join('\n') :
-      'Correctness, scope, tests and regressions.')
+    criteria = o.criteria ?? parent.reviewCriteria ?? [
+      'Review ' + parent.id,
+      'Stage 1 (Spec & Scope): verify goal requirements, writable scope boundaries, and zero unintended edits.',
+      'Writable: ' + JSON.stringify(parent.writable), 'Changed: ' + JSON.stringify(changedPaths.slice(0,50)),
+      'Stage 2 (Quality & Regressions): verify edge cases, tests, verification results, and residual risk.',
+      parent.verifyCmd && 'Verify: ' + parent.verifyCmd
+    ].filter(Boolean).join('\n')
   } else if (dev && !root) snapshot = baseline(cwd)
   const prompt = review ? goal + '. Goal: ' + parent!.goal + '\nCriteria: ' + criteria : goal
   const spec = [header, 'Task: ' + id, prompt, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',

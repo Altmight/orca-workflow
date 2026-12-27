@@ -8,6 +8,7 @@ import { execute } from '../src/commands.ts'
 import { extractReviewVerdict, readReviewPages } from '../src/finish.ts'
 import { exitConfirmed, getOuterEnvelope, orca, reviewSettled, type Adapter } from '../src/orca-adapter.ts'
 import type { State, Task } from '../src/state.ts'
+import { escalatedEffort } from '../src/rework.ts'
 import { runnerResult } from '../src/verification.ts'
 import { baseline } from '../src/workspace.ts'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
@@ -101,6 +102,57 @@ function setup(t: TestContext, send?: SendOutput) {
     return '"' + process.execPath + '" verify.cjs'
   }
   return {root,cwd,home,file,state,edit,calls,mock,delays,run,mode,dev,step,retry,review,write,verify}
+}
+
+test('advance default criteria retain verification command and both review stages', t => {
+  const f = setup(t)
+  const cmd = f.verify('process.exit(0)')
+  f.dev('--verify-cmd',cmd)
+  f.write()
+  const r = f.step()
+  assert.match(r.criteria,/Stage 1 \(Spec & Scope\)[\s\S]*Stage 2 \(Quality & Regressions\)/)
+  assert.ok(r.criteria.includes('Verify: ' + cmd))
+})
+
+test('escalation defaults and saturation preserve agent-specific effort levels', () => {
+  assert.equal(escalatedEffort(),'medium')
+  assert.equal(escalatedEffort('',2),'high')
+  assert.equal(escalatedEffort(undefined,1,2),'high')
+  assert.equal(escalatedEffort('low',2,2),'medium')
+  assert.equal(escalatedEffort('medium'),'high')
+  assert.equal(escalatedEffort('high'),'high')
+  assert.equal(escalatedEffort('xhigh'),'xhigh')
+})
+
+test('manual retries opt into fresh sessions only when the effort changes', t => {
+  const f = setup(t)
+  f.dev('--effort','low','--max-rework','5')
+  assert.equal(f.retry().reworkMode,'reuse')
+  for (const effort of ['medium','high']) {
+    assert.equal(f.retry('--escalate').freshReason,'model_or_effort_changed')
+    assert.equal(f.state().tasks.dev.effort,effort)
+    assert.equal(flag(f.calls.at(-1)!,'--effort'),effort)
+  }
+  assert.equal(f.retry('--escalate').reworkMode,'reuse')
+  f.retry('--escalate','--effort','low')
+  assert.equal(f.state().tasks.dev.effort,'low')
+})
+
+for (const route of ['finish', 'advance', 'pre_review_gate']) for (const explicit of [false,true]) {
+  test(route + ' auto-rework honors ' + (explicit ? 'explicit effort' : 'opt-in escalation'), t => {
+    const f = setup(t)
+    f.dev()
+    if (route !== 'pre_review_gate') {
+      f.write()
+      f.step()
+      f.mock['worker-read'] = () => ({messages:[{role:'assistant',text:fence('fail')}]})
+    }
+    const result = f.run(route === 'finish' ? 'finish' : 'advance','dev','--auto-rework','--escalate',
+      ...(explicit ? ['--effort','low'] : []))
+    assert.equal(result.freshReason,'model_or_effort_changed')
+    assert.equal(f.state().tasks.dev.effort,explicit ? 'low' : 'medium')
+    assert.equal(flag(f.calls.at(-1)!,'--effort'),explicit ? 'low' : 'medium')
+  })
 }
 
 test('advance polls one stage with capped backoff and binds a compact independent review to the verified snapshot',t => {
@@ -235,7 +287,7 @@ for (const verdict of ['fail','blocked']) test('advance persists bounded ' + ver
   f.dev()
   f.write()
   const r = f.step()
-  assert.match(r.criteria,/dev.*\n.*src.*\n.*src/)
+  assert.match(r.criteria,/Review dev\nStage 1 \(Spec & Scope\).*\nWritable: .*src.*\nChanged: .*src.*\nStage 2 \(Quality & Regressions\)/)
   const many = Array(25).fill('v'.repeat(500))
   const file = join(f.root,'review')
   writeFileSync(file,fence(verdict,{summary:'s'.repeat(3000),checks:many,violations:many}))
@@ -541,6 +593,7 @@ test('prune archives only eligible whole groups, uses latest timestamp or audit 
   const before = readFileSync(f.file,'utf8')
   const preview = f.run('prune','--dry-run','--keep-audit','1')
   assert.equal(preview.skippedNoTimestamp,1)
+  assert.equal(preview.archivedGroups,2)
   assert.equal(preview.archivedAudit,2)
   assert.deepEqual(preview.prunedTaskIds,['accepted','review','audited'])
   assert.equal(readFileSync(f.file,'utf8'),before)

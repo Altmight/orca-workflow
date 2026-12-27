@@ -39,7 +39,7 @@ export function prune(o: Record<string,string>, now = Date.now()) {
       const at = Date.parse(entry.at)
       if (Number.isFinite(at)) auditTimes.set(entry.task,Math.max(at,auditTimes.get(entry.task) ?? -Infinity))
     }
-    let skippedNoTimestamp = 0
+    let skippedNoTimestamp = 0, archivedGroups = 0
     const tasks: Task[] = []
     for (const group of components(state)) {
       if (group.some(t => isFrozen(state,t) || t.operation || t.pendingGateId || t.gateId || leases.has(t.id) ||
@@ -56,11 +56,12 @@ export function prune(o: Record<string,string>, now = Date.now()) {
         if (!Number.isFinite(latest)) { skippedNoTimestamp++; continue }
         if (latest > now - age) continue
       }
+      archivedGroups++
       tasks.push(...group)
     }
     const audit = state.audit.slice(0,Math.max(0,state.audit.length - keep))
     const prunedTaskIds = tasks.map(t => t.id)
-    const result = {dryRun,archivePath,archivedTasks:tasks.length,archivedAudit:audit.length,
+    const result = {dryRun,archivePath,archivedGroups,archivedTasks:tasks.length,archivedAudit:audit.length,
       keptTasks:Object.keys(state.tasks).length - tasks.length,keptAudit:state.audit.length - audit.length,
       skippedNoTimestamp,prunedTaskIds,text:(dryRun ? 'Would archive ' : 'Archived ') +
         tasks.length + ' tasks and ' + audit.length + ' audit entries. No timestamp: ' + skippedNoTimestamp}

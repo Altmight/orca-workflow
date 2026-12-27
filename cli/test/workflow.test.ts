@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { actionArgs } from '../../plugin/src/actions.ts'
 import { applyRoleChange, normalizeProfile, presetProfile } from '../../plugin/src/collaboration.ts'
 import { dispatch } from '../src/dispatch.ts'
 import { parse } from '../src/arguments.ts'
@@ -90,6 +91,21 @@ test('legacy modes and custom workspace aliases reconcile against authoritative 
   mode('team')
   updateConfig(config => {config.collaboration!.workspaces[cwd] = presetProfile('team')})
   assert.deepEqual(show().collaboration,{...presetProfile('team'),source:'workspace'})
+})
+
+for (const source of ['default', 'stored', 'explicit']) test('dispatch review criteria · ' + source, t => {
+  const f = setup(t)
+  f.mode('team')
+  f.dev('dev', ...(source === 'default' ? [] : ['--criteria', 'stored']))
+  writeFileSync(join(f.cwd,'src'),'changed')
+  const result = f.run('dispatch','review','--dev-task','dev',
+    ...(source === 'explicit' ? ['--criteria', 'explicit'] : [])) as Task
+  if (source !== 'default') assert.equal(result.criteria,source)
+  else {
+    assert.match(result.criteria!,/Review dev\nStage 1 \(Spec & Scope\).*\nWritable: .*src.*tests.*\nChanged: .*src/)
+    assert.match(result.criteria!,/Stage 2 \(Quality & Regressions\)/)
+    assert.ok(flag(f.calls.at(-1)!,'--spec').includes(result.criteria!))
+  }
 })
 
 test('custom dispatch uses workspace roles, delegation and independent AGY review through advance', t => {
@@ -288,6 +304,58 @@ test('sync-orca previews local bot drift, compares the global default and applie
   assert.throws(() => sync('extra'),/Unexpected argument/)
   assert.throws(() => sync('--apply','--dry-run'),/Expected sync-orca/)
   assert.equal(calls.length,7)
+})
+
+test('sync-orca transition flags require a scoped apply, both exact tokens and no duplicates', () => {
+  const pair = ['--expected-current','codex','--expected-desired','antigravity']
+  const scoped = ['sync-orca','--apply','--bot','lead']
+  for (const args of [
+    ['sync-orca','--bot','lead',...pair], ['sync-orca','--apply',...pair],
+    ['status','--bot','lead','--apply',...pair], [...scoped,...pair.slice(0,2)], [...scoped,...pair.slice(2)],
+    [...scoped,...pair,'--expected-current','other'], [...scoped,...pair,'--expected-desired','other']
+  ]) assert.throws(() => parse(args), /expected-current|expected-desired/)
+  for (const index of [1,3]) for (const value of ['', ' ', ' agent', 'agent ']) {
+    const flags = [...pair]
+    flags[index] = value
+    assert.throws(() => parse([...scoped,...flags]), /expected-current|expected-desired/)
+  }
+  assert.equal(parse([...scoped,...pair]).options['expected-current'],'codex')
+})
+
+test('guarded sync-orca rechecks live agent and leader before issuing a single bot set', t => {
+  const {adapter} = setup(t)
+  const calls:string[][] = []
+  let live:string | null = 'codex'
+  const sync = (argv:string[]) => execute(argv,adapter,{},args => {
+    calls.push(args)
+    if (args[0] === 'agent') return {agents:['codex','antigravity','dsh']}
+    if (args[1] === 'list') return {bots:live ? [{name:'lead',agent:live}] : []}
+    return {bot:{name:'lead',agent:'antigravity'}}
+  }) as any
+  const row = sync(actionArgs({action:'sync-orca',bot:'lead'})).bots[0]
+  assert.deepEqual([row.status,row.current,row.desired],['drift','codex','antigravity'])
+  const confirmed = {bot:row.bot,current:row.current,desired:row.desired}
+  const apply = () => sync(actionArgs({action:'sync-orca',bot:'lead',apply:true,expectedChanges:[confirmed]}))
+  for (const agent of ['dsh', 'antigravity', null]) {
+    live = agent
+    assert.throws(apply,/Stale sync-orca preview/)
+  }
+  live = 'codex'
+  updateConfig(config => {
+    config.collaboration = {version:1,global:applyRoleChange(presetProfile('team'),'leader','dsh'),workspaces:{}}
+  })
+  assert.throws(apply,/Stale sync-orca preview/)
+  updateConfig(config => { config.leadBotMode = 'off' })
+  assert.throws(apply,/Stale sync-orca preview/)
+  assert.equal(calls.filter(args => args[1] === 'set').length,0)
+  updateConfig(config => {
+    config.leadBotMode = 'team'
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{}}
+  })
+  const result = apply()
+  assert.deepEqual(result.bots,[{...row,status:'synced',applied:true}])
+  assert.deepEqual(calls.slice(-2),[['bot','list'],['bot','set','--bot','lead','--agent','antigravity']])
+  assert.equal(calls.filter(args => args[1] === 'set').length,1)
 })
 
 test('sync-orca previews and applies a DSH leader for the selected bot', t => {

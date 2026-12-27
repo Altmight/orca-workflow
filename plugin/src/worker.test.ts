@@ -1,6 +1,8 @@
 import { assert, mockHost, mountWorker, test, type MockHostOptions } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
+import { actionArgs, shimEntry, type Runner } from './actions.ts'
+import type { ActionRequest, PanelStateSnapshot, SyncOrcaExpectedChange, SyncOrcaPreview } from './protocol'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import process from 'node:process'
 import { resolve } from 'node:path'
 import * as main from './worker.ts'
@@ -16,7 +18,8 @@ const prompt = (text: string) => ({ agent: 'codex', terminalId: 'a', inputKind: 
 async function fixture(
   run: (worker: Awaited<ReturnType<typeof mountWorker>>, api: OrcaWorkerApi) => Promise<void>,
   options: MockHostOptions = {},
-  prepare?: () => void
+  prepare?: () => void,
+  runner?: Runner
 ) {
   const previous = process.env.ORCA_WF_HOME
   const home = mkdtempSync(resolve(import.meta.dirname, 'test-home-'))
@@ -36,8 +39,8 @@ async function fixture(
     let api!: OrcaWorkerApi
     const worker = await mountWorker({ default(orca) {
       api = orca
-      return main.default(orca)
-    } }, {host})
+      return runner ? main.activateWorker(orca, runner) : main.default(orca)
+    }, deactivate: main.deactivate }, {host})
     try { await run(worker, api); assert.deepEqual(worker.refusals, []) }
     finally { await worker.deactivate() }
   } finally {
@@ -227,7 +230,7 @@ test('panel state combines the focused workspace, active runtime counts and lega
   const state = await worker.request('triad.state.get')
   assert.equal(state.focusedWorkspace?.key, 'project')
   assert.equal(state.global.enabled, false)
-  assert.deepEqual(state.runtime, { activeAgents: 1, activeTasks: 2, pendingReviews: 1 })
+  assert.deepEqual(state.runtime, { activeAgents: 1, activeTasks: 2, pendingReviews: 1, frozenLocks: 0, pendingGates: 0 })
   assert.deepEqual(state.workspaceOverride, presetProfile('duo'))
   assert.equal(state.effective.source, 'workspace')
   const reset = await worker.request('triad.workspace.reset', { workspaceKey: 'project' })
@@ -257,7 +260,7 @@ test('global and canonical workspace saves persist both stores, post snapshots a
   assert.equal(loadConfig().workspaceModes.project, undefined)
   assert.deepEqual(worker.posts.at(-1), { event: 'triad.state.changed', payload: state })
   const status = worker.host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string; tone: string }
-  assert.equal(status.text, 'Triad: TEAM · AGY+Codex')
+  assert.equal(status.text, 'Triad: CUSTOM · AGY+Codex')
   assert.equal(status.tone, 'accent')
   assert.match(status.tooltip, /Workspace override.*custom.*Leader: Codex.*Dev: AGY.*Review: Codex.*Research: AGY/)
   const reset = await worker.request('triad.workspace.reset', { workspaceKey: key })
@@ -651,7 +654,7 @@ test('a stale legacy canonical storage mode never overrides an existing disk bot
     assert.equal(config.workspaceModes[leadPath], undefined)
     assert.equal(config.botOverrides.lead, 'duo')
     assert.deepEqual(runtimeStore().workspaces, { lead: presetProfile('duo') })
-    assert.equal(worker.host.data().storage.workspaceModes[leadPath], undefined)
+    assert.equal((worker.host.data().storage.workspaceModes as Record<string, unknown>)[leadPath], undefined)
   }, {
     storage: {
       collaborationConfig: { version: 1, global: presetProfile('team'), workspaces: { lead: presetProfile('duo') } },
@@ -773,3 +776,292 @@ test('read-only status, launch and prompt honor botOverrides duo when a locked c
     assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev]'))).kind, 'continue')
     unlinkSync(lock)
   }, leadHost()))
+
+const models = { dev: { model: ' default ', effort: ' low ' }, research: {}, review: { model: ' judge ' },
+  duoDev: { model: ' duo ', effort: 'high' } }
+
+test('model saves update all eight Settings fields and the runtime mirror, respecting busy locks', () =>
+  fixture(async (worker, api) => {
+    const state = await worker.request('triad.profiles.save', { profiles: models })
+    assert.deepEqual(state.profiles.dev, { model: 'default', effort: 'low' })
+    assert.deepEqual(loadConfig().profiles, state.profiles)
+    const expected = { modelDev: 'default', effortDev: 'low', modelReview: 'judge', effortReview: '',
+      modelResearch: '', effortResearch: '', modelDuoDev: 'duo', effortDuoDev: 'high' }
+    for (const [key, value] of Object.entries(expected)) assert.equal(await api.settings.get(key), value)
+    const lock = runtimePaths().config + '.lock'
+    atomicWrite(lock, 'occupied')
+    try {
+      await assert.rejects(worker.request('triad.profiles.save', { profiles: { ...models, dev: {} } }), /Busy lock/)
+      assert.equal(await api.settings.get('modelDev'), 'default')
+      assert.deepEqual(loadConfig().profiles, state.profiles)
+    } finally { unlinkSync(lock) }
+  }))
+
+const requests: ActionRequest[] = [
+  { action: 'sync', workspace: 'work space' }, { action: 'sync-orca', bot: 'lead' },
+  { action: 'sync-orca', bot: 'lead', apply: false }, { action: 'authorize-rework', taskId: 't', gateId: 'g', reason: 'ok' },
+  { action: 'unfreeze', taskId: 't', reason: 'exit confirmed' }, { action: 'stop', taskId: 't' },
+  { action: 'prune', dryRun: true, olderThan: '7d' }, { action: 'doctor' }, { action: 'prune', dryRun: false }
+]
+
+test('bootstrap shims and action arguments never interpolate shell commands', () => {
+  assert.equal(shimEntry('node "D:\\a b\\100%%\\cli\\bin\\orca-wf.mjs" %*\r\n'), 'D:\\a b\\100%\\cli\\bin\\orca-wf.mjs')
+  assert.equal(shimEntry("#!/bin/sh\nexec node '/a b/cli/bin/orca-wf.mjs' \"$@\"\n"), '/a b/cli/bin/orca-wf.mjs')
+  assert.equal(shimEntry("exec node '/a'\\''b/cli/bin/orca-wf.mjs' \"$@\""), "/a'b/cli/bin/orca-wf.mjs")
+  assert.equal(shimEntry('node "D:\\other.mjs" %*'), undefined)
+  assert.deepEqual(requests.map(actionArgs), [
+    ['sync', '--workspace', 'work space', '--json'], ['sync-orca', '--bot', 'lead', '--json'],
+    ['sync-orca', '--bot', 'lead', '--json'], ['authorize-rework', 't', '--gate', 'g', '--reason', 'ok', '--json'],
+    ['unfreeze', 't', '--reason', 'exit confirmed', '--json'], ['stop', 't', '--json'],
+    ['prune', '--dry-run', '--older-than', '7d', '--json'], ['--json'], ['prune', '--json']
+  ])
+})
+
+test('actions serialize, recover from errors, refresh state and preserve reports between requests', async () => {
+  const calls: ActionRequest[] = []
+  let running = 0
+  const runner: Runner = async r => {
+    calls.push(r)
+    assert.equal(++running, 1)
+    await new Promise(resolve => setTimeout(resolve, 3))
+    running--
+    switch (r.action) {
+      case 'sync': {
+        if (!r.workspace) throw new Error('CLI unavailable')
+        if (r.workspace === 'failed') return { errors: ['sync failed'] }
+        atomicWrite(runtimePaths().state, JSON.stringify({ tasks: { t: { status: 'active' } } }))
+        return { text: 'Synced' }
+      }
+      case 'doctor': return { healthy: false, checks: [{ name: 'agent', ok: false }] }
+      case 'sync-orca': return { dryRun: !r.apply, bots: [], globalDefaultAgent: {
+        current: null, desired: null, writable: false, status: 'skipped' } }
+      case 'prune': return { dryRun: r.dryRun, prunedTaskIds: ['old'], archivedTasks: 1, archivedAudit: 0,
+        skippedNoTimestamp: 0, archivePath: 'archive' }
+      default: return { id: r.taskId }
+    }
+  }
+  await fixture(async worker => {
+    const run = (request: ActionRequest) => worker.request('triad.action.run', request)
+    await assert.rejects(run({ action: 'doctor', fix: true } as ActionRequest), /Unexpected/)
+    await assert.rejects(run({ action: 'stop', taskId: 'a&b' }), /Invalid/)
+    assert.equal(calls.length, 0)
+    await assert.rejects(run({ action: 'sync' }), /CLI unavailable/)
+    await assert.rejects(run({ action: 'sync', workspace: 'failed' }), /sync failed/)
+    const results = await Promise.all(requests.map(run))
+    assert.deepEqual(calls.slice(2), requests)
+    assert.equal(results[0].message, 'Synced')
+    assert.equal(results[0].snapshot.runtime.activeTasks, 1)
+    assert.equal(results[1].snapshot.syncOrca?.dryRun, true)
+    assert.equal(results[2].snapshot.syncOrca?.dryRun, true)
+    assert.equal(results[7].snapshot.prunePreview?.archivedTasks, 1)
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.prunePreview, null)
+    assert.equal(state.doctor?.healthy, false)
+    assert.equal(state.syncOrca?.dryRun, true)
+  }, {}, undefined, runner)
+})
+
+test('memory checks serve stored tasks, ignore injected runners and leave the home empty', () =>
+  fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.gates[0].gateId, 'gate_checkout')
+    assert.equal(state.frozenItems[0].id, 'docs')
+    await worker.request('triad.profiles.save', { profiles: models })
+    for (const r of requests) await worker.request('triad.action.run', r)
+    await assert.rejects(worker.request('triad.action.run', { action: 'sync-orca', apply: true,
+      expectedChanges: [leadChange] }), /同步预览已过期/)
+    assert.equal((await worker.request('triad.state.get')).profiles.dev.model, 'default')
+    assert.deepEqual(readdirSync(runtimePaths().home), [])
+  }, scenarios.activeGateAndFrozen, undefined, async () => { throw new Error('Runner must stay idle') }))
+
+test('custom role scenario publishes the occupied roster to the status bar', () =>
+  fixture(async worker => {
+    const bar = worker.host.callsOf('statusBar.update').at(-1) as { text: string }
+    assert.equal(bar.text, 'Triad: CUSTOM · AGY+Codex')
+  }, scenarios.customRoleStatusSync))
+
+test('runtime watcher broadcasts external task and mode changes without manual refresh', () =>
+  fixture(async worker => {
+    atomicWrite(runtimePaths().state, JSON.stringify({ tasks: { t: { status: 'active', pendingGateId: 'g' } } }))
+    updateConfig(config => { config.workspaceModes.project = 'duo' })
+    for (let i = 0; i < 40; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const state = worker.posts.at(-1)?.payload as PanelStateSnapshot
+      if (state.runtime.pendingGates === 1 && state.effective.mode === 'duo') return
+    }
+    assert.ok(false, 'Expected automatic runtime refresh')
+  }))
+
+const leadChange: SyncOrcaExpectedChange = { bot: 'lead', current: 'codex', desired: 'antigravity' }
+const scholarChange: SyncOrcaExpectedChange = { bot: 'scholar', current: 'antigravity', desired: 'dsh' }
+const syncPreview = { action: 'sync-orca' } as const
+const syncApply = { ...syncPreview, apply: true, expectedChanges: [leadChange] } satisfies ActionRequest
+
+function syncReport(changes: SyncOrcaExpectedChange[], apply = false): SyncOrcaPreview {
+  return {
+    dryRun: !apply,
+    globalDefaultAgent: { current: 'codex', desired: 'antigravity', status: 'drift', writable: false },
+    bots: changes.map(change => ({ ...change, status: apply ? 'synced' : 'drift', applied: apply }))
+  }
+}
+
+test('global leader save erases preview and stale confirmation publishes new drift without writes', async () => {
+  const calls: ActionRequest[] = []
+  const after = syncReport([{ ...leadChange, desired: 'dsh' }, scholarChange])
+  await fixture(async worker => {
+    const before = await worker.request('triad.action.run', syncPreview)
+    assert.deepEqual(before.snapshot.syncOrca, syncReport([leadChange]))
+    const profile = normalizeProfile({ ...presetProfile('team'), preset: 'custom',
+      roles: { ...presetProfile('team').roles, leader: 'dsh' } })
+    const saved = await worker.request('triad.config.save', { scope: 'global', profile })
+    assert.equal(saved.syncOrca, null)
+    assert.equal((worker.posts.at(-1)?.payload as PanelStateSnapshot).syncOrca, null)
+    await assert.rejects(worker.request('triad.action.run', syncApply),
+      /同步预览已过期，配置或机器人状态已变化，请重新核对最新预览后再确认应用。/)
+    assert.deepEqual((worker.posts.at(-1)?.payload as PanelStateSnapshot).syncOrca, after)
+    assert.deepEqual((await worker.request('triad.state.get')).syncOrca, after)
+    assert.deepEqual(calls, [syncPreview, { ...syncPreview, bot: undefined, apply: false }])
+  }, {}, undefined, async request => {
+    calls.push(request)
+    return loadConfig().collaboration?.global.roles.leader === 'dsh' ? after : syncReport([leadChange])
+  })
+})
+
+test('missing, additional, replaced and independently edited bot drift always block apply', async () => {
+  const calls: ActionRequest[] = []
+  let fresh = syncReport([])
+  await fixture(async worker => {
+    // @ts-expect-error A malformed request from an untyped panel must also fail at runtime.
+    await assert.rejects(worker.request('triad.action.run', { ...syncPreview, apply: true }), /expectedChanges/)
+    // @ts-expect-error An empty list cannot authorize a write.
+    await assert.rejects(worker.request('triad.action.run', { ...syncPreview, apply: true, expectedChanges: [] }), /expectedChanges/)
+    assert.equal(calls.length, 0)
+    for (const changes of [[], [leadChange, scholarChange], [scholarChange],
+      [{ ...leadChange, current: 'other' }], [{ ...leadChange, desired: 'dsh' as const }]]) {
+      fresh = syncReport(changes)
+      await assert.rejects(worker.request('triad.action.run', syncApply), /同步预览已过期/)
+      assert.deepEqual((worker.posts.at(-1)?.payload as PanelStateSnapshot).syncOrca, fresh)
+    }
+    assert.equal(calls.length, 5)
+    assert.ok(calls.every(r => r.action === 'sync-orca' && r.apply === false))
+  }, {}, undefined, async request => { calls.push(request); return fresh })
+})
+
+test('matching preview scopes the CLI write to lead and keeps the unchanged scholar row', async () => {
+  const calls: ActionRequest[] = []
+  const fresh = syncReport([leadChange])
+  const unchanged = { ...scholarChange, desired: 'antigravity', status: 'in_sync' as const, applied: false }
+  fresh.bots.push(unchanged)
+  await fixture(async worker => {
+    await worker.request('triad.action.run', syncPreview)
+    const result = await worker.request('triad.action.run', syncApply)
+    assert.deepEqual(calls.map(actionArgs), [
+      ['sync-orca', '--json'], ['sync-orca', '--json'], ['sync-orca', '--bot', 'lead', '--apply',
+        '--expected-current', 'codex', '--expected-desired', 'antigravity', '--json']
+    ])
+    assert.deepEqual(actionArgs(syncApply), actionArgs(calls[2]))
+    assert.throws(() => actionArgs({ ...syncApply, bot: 'scholar' }), /Mismatched/)
+    assert.throws(() => actionArgs({ ...syncApply, expectedChanges: [leadChange, scholarChange] }), /exactly one/)
+    assert.equal(result.snapshot.syncOrca?.dryRun, false)
+    assert.deepEqual(result.snapshot.syncOrca?.bots, [syncReport([leadChange], true).bots[0], unchanged])
+    assert.deepEqual(result.output, result.snapshot.syncOrca)
+    assert.deepEqual(worker.posts.at(-1), { event: 'triad.state.changed', payload: result.snapshot })
+  }, {}, undefined, async request => {
+    calls.push(request)
+    return request.action === 'sync-orca' && request.apply ? syncReport([leadChange], true) : fresh
+  })
+})
+
+test('worker passes confirmed agents into the final CLI check and clears a raced preview', async () => {
+  const writes: string[] = []
+  const calls: string[][] = []
+  let live = 'codex'
+  const runner: Runner = async request => {
+    const args = actionArgs(request)
+    calls.push(args)
+    if (!args.includes('--apply')) {
+      const preview = syncReport([{ ...leadChange, current: live }])
+      // A separate host edit lands after the worker's fresh read but before the CLI write.
+      if (calls.length === 2) live = 'dsh'
+      return preview
+    }
+    const flag = (name: string) => args[args.indexOf(name) + 1]
+    if (flag('--expected-current') !== live || flag('--expected-desired') !== 'antigravity') {
+      throw new Error('Stale sync-orca preview for lead')
+    }
+    writes.push(flag('--bot'))
+    return syncReport([leadChange], true)
+  }
+  await fixture(async worker => {
+    await worker.request('triad.action.run', syncPreview)
+    await assert.rejects(worker.request('triad.action.run', syncApply), /Stale sync-orca preview/)
+    assert.deepEqual(calls[2], ['sync-orca', '--bot', 'lead', '--apply', '--expected-current', 'codex',
+      '--expected-desired', 'antigravity', '--json'])
+    assert.deepEqual(writes, [])
+    assert.equal((worker.posts.at(-1)?.payload as PanelStateSnapshot).syncOrca, null)
+    live = 'codex'
+    const result = await worker.request('triad.action.run', syncApply)
+    assert.deepEqual(writes, ['lead'])
+    assert.equal(result.snapshot.syncOrca?.bots[0].status, 'synced')
+  }, {}, undefined, runner)
+})
+
+test('reordered changes apply once per confirmed bot and a partial failure clears stale status', async () => {
+  const calls: ActionRequest[] = []
+  let fail = false
+  await fixture(async worker => {
+    const apply = { ...syncApply, expectedChanges: [scholarChange, leadChange] } satisfies ActionRequest
+    const result = await worker.request('triad.action.run', apply)
+    assert.deepEqual(calls, [
+      { ...syncPreview, bot: undefined, apply: false },
+      { ...syncPreview, bot: 'lead', apply: true, expectedChanges: [leadChange] },
+      { ...syncPreview, bot: 'scholar', apply: true, expectedChanges: [scholarChange] }
+    ])
+    assert.deepEqual(result.snapshot.syncOrca?.bots, syncReport([leadChange, scholarChange], true).bots)
+    fail = true
+    await assert.rejects(worker.request('triad.action.run', apply), /scholar offline/)
+    assert.equal((worker.posts.at(-1)?.payload as PanelStateSnapshot).syncOrca, null)
+  }, {}, undefined, async request => {
+    calls.push(request)
+    if (request.action !== 'sync-orca' || !request.apply) return syncReport([leadChange, scholarChange])
+    if (request.bot === 'scholar' && fail) throw new Error('scholar offline')
+    return syncReport([request.bot === 'lead' ? leadChange : scholarChange], true)
+  })
+})
+
+test('settings changes and file notifications invalidate their respective cached previews', () =>
+  fixture(async (worker, api) => {
+    const preview = async () => {
+      await worker.request('triad.action.run', syncPreview)
+      const result = await worker.request('triad.action.run', { action: 'prune', dryRun: true })
+      assert.ok(result.snapshot.syncOrca && result.snapshot.prunePreview)
+    }
+    const changed = async (edit: () => void) => {
+      const count = worker.posts.length
+      edit()
+      for (let i = 0; i < 40 && worker.posts.length === count; i++) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      assert.ok(worker.posts.length > count)
+      return worker.posts.at(-1)?.payload as PanelStateSnapshot
+    }
+    await preview()
+    const state = await changed(() => atomicWrite(runtimePaths().state, '{"tasks":{}}'))
+    assert.equal(state.prunePreview, null)
+    assert.ok(state.syncOrca)
+    await preview()
+    const config = await changed(() => updateConfig(c => { c.profiles.dev.model = 'new' }))
+    assert.equal(config.syncOrca, null)
+    assert.ok(config.prunePreview)
+    await preview()
+    const both = await changed(() => {
+      atomicWrite(runtimePaths().state, '{"tasks":{},"audit":[]}')
+      updateConfig(c => { c.profiles.dev.model = 'newer' })
+    })
+    assert.equal(both.syncOrca, null)
+    assert.equal(both.prunePreview, null)
+    await preview()
+    await api.settings.set('defaultWorkspaceMode', 'duo')
+    assert.equal((await worker.request('triad.state.get')).syncOrca, null)
+  }, {}, undefined, async request => request.action === 'sync-orca' ? syncReport([leadChange])
+    : { dryRun: true, prunedTaskIds: [], archivedTasks: 0, archivedAudit: 0, skippedNoTimestamp: 0, archivePath: 'file' }))

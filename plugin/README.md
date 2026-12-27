@@ -7,14 +7,36 @@ Lead and scholar default to team. Ordinary workspaces start off.
 
 ## Triad Collaboration
 
-Open **Triad Collaboration** in the right sidebar. Choose **全局默认** for
+Open **Triad Collaboration** in the right sidebar for the native **Triad Control Center**
+(Triad 工作台). Its four tabs share a live workspace and branch header.
+
+- **总览** shows active workers, pending review, verification output and recent
+  tasks. Enter a reason to approve a rework revision or unfreeze a task. Check
+  worker exit before unfreezing. Confirm before stopping a task. The research
+  sync button follows the current workspace filter.
+- **协作** edits profiles and shows overrides for workspaces, lead and scholar.
+  Drafts survive tab and workspace changes. Discard a draft to load external edits.
+- **模型与同步** saves Dev, Review, Research and DuoDev models and effort to
+  Orca Settings and the runtime mirror. Clear a field to inherit defaults.
+  Preview bot drift before confirming changes.
+- **诊断** runs doctor, lists the latest 25 audit events and previews archival
+  of completed task groups older than seven days. Confirm to archive.
+
+The worker watches the runtime directory. Use refresh if watching is unavailable.
+Actions use the CLI checkout referenced by the bootstrap shim. Keep that checkout
+available after installing the plugin.
+
+In **协作**, choose **全局默认** for
 the global default or **当前工作区** to override the focused workspace.
 Team assigns Leader / Planner to AGY (Antigravity), development and independent
 review to Codex, and research to DSH (DeepSeek Harness). Duo pairs AGY leadership
 with DSH development and research, disables review and forbids delegation.
 In Custom, assign AGY, Codex or DSH to any of the four roles and choose
 the research delegation policy. Team and Duo defaults stay unchanged.
-Save to update the status bar. Older custom profiles without a leader gain AGY on upgrade.
+On a role change, agents left without any role are unchecked. You can check
+an agent before assigning it. The saved status bar shows `CUSTOM` and just the
+assigned agents, falling back to the selected roster or `Solo` when no roles
+are assigned. Older custom profiles without a leader gain AGY on upgrade.
 An explicit **无** keeps the role disabled.
 Turning collaboration off preserves the roster for the next time you enable it.
 
@@ -32,8 +54,7 @@ The CLI reads role assignments for each dispatch, including review from
 current agent with its Leader / Planner. Preview is read-only. Add `--apply`
 to update differing agents via `orca bot set`. Switching an agent clears the
 bot's previous model and options. Missing bots, disabled collaboration
-and unassigned leaders cause no bot changes. Saving the panel does not run this
-command. Change Orca's global and new-tab default agent in Settings. There is
+and unassigned leaders cause no bot changes. Saving a profile leaves bots unchanged. Change Orca's global and new-tab default agent in Settings. There is
 no public plugin or CLI write API for it.
 
 When reloading the plugin, Orca may ask you to approve the trusted worker
@@ -64,6 +85,8 @@ Run from the repository root using Node 26 and the Orca CLI.
 
 ```sh
 npm test
+orca plugin types ./plugin
+npx --package typescript tsc -p ./plugin
 orca plugin validate ./plugin --json
 npm run test:plugin
 orca plugin check ./plugin --json

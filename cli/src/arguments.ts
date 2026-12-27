@@ -13,13 +13,14 @@ export const help = [
   '  finish id [--review-task id] [--auto-rework] [--note text] [--report-file path]',
   '  advance id [--wait] [--timeout seconds] [--allow-empty] [--criteria text] [--auto-rework] [--report-file path] [--note text]',
   '  accept id [--note text] | rework id (--feedback text | --feedback-file path) [--criteria text]',
-  '  Rework, finish and advance accept [--fresh] [--model id] [--effort level].',
+  '  Rework, finish and advance accept [--fresh] [--escalate] [--model id] [--effort level].',
   '  authorize-rework id --gate id --reason text',
   '  stop id [--reason text] | unfreeze id --reason text',
   '  status [--full] [--workspace path] [--active] [--limit n]',
   '  prune [--older-than 7d|24h|30m] [--all] [--dry-run] [--keep-audit n]',
   '  sync [--workspace path]',
   '  sync-orca [--bot lead|scholar] [--apply] [--json] (read-only unless --apply)',
+  '    With --apply --bot, guard a preview with --expected-current id --expected-desired id.',
   '  checkpoint --cwd abs --summary text [--next text]',
   '',
   'advance waits for one stage only (--timeout defaults to 1800 seconds).',
@@ -32,7 +33,8 @@ export function parse(args: string[]) {
   const positionals: string[] = []
   const options: Record<string, string> = Object.create(null)
   const writable: string[] = []
-  const booleans = ['isolate','high-risk','from-bot','full','json','auto-rework','wait','allow-empty','fresh','all','active','dry-run','apply']
+  const booleans = ['isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply']
+  const expectations = ['expected-current','expected-desired']
   const values = 'workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
@@ -41,7 +43,11 @@ export function parse(args: string[]) {
     if (booleans.includes(key)) options[key] = 'true'
     else {
       if (!args[i+1]?.trim() || args[i+1].startsWith('--')) throw new Error('Missing value for ' + arg)
-      if (key === 'writable') {
+      if (expectations.includes(key)) {
+        const value = args[++i]
+        if (value !== value.trim() || key in options) throw new Error('Invalid or duplicate ' + arg)
+        options[key] = value
+      } else if (key === 'writable') {
         while (args[i+1] && !args[i+1].startsWith('--')) writable.push(args[++i])
       } else if (values.includes(key)) options[key] = args[++i]
       else throw new Error('Unknown option ' + arg)
@@ -52,10 +58,14 @@ export function parse(args: string[]) {
     return options[key]
   }
   if (positionals.length > (positionals[0] === 'mode' ? 3 : 2)) throw new Error('Unexpected argument')
+  if (expectations.some(key => key in options) &&
+      (positionals[0] !== 'sync-orca' || !options.apply || !options.bot || !expectations.every(key => key in options))) {
+    throw new Error('--expected-current and --expected-desired require each other and sync-orca --apply --bot')
+  }
   if (positionals[0] === 'sync-orca') {
     if (positionals.length !== 1) throw new Error('Unexpected argument')
     if (options.bot && !['lead','scholar'].includes(options.bot)) throw new Error('Unknown bot')
-    if (writable.length || Object.keys(options).some(key => !['bot','apply','json'].includes(key))) {
+    if (writable.length || Object.keys(options).some(key => !['bot','apply','json',...expectations].includes(key))) {
       throw new Error('Expected sync-orca [--bot lead|scholar] [--apply] [--json]')
     }
   } else if (options.apply) throw new Error('--apply requires sync-orca')

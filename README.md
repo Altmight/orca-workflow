@@ -21,7 +21,11 @@ prompt rules still require appropriate host permissions and sandboxing.
 
 ## Collaboration profiles
 
-In **Triad Collaboration**, save a global default or a focused workspace override.
+Open **Triad Collaboration** in the right sidebar for the native **Triad Control Center** (Triad 工作台).
+**总览** shows live tasks, verification, human gates and frozen locks. Use **协作**
+to save global defaults or focused workspace overrides. **模型与同步** edits models
+and effort and previews bot changes. **诊断** shows health checks, audit history
+and an archive preview.
 The status bar and launch and prompt hooks reflect the saved profile. The CLI reads
 `~/.orca-workflow/runtime-config.json` when selecting each worker.
 
@@ -32,7 +36,9 @@ The status bar and launch and prompt hooks reflect the saved profile. The CLI re
 
 In **Custom**, AGY, Codex and DSH can each fill any of the four roles.
 The Team and Duo defaults above stay unchanged. Choose **None** to disable
-a role. Check the effective assignments with `orca-wf mode show --json`.
+a role. Saving a custom assignment updates the status bar to `CUSTOM` with
+the agents holding roles. Moving research from DSH to Codex in Team leaves
+`Triad: CUSTOM · AGY+Codex`. Check the effective assignments with `orca-wf mode show --json`.
 
 `orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]` previews each bot's
 agent against its Leader / Planner. Only `--apply` updates differing bots via
@@ -130,9 +136,13 @@ Use `--from-bot` for bot-initiated development. Developer delegation can be
 auto, required or forbidden. Reviews use the configured reviewer (Codex by
 default in Team, or AGY, Codex or DSH in Custom). Each review starts a fresh,
 independent worker with `READ-ONLY` and `delegation=forbidden`.
+Default review criteria cover spec and scope first, then quality and regressions.
+Explicit criteria override these defaults.
 Use `orca-wf accept parser` only on a passing, unchanged snapshot.
 After a failed review use `orca-wf rework parser --feedback "…"` and review
-again. A third rework request opens an Orca gate for the owner.
+again. Add `--escalate` to rework or to `finish` / `advance` with `--auto-rework`
+to raise effort up to high. Explicit `--effort` wins. A third rework request
+opens an Orca gate for the owner.
 
 Use `orca-wf stop <id>` to cancel. Unverifiable exit freezes the workspace.
 Check `orca orchestration worker-list` and worker-show before using

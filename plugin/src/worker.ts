@@ -5,7 +5,10 @@ import {
   deriveMode, formatPromptPolicyAddendum, formatStatusBar, normalizeProfile, normalizeStore, profileFromMode,
   resolveRuntimeCollaboration, type CollaborationProfile, type CollaborationStore, type Mode
 } from './collaboration.ts'
-import type { PanelStateSnapshot, Scope } from './protocol'
+import { watch } from 'node:fs'
+import { buildWorkbenchData, driftChanges, normalizeProfiles, profileKeys, profileNames, validateActionRequest, type WorkspaceList } from './workbench.ts'
+import { runCli, simulate, type Runner } from './actions.ts'
+import type { ActionRequest, PanelStateSnapshot, Scope, Profiles, SyncOrcaPreview, DoctorReport, PrunePreview } from './protocol'
 
 type Context = PluginEvents['workspace.changed']['context']
 type Target = { id: string; bot?: Bot }
@@ -25,24 +28,47 @@ async function writeRuntime(change: (config: Config) => void): Promise<Config> {
   }
 }
 
-function runtimeCounts() {
-  const { tasks } = readJson<{ tasks: Record<string, { status: string; role?: string }> }>(
-    runtimePaths().state, { tasks: {} })
-  const rows = Object.values(tasks)
-  const active = rows.filter(t => t.status === 'active')
-  return {
-    activeTasks: active.length,
-    pendingReviews: active.filter(t => t.role === 'review').length,
-    frozen: rows.filter(t => t.status === 'FROZEN').length
+let stopWatching: (() => void) | undefined
+export function deactivate() {
+  stopWatching?.()
+  stopWatching = undefined
+}
+
+function watchRuntime(invalidate: (file: string | null) => void, refresh: () => Promise<unknown>,
+  log: (message: string) => void) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const watcher = watch(runtimePaths().home, (_, file) => {
+      if (file && file !== 'state.json' && file !== 'runtime-config.json') return
+      invalidate(file)
+      clearTimeout(timer)
+      timer = setTimeout(() => void refresh().catch(error => log(String(error))), 150)
+    })
+    const stop = () => { clearTimeout(timer); watcher.close() }
+    watcher.on('error', error => { stop(); log(String(error)) })
+    watcher.unref()
+    return stop
+  } catch (error) {
+    log('Automatic refresh unavailable. ' + String(error))
   }
 }
 
 export default async function activate(orca: OrcaWorkerApi) {
+  await activateWorker(orca, runCli)
+}
+
+export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
+  deactivate() // A reactivation in the same process replaces the previous subscription.
   const { host, storage, settings, panels } = orca
   // Orca activates the real worker when rendering panel.check.ts scenarios.
   let memory: Config | null = await storage.get('__triadCheckMemoryOnly') === true ? fromSettings() : null
   const workspaceKey = memory ? (path: string) => path : canonicalPath
-  const taskCounts = memory ? () => ({ activeTasks: 0, pendingReviews: 0, frozen: 0 }) : runtimeCounts
+  const execute = memory ? simulate : runner
+  const readState = () => memory ? storage.get('__triadCheckState') : readJson(runtimePaths().state, {})
+  let workspaceList: WorkspaceList = []
+  let syncOrca: SyncOrcaPreview | null = null
+  let doctor: DoctorReport | null = null
+  let prunePreview: PrunePreview | null = null
   let active: Target = { id: '' }
   let focused: Context = null
   const terminals = new Map<string, Target>()
@@ -257,17 +283,18 @@ export default async function activate(orca: OrcaWorkerApi) {
       }
     }
     const effective = resolve(config, active)
-    const { activeTasks, pendingReviews } = taskCounts()
+    const focusedWorkspace = focused ? {
+      workspaceId: active.id, displayName: focused.displayName, branch: focused.branch,
+      key: keyFor(config, active.id), path: config.workspacePaths[active.id] ?? null, bot: active.bot ?? null
+    } : null
+    const { runtimeCounts, ...data } = buildWorkbenchData(await readState(), config, focusedWorkspace, workspaceList)
     const { agents } = await host.call('agents.list').catch(() => ({ agents: [] }))
     return {
-      focusedWorkspace: focused ? {
-        workspaceId: active.id, displayName: focused.displayName, branch: focused.branch,
-        key: keyFor(config, active.id), path: config.workspacePaths[active.id] ?? null, bot: active.bot ?? null
-      } : null,
+      focusedWorkspace, effective, ...data, syncOrca, doctor, prunePreview,
+      profiles: normalizeProfiles(config.profiles),
       global: config.collaboration?.global ?? profileFromMode(config.defaultWorkspaceMode),
       workspaceOverride: effective.hasWorkspaceOverride ? effective.profile : null,
-      effective,
-      runtime: { activeAgents: agents.filter(agent => agent.state !== 'done').length, activeTasks, pendingReviews }
+      runtime: { activeAgents: agents.filter(agent => agent.state !== 'done').length, ...runtimeCounts }
     }
   }
 
@@ -312,11 +339,13 @@ export default async function activate(orca: OrcaWorkerApi) {
       current.leadBotMode = store.globalSaved === false ? defaults.leadBotMode : current.defaultWorkspaceMode
       current.scholarBotMode = store.globalSaved === false ? defaults.scholarBotMode : current.defaultWorkspaceMode
     }, legacy)
+    syncOrca = null
   }
 
   async function focus(context: Context) {
     const id = context?.workspaceId ?? context?.displayName ?? ''
     const list = id ? await host.call('workspace.list').catch(() => null) : null
+    if (list) workspaceList = list.workspaces.filter(row => !row.hostId || row.hostId === 'local')
     for (const row of list?.workspaces ?? []) {
       if (!row.hostId || row.hostId === 'local') pendingPaths.set(row.id, workspaceKey(row.path))
     }
@@ -359,16 +388,137 @@ export default async function activate(orca: OrcaWorkerApi) {
         store.workspaces[key] = profile
       }
     })
+    syncOrca = null
     return refresh()
+  }
+
+  let savingProfiles = false
+  async function saveProfiles(input: Profiles) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid profiles')
+    const profiles = normalizeProfiles(input)
+    // Acquire the runtime lock before changing any Settings. A busy file leaves both copies intact.
+    const before = memory ? {} : await settings.get()
+    let previous: Profiles
+    await writeConfig(config => {
+      previous = config.profiles
+      config.profiles = profiles
+    })
+    if (!memory) {
+      const written: string[] = []
+      savingProfiles = true
+      try {
+        for (const key of profileKeys) {
+          for (const field of ['model', 'effort'] as const) {
+            const name = field + profileNames[key]
+            const value = profiles[key][field] ?? ''
+            if (before[name] === value) continue
+            await settings.set(name, value)
+            written.push(name)
+          }
+        }
+      } catch (error) {
+        for (const name of written.reverse()) {
+          await settings.set(name, before[name] ?? '').catch(reason => orca.log(String(reason)))
+        }
+        await writeConfig(config => { config.profiles = previous })
+        throw error
+      } finally { savingProfiles = false }
+    }
+    return refresh()
+  }
+
+  async function readSyncReport(request: Extract<ActionRequest, { action: 'sync-orca' }>) {
+    const output = await execute(request)
+    if (typeof output.error === 'string') throw new Error(output.error)
+    if (output.dryRun !== !request.apply || !Array.isArray(output.bots) || !output.globalDefaultAgent) {
+      throw new Error('Invalid sync-orca report')
+    }
+    const report = output as SyncOrcaPreview
+    const seen = new Set<Bot>()
+    for (const row of report.bots) {
+      if (!bots.includes(row.bot) || seen.has(row.bot) || (request.bot && row.bot !== request.bot)) {
+        throw new Error('Invalid sync-orca bot')
+      }
+      seen.add(row.bot)
+    }
+    driftChanges(report) // Check agent identities before publishing a preview to the panel.
+    return report
+  }
+
+  async function syncBots(request: Extract<ActionRequest, { action: 'sync-orca' }>) {
+    if (!request.apply) {
+      syncOrca = await readSyncReport(request)
+      return syncOrca
+    }
+    const expected = request.expectedChanges
+    const fresh = await readSyncReport({ action: 'sync-orca', bot: request.bot, apply: false })
+    // Validation constructs both lists in canonical bot and field order.
+    if (JSON.stringify(driftChanges(fresh)) !== JSON.stringify(expected)) {
+      syncOrca = fresh
+      await refresh()
+      throw new Error('同步预览已过期，配置或机器人状态已变化，请重新核对最新预览后再确认应用。')
+    }
+    const merged = [...fresh.bots]
+    try {
+      for (const change of expected) {
+        const result = await readSyncReport({
+          action: 'sync-orca', bot: change.bot, apply: true, expectedChanges: [change]
+        })
+        const row = result.bots.find(b => b.bot === change.bot)
+        if (!row || !row.applied || row.status !== 'synced' ||
+            row.current !== change.current || row.desired !== change.desired) {
+          throw new Error('机器人同步结果与确认内容不符，请重新检查同步状态。')
+        }
+        merged[merged.findIndex(b => b.bot === change.bot)] = row
+      }
+    } catch (error) {
+      // A prior bot might already have changed. Never offer the old preview again.
+      syncOrca = null
+      await refresh()
+      throw error
+    }
+    syncOrca = { ...fresh, dryRun: false, bots: merged, text: '已同步 ' + expected.map(b => b.bot).join('、') }
+    return syncOrca
+  }
+
+  async function runAction(input: unknown) {
+    const request = validateActionRequest(input)
+    const output: Record<string, unknown> = request.action === 'sync-orca'
+      ? await syncBots(request) : await execute(request)
+    if (typeof output.error === 'string') throw new Error(output.error)
+    if (request.action === 'sync' && Array.isArray(output.errors) && output.errors.length) {
+      await refresh()
+      throw new Error('部分调研任务同步失败 · ' + output.errors.slice(0, 3).join(' / '))
+    }
+    if (request.action === 'doctor') {
+      if (!Array.isArray(output.checks)) throw new Error('Invalid doctor report')
+      doctor = output as DoctorReport
+    }
+    if (request.action === 'prune') {
+      if (!Array.isArray(output.prunedTaskIds)) throw new Error('Invalid prune report')
+      prunePreview = request.dryRun ? output as PrunePreview : null
+    }
+    const message = typeof output.text === 'string' ? output.text : request.action + ' 已完成'
+    return { snapshot: await refresh(), output, message }
   }
 
   await mirror()
   await focus(await host.call('workspace.readContext').catch(() => null))
+  if (!memory) stopWatching = watchRuntime(file => {
+    // Invalidate every event, even when changes to both files share one debounce window.
+    void enqueue(async () => {
+      if (!file || file === 'runtime-config.json') syncOrca = null
+      if (!file || file === 'state.json') prunePreview = null
+    })
+  }, () => enqueue(() => refresh(true)), message => orca.log(message))
   orca.events.on('workspace.changed', ({ context }) => enqueue(() => focus(context)))
   settings.onDidChange(({ key }) => {
+    if (savingProfiles && /^(model|effort)/.test(key)) return
     void enqueue(async () => { await mirror(key); await refresh() }).catch(error => orca.log(String(error)))
   })
   // A manual refresh can also discover CLI changes to legacy modes.
+  panels.handle('triad.profiles.save', ({ profiles }) => enqueue(() => saveProfiles(profiles)))
+  panels.handle('triad.action.run', input => enqueue(() => runAction(input)))
   panels.handle('triad.state.get', () => enqueue(() => refresh(false)))
   panels.handle('triad.config.save', ({ scope, workspaceKey, profile }) => {
     if (!profile || typeof profile.enabled !== 'boolean') throw new Error('Invalid collaboration profile')
@@ -388,9 +538,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     }))
   }
   orca.commands.register('triad.status', async () => {
-    const { activeTasks, frozen } = taskCounts()
+    const config = loadConfig()
+    const { activeTasks, frozenLocks: frozen } = buildWorkbenchData(await readState(), config, null).runtimeCounts
     const { agents } = await host.call('agents.list')
-    const body = formatStatusBar(resolve(loadConfig(), active)).text + ' | active ' + activeTasks +
+    const body = formatStatusBar(resolve(config, active)).text + ' | active ' + activeTasks +
       ' | frozen ' + frozen + ' | agents ' + agents.length
     await host.call('notifications.show', { title: 'Triad Workflow', body })
     return body

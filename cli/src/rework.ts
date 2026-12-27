@@ -262,6 +262,13 @@ export function manualRework(id: string, o: Options, call: Adapter) {
   return rework(dev,advice,o,call,feedback)
 }
 
+export function escalatedEffort(current?: string, nextAttempt = 1, rev = 1) {
+  if (!current?.trim()) return nextAttempt >= 2 || rev >= 2 ? 'high' : 'medium'
+  if (current === 'low') return 'medium'
+  if (current === 'medium') return 'high'
+  return current // Preserve high and agent-specific tiers.
+}
+
 export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapter, fullFeedback?: string) {
   const id = dev.id
   const reserved = transaction(state => {
@@ -272,7 +279,9 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
   })
   if (!reserved) return humanGate(dev,call,advice.summary)
   const freshAgent = dev.agent
-  const model = o.model ?? dev.model, effort = o.effort ?? dev.effort
+  const model = o.model ?? dev.model
+  const effort = o.effort ?? (o.escalate === 'true'
+    ? escalatedEffort(dev.effort, advice.attempt, advice.rev) : dev.effort)
   let freshReason = o.fresh ? 'flag' : dev.nextReworkFresh ? 'new_revision' :
     model !== dev.model || effort !== dev.effort ? 'model_or_effort_changed' :
     !dev.dispatchId ? 'session_unresumable' : undefined

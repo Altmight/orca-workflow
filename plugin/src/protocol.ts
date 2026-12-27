@@ -1,4 +1,5 @@
-import type { CollaborationProfile, Mode, ResolvedCollaboration } from './collaboration'
+import type { RuntimeConfig, Bot } from './policy'
+import type { CollaborationProfile, CollaboratorId, Mode, ResolvedCollaboration } from './collaboration'
 
 export type FocusedWorkspaceInfo = {
   workspaceId?: string
@@ -8,18 +9,104 @@ export type FocusedWorkspaceInfo = {
   key?: string | null
   bot?: 'lead' | 'scholar' | null
 }
+export type Profiles = RuntimeConfig['profiles']
+export type WorkbenchTask = {
+  id: string
+  parent?: string
+  role: string
+  agent: string
+  mode: string
+  status: string
+  workspace: string
+  cwd: string
+  rev: number
+  reworkUsed: number
+  maxRework: number
+  pendingGateId?: string
+  verdict?: string
+  summary: string
+  verifyResult?: { ok: boolean; exitCode: number | null; summary: string; at: string }
+  reworkHistoryCount: number
+  updatedAt: string
+  createdAt: string
+  isCurrentWorkspace: boolean
+}
+export type PendingGateInfo = Pick<WorkbenchTask, 'workspace' | 'rev' | 'reworkUsed' | 'maxRework' | 'summary'> &
+  { taskId: string; gateId: string }
+export type FrozenLockInfo = { id: string; workspace: string; reason: string; at: string }
+export type WorkspaceMatrixRow = {
+  key: string
+  label: string
+  kind: 'bot' | 'workspace'
+  mode: Mode
+  preset: CollaborationProfile['preset']
+  enabled: boolean
+  rolesSummary: string
+  source: ResolvedCollaboration['source']
+  isFocused: boolean
+}
+export type AuditEntryInfo = { at: string; task: string; action: string; reason: string }
+type Comparison = {
+  current: string | null
+  desired: string | null
+  status: 'in_sync' | 'drift' | 'missing' | 'skipped' | 'synced'
+}
+export type SyncOrcaExpectedChange = { bot: Bot; current: string; desired: CollaboratorId }
+export type SyncOrcaChanges = [SyncOrcaExpectedChange, ...SyncOrcaExpectedChange[]]
+export type SyncOrcaPreview = {
+  text?: string
+  dryRun: boolean
+  bots: (Comparison & { bot: Bot; applied: boolean })[]
+  globalDefaultAgent: Comparison & { writable: false }
+}
+export type DoctorReport = {
+  healthy: boolean
+  checks: { name: string; ok: boolean; error?: string; detail?: string; version?: string }[]
+}
+export type PrunePreview = {
+  dryRun: boolean
+  archivedTasks: number
+  archivedAudit: number
+  archivedGroups?: number
+  skippedNoTimestamp: number
+  prunedTaskIds: string[]
+  archivePath: string
+}
+export type ActionRequest =
+  | { action: 'sync'; workspace?: string }
+  | { action: 'sync-orca'; bot?: Bot; apply?: false; expectedChanges?: never }
+  | { action: 'sync-orca'; bot?: Bot; apply: true; expectedChanges: SyncOrcaChanges }
+  | { action: 'authorize-rework'; taskId: string; gateId: string; reason: string }
+  | { action: 'unfreeze'; taskId: string; reason: string }
+  | { action: 'stop'; taskId: string; reason?: string }
+  | { action: 'prune'; dryRun: boolean; olderThan?: string }
+  | { action: 'doctor' }
 export type PanelStateSnapshot = {
   focusedWorkspace: FocusedWorkspaceInfo | null
   global: CollaborationProfile
   workspaceOverride: CollaborationProfile | null
   effective: ResolvedCollaboration
-  runtime: { activeAgents: number; activeTasks: number; pendingReviews: number }
+  runtime: { activeAgents: number; activeTasks: number; pendingReviews: number; frozenLocks: number; pendingGates: number }
+  tasks: WorkbenchTask[]
+  gates: PendingGateInfo[]
+  frozenItems: FrozenLockInfo[]
+  workspaceMatrix: WorkspaceMatrixRow[]
+  profiles: Profiles
+  audit: AuditEntryInfo[]
+  syncOrca?: SyncOrcaPreview | null
+  doctor?: DoctorReport | null
+  prunePreview?: PrunePreview | null
 }
 export type Scope = 'global' | 'workspace'
 type Target = { scope: Scope; workspaceKey?: string }
 
 declare module 'orca' {
   interface PluginRequests {
+    'triad.profiles.save': { input: { profiles: Profiles }; output: PanelStateSnapshot }
+    'triad.action.run': {
+      input: ActionRequest
+      output: { snapshot: PanelStateSnapshot; output: Record<string, unknown>; message: string }
+    }
     'triad.state.get': { input?: Record<string, never>; output: PanelStateSnapshot }
     'triad.config.save': { input: Target & { profile: CollaborationProfile }; output: PanelStateSnapshot }
     'triad.workspace.reset': { input: { workspaceKey?: string }; output: PanelStateSnapshot }

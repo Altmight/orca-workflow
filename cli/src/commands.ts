@@ -96,7 +96,10 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   const input = parse(argv)
   const {positionals:[command, arg, value], options:o, required} = input
   const config = loadConfig()
-  if (command === 'sync-orca') return syncOrca(config,{bot:o.bot as Bot | undefined, apply:!!o.apply},hostCall)
+  if (command === 'sync-orca') return syncOrca(config,{
+    bot:o.bot as Bot | undefined, apply:!!o.apply,
+    expectedCurrent:o['expected-current'], expectedDesired:o['expected-desired']
+  },hostCall)
   const envId = process.env.ORCA_WF_WORKSPACE || process.env.TRIAD_WF_WORKSPACE
   const envMode = process.env.ORCA_WF_MODE || process.env.TRIAD_WF_MODE
   const context = workspaceKey(o.workspace || envId || process.cwd())

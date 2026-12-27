@@ -36,10 +36,20 @@ function setBotAgent(runCli: typeof orcaCli, bot: Bot, desired: string) {
   if (listedAgent(rows,bot,failure) !== desired) throw failure
 }
 
-export function syncOrca(config: RuntimeConfig, options: { bot?: Bot; apply?: boolean }, runCli = orcaCli) {
+type SyncOptions = { bot?: Bot; apply?: boolean; expectedCurrent?: string; expectedDesired?: string }
+
+export function syncOrca(config: RuntimeConfig, options: SyncOptions, runCli = orcaCli) {
+  const {expectedCurrent,expectedDesired} = options
+  const guarded = expectedCurrent !== undefined || expectedDesired !== undefined
+  if (guarded && (!options.apply || !options.bot || !exactToken(expectedCurrent) || !exactToken(expectedDesired))) {
+    throw new Error('Expected both agent IDs for a guarded single-bot apply')
+  }
   const targets: Bot[] = options.bot ? [options.bot] : ['lead','scholar']
+  // For a guarded write, make the live bot list the final host read before bot set.
+  const installedAgents = () => hostRows(runCli(['agent','installed']), 'agents')
+  const checkedAgents = guarded ? installedAgents() : undefined
   const live = hostRows(runCli(['bot','list']), 'bots',targets)
-  const installed = hostRows(runCli(['agent','installed']), 'agents')
+  const installed = checkedAgents ?? installedAgents()
   const bots = targets.map(bot => {
     const { profile, source } = resolveRuntimeCollaboration(config, {
       bot, workspace: bot, mode: resolveMode(config,bot,bot)
@@ -49,6 +59,12 @@ export function syncOrca(config: RuntimeConfig, options: { bot?: Bot; apply?: bo
     const status = !desired ? 'skipped' : !current ? 'missing' : current === desired ? 'in_sync' : 'drift'
     return { bot, source, current, desired, status, applied: false }
   })
+  if (guarded) {
+    const row = bots[0]
+    if (row.status !== 'drift' || row.current !== expectedCurrent || row.desired !== expectedDesired) {
+      throw new Error('Stale sync-orca preview for ' + row.bot + '. Check the current and desired agents again before applying.')
+    }
+  }
   const changes = bots.filter(bot => bot.status === 'drift')
   const warning = changes.length ? 'Switching agents clears each changed bot’s previous model and options.' : undefined
   if (options.apply) {

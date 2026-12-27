@@ -117,12 +117,15 @@ export function applyCollaboratorToggle(profile: CollaborationProfile, id: Colla
   })
 }
 
+export function activeRoleAgents(profile: CollaborationProfile): CollaboratorId[] {
+  const assigned = Object.values(profile.roles)
+  return collaborators.filter(id => assigned.includes(id))
+}
+
 export function applyRoleChange(profile: CollaborationProfile, role: Role, agent: RoleAgent) {
   if (profile.roles[role] === agent || (agent !== 'none' && !eligible[role].includes(agent))) return profile
-  return normalizeProfile({
-    ...profile, preset: 'custom', roles: { ...profile.roles, [role]: agent },
-    collaborators: agent === 'none' ? profile.collaborators : [...profile.collaborators, agent]
-  })
+  const next = { ...profile, roles: { ...profile.roles, [role]: agent } }
+  return normalizeProfile({ ...next, preset: 'custom', collaborators: activeRoleAgents(next) })
 }
 
 export function resolveCollaboration(params: {
@@ -166,8 +169,10 @@ export function resolveRuntimeCollaboration(config: RuntimeConfig, context: Runt
 export function formatStatusBar(resolved: ResolvedCollaboration, workspaceLabel?: string) {
   const { mode, profile, source } = resolved
   const { leader, dev, review, research } = profile.roles
-  const roster = profile.collaborators.map(id => names[id]).join('+') || 'Solo'
-  const text = mode === 'off' ? 'Triad: OFF (Solo)' : 'Triad: ' + mode.toUpperCase() + ' · ' + roster
+  const assigned = activeRoleAgents(profile)
+  const tag = profile.preset === 'custom' ? 'CUSTOM' : mode.toUpperCase()
+  const roster = (assigned.length ? assigned : profile.collaborators).map(id => names[id]).join('+') || 'Solo'
+  const text = mode === 'off' ? 'Triad: OFF (Solo)' : 'Triad: ' + tag + ' · ' + roster
   const scope = source === 'workspace' ? 'Workspace override' : 'Global default'
   const tooltip = scope + ' · ' + profile.preset + ' | Leader: ' + names[leader] + ' | Dev: ' + names[dev] +
     ' | Review: ' + names[review] + ' | Research: ' + names[research] + ' | Configure collaborators in Triad Collaboration (right sidebar)' +

@@ -1,6 +1,13 @@
 // Orca's typeRoots cover the plugin API only. These are the built-ins used
 // by the trusted worker and its Node test fixture.
 declare module 'node:fs' {
+  export function existsSync(path: string): boolean
+  export function watch(path: string, callback: (event: string, file: string | null) => void): {
+    unref(): void
+    close(): void
+    on(event: 'error', callback: (error: Error) => void): void
+  }
+  export function readdirSync(path: string): string[]
   export function mkdirSync(path: string, options: { recursive: true }): string | undefined
   export function readFileSync(path: string, encoding: 'utf8'): string
   export function writeFileSync(path: string, value: string, options: { flag: 'wx'; mode: number }): void
@@ -26,7 +33,12 @@ declare module 'node:crypto' {
   export function randomUUID(): string
 }
 declare module 'node:process' {
-  const process: { pid: number; platform: string; env: Record<string, string | undefined> }
+  const process: { execPath: string; pid: number; platform: string; env: Record<string, string | undefined> }
   export default process
 }
 interface ImportMeta { readonly dirname: string }
+declare module 'node:child_process' {
+  export function execFile(executable: string, args: string[], options: {
+    shell: false; timeout: number; maxBuffer: number; env: Record<string, string | undefined>
+  }, callback: (error: Error | null, stdout: string, stderr: string) => void): void
+}

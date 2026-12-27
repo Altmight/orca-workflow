@@ -67,6 +67,10 @@ Team dev inherits research delegation unless you pass `--delegation`.
 orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]
 ```
 
+To apply a preview for one bot, include both agent IDs from its drift row.
+For example, `orca-wf sync-orca --bot lead --apply --expected-current codex --expected-desired antigravity`
+stops before `bot set` if the live agent or configured leader has changed.
+
 By default this reads `orca bot list` and `orca agent installed` and reports
 both bots. JSON includes CLI dispatch, plugin hooks, bot comparisons and the
 global default. The first two describe the shared configuration path. They
@@ -96,9 +100,11 @@ After dev settles, the CLI checks writable paths, rejects an empty diff
 unless you supply `--allow-empty`, and runs configured verification. A
 writable violation always blocks the transition, even with `--auto-rework`.
 An empty diff or failed check returns advice or dispatches one automatic
-rework. A clean result dispatches an independent review. The review uses
-`advance --criteria`, then the criteria saved at dev dispatch, then a
-summary of scope, changes and verification. Only the review reference and
+rework. A clean result dispatches an independent review. Both `dispatch review` and `advance`
+prefer explicit `--criteria`, then the criteria saved at dev dispatch.
+The default asks one reviewer to check **Spec & Scope** first (goal, writable
+paths and changed files), then **Quality & Regressions** (edge cases, tests,
+verification and residual risk). Only the review reference and
 bounded criteria are stored. The reviewer receives the full original goal.
 
 After review settles, `advance` reads the verdict or accepts a trusted
@@ -111,9 +117,16 @@ it has just started.
 ## Rework and authorization
 
 ```sh
-orca-wf rework parser --feedback-file fixes.txt --fresh
+orca-wf rework parser --feedback-file fixes.txt --escalate
 orca-wf authorize-rework parser --gate gate_ID --reason "Approved another revision"
 ```
+
+Opt in with `rework --escalate`, `finish --auto-rework --escalate` or
+`advance --auto-rework --escalate`. Each retry raises low → medium → high,
+capped at high. With no previous effort, the first retry of revision 1 uses
+medium. Later attempts or revisions start at high. Explicit `--effort` wins.
+A changed effort starts a fresh session and is saved on the task. Agent-specific
+tiers outside this ladder are preserved. Supply a model if Orca requires one.
 
 Supply either `--feedback text` or a UTF-8 `--feedback-file path`. Rework
 normally sends structured findings to the existing dispatch to reuse

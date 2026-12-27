@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import {
-  applyCollaboratorToggle, applyRoleChange, deriveMode, formatPromptPolicyAddendum, formatStatusBar,
+  activeRoleAgents, applyCollaboratorToggle, applyRoleChange, deriveMode, formatPromptPolicyAddendum, formatStatusBar,
   collaborators, eligible, normalizeProfile, normalizeStore, presetProfile, profileFromMode, resolveCollaboration,
   type CollaborationProfile
 } from './collaboration.ts'
@@ -94,14 +94,30 @@ test('DSH leadership preserves duo until an independent reviewer is assigned', (
   assert.equal(deriveMode(applyRoleChange(reviewed, 'review', 'none')), 'duo')
 })
 
-test('role changes add the agent and disabling a role keeps the roster', () => {
+test('role changes add the agent and disabling a sole role removes its agent', () => {
   const custom = applyRoleChange(duo, 'review', 'codex')
   assert.equal(custom.preset, 'custom')
   assert.deepEqual(custom.collaborators, [...collaborators])
   assert.equal(custom.roles.review, 'codex')
   const without = applyRoleChange(custom, 'review', 'none')
   assert.equal(without.roles.review, 'none')
-  assert.deepEqual(without.collaborators, custom.collaborators)
+  assert.deepEqual(without.collaborators, duo.collaborators)
+})
+
+test('status tracks occupied roles, including custom rosters with a staged checkbox', () => {
+  const next = applyRoleChange(team, 'research', 'codex')
+  assert.deepEqual(next.collaborators, ['antigravity', 'codex'])
+  const staged = applyCollaboratorToggle(next, 'dsh', true)
+  assert.deepEqual(staged.collaborators, [...collaborators])
+  assert.deepEqual(activeRoleAgents(staged), next.collaborators)
+  assert.equal(formatStatusBar(resolve(staged)).text, 'Triad: CUSTOM · AGY+Codex')
+  const shared = applyRoleChange(duo, 'research', 'codex')
+  assert.ok(shared.collaborators.includes('dsh'))
+  let empty = next
+  for (const role of ['research', 'leader', 'review', 'dev'] as const) empty = applyRoleChange(empty, role, 'none')
+  assert.deepEqual(empty.collaborators, [])
+  assert.equal(formatStatusBar(resolve(empty)).text, 'Triad: CUSTOM · Solo')
+  assert.equal(formatStatusBar(resolve({ ...empty, collaborators: ['dsh'] })).text, 'Triad: CUSTOM · DSH')
 })
 
 test('migration recognizes AGY aliases, keeps an explicit empty leader and repairs removed agents', () => {
@@ -120,7 +136,7 @@ test('migration recognizes AGY aliases, keeps an explicit empty leader and repai
   assert.equal(deriveMode(applyRoleChange(duo, 'research', 'antigravity')), 'team')
   assert.equal(deriveMode(applyRoleChange(duo, 'leader', 'codex')), 'team')
   assert.equal(formatPromptPolicyAddendum(resolve(applyRoleChange(team, 'leader', 'codex'))),
-    'Triad leader=codex collaborators=antigravity+codex+dsh dev=codex review=codex research=dsh researchDelegation=auto')
+    'Triad leader=codex collaborators=codex+dsh dev=codex review=codex research=dsh researchDelegation=auto')
 })
 
 test('explicit structured overrides win over legacy overrides then global settings', () => {
@@ -138,7 +154,7 @@ test('bounded status bar preserves scope, roles and panel hint even with long wo
   for (const [profile, text, tone] of [
     [team, 'Triad: TEAM · AGY+Codex+DSH', 'accent'], [duo, 'Triad: DUO · AGY+DSH', 'success'],
     [profileFromMode('off'), 'Triad: OFF (Solo)', 'neutral'],
-    [normalizeProfile({ preset: 'custom', collaborators: [], roles: { leader: 'none' } }), 'Triad: TEAM · Solo', 'accent']
+    [normalizeProfile({ preset: 'custom', collaborators: [], roles: { leader: 'none' } }), 'Triad: CUSTOM · Solo', 'accent']
   ] as const) {
     const status = formatStatusBar(resolve(profile), 'x'.repeat(400))
     assert.equal(status.text, text)
