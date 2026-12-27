@@ -3,10 +3,11 @@ import { readFileSync } from 'node:fs'
 import { constants } from 'node:os'
 import { getSystemErrorMap } from 'node:util'
 import { preflight } from './dispatch.ts'
-import { checked, exitConfirmed, getOuterEnvelope, isAmbiguousLifecycle, isUncertainSendText, requireRelease,
+import { launchModel, ModelLookupError } from './models.ts'
+import { checked, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isUncertainSendText, orca, orcaCli, requireRelease,
   reviewSettled, scanOrcaValues, selectorPath, showWorker, startWorker, UNRESUMABLE_MESSAGE,
   UncertainStart, type Adapter } from './orca-adapter.ts'
-import { activeDev, assertUnchanged, checkFrozen, clearReservation, failReservation, reserve, task, transaction, type State, type Task } from './state.ts'
+import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, reserve, task, transaction, type State, type Task } from './state.ts'
 import { changedPathsSinceDev, directory } from './workspace.ts'
 import { excerpt } from './verification.ts'
 
@@ -36,21 +37,105 @@ export function unlockCommand(dev: Task) {
   return 'orca-wf authorize-rework ' + dev.id + ' --gate ' + dev.pendingGateId + " --reason '<reason>'"
 }
 
-export function authorize(id: string, gateId: string, reason: string) {
-  return transaction(state => {
-    const dev = activeDev(state,id)
-    if (!dev.pendingGateId || dev.pendingGateId !== gateId) throw new Error('No matching pending gate for ' + id)
-    const at = new Date().toISOString()
-    dev.rev = (dev.rev ?? 1) + 1
-    dev.reworkUsed = 0
-    delete dev.pendingGateId
-    delete dev.gateId
-    dev.lastAuthorizedGate = {gateId,reason,at,rev:dev.rev}
-    dev.nextReworkFresh = true
-    state.audit.push({at,task:id,action:'authorize-rework',reason:gateId + ': ' + reason})
-    return {id,rev:dev.rev,reworkUsed:0,maxRework:dev.maxRework,gateId,nextReworkFresh:true,
-      text:id + ' authorized revision ' + dev.rev + '. Next rework starts fresh.'}
+const gateOutcomes = new Set([
+  'resolved','ok','succeeded','success','completed','done','closed','approved','accepted','applied'
+])
+const gateCodes = new Set(['ok','resolved','success','succeeded','0','200'])
+const rpcUuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+
+function confirmResolution(report: ReturnType<Adapter>, id: string) {
+  if (!plainObject(report)) throw new Error('Invalid gate-resolve response')
+  // checked() also serves worker reads where failure codes can describe the worker.
+  // Enforce gate-specific semantics here. scanOrcaValues follows the merged
+  // report's outer envelope. Include its original result to verify both IDs
+  // and any fields that were shadowed during unwrapping.
+  const outer = getOuterEnvelope(report)
+  const result = outer ? getRawResult(report) : report.result
+  const root = outer ? [report,{result}] : report
+  let confirmed = false
+  const complete = scanOrcaValues(root,() => {},(owner,key,value) => {
+    if (Array.isArray(owner)) return true
+    const row = owner as Record<string,unknown>
+    function reject(): never {
+      const detail = [row.reason,row.message,value].find(v =>
+        typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.trim()))
+      throw new Error('Orca gate-resolve rejected: ' + key + (detail != null ? ' (' + detail + ')' : ''))
+    }
+    switch (key) {
+      case 'gate': case 'data':
+        if (!plainObject(value) || !Object.keys(value).length) reject()
+        break
+      case 'id': case 'gateId': case 'gate_id':
+        // The original inner result is checked separately, including its own id.
+        if ((owner === report || owner === outer) && key === 'id' && plainObject(result) &&
+            exactToken(value) && rpcUuid.test(value)) break
+        if (value !== id) reject()
+        break
+      case 'ok': case 'resolved': case 'success': case 'accepted': case 'applied': case 'updated': case 'succeeded':
+        if (value !== true) reject()
+        confirmed = true
+        break
+      case 'changed': case 'reachable': case 'synced': case 'committed': case 'allowed': case 'authorized':
+      case 'permitted': case 'found': case 'matched': case 'valid': case 'done': case 'completed':
+        // Reachability and other prerequisites alone do not confirm resolution.
+        if (value !== true) reject()
+        break
+      case 'result': case 'state': case 'status': case 'outcome': case 'verdict': case 'decision': case 'action':
+        if (key === 'result' && plainObject(value) && Object.keys(value).length) break
+        if (!exactToken(value) || !gateOutcomes.has(value.toLowerCase())) reject()
+        confirmed = true
+        break
+      case 'denied': case 'rejected': case 'failed': case 'skipped': case 'pending':
+      case 'unchanged': case 'aborted': case 'cancelled': case 'canceled':
+      case 'refused': case 'unreachable': case 'blocked': case 'open': case 'timeout': case 'timedOut':
+      case 'invalid': case 'forbidden': case 'unauthorized': case 'notFound': case 'missing':
+      case 'conflict': case 'dryRun': case 'dry_run': case 'errored':
+        if (value !== false) reject()
+        break
+      case 'error': case 'errors': case 'failure': case 'failureReason': case 'failureKind':
+      case 'rejection': case 'denial': case 'refusal':
+        if (value != null && value !== false && value !== '' && !(Array.isArray(value) && !value.length)) reject()
+        break
+      case 'code': case 'errorCode': case 'error_code': case 'reasonCode': case 'statusCode':
+        if (typeof value === 'number') {
+          if (value !== 0 && !(Number.isInteger(value) && value >= 200 && value <= 299)) reject()
+        } else if (!exactToken(value) || !gateCodes.has(value)) reject()
+        break
+    }
+    return true
   })
+  if (!complete || !confirmed) throw new Error('Orca did not confirm gate resolution: ' + id)
+}
+
+export function authorize(id: string, gateId: string, reason: string, call: Adapter = orca) {
+  const clean = reason.trim()
+  if (!clean) throw new Error('Missing --reason')
+  const approval = {operation:'authorize-rework',gateId,reason:clean,at:new Date().toISOString()} as const
+  const pending = transaction(state => {
+    const dev = activeDev(state,id)
+    if (!gateId.trim() || (dev.pendingGateId !== gateId && dev.gateId !== gateId)) {
+      throw new Error('No matching pending gate for ' + id)
+    }
+    if (!exactToken(dev.gateId)) return {local:applyGateResult(state,dev,approval)}
+    return {remoteGateId:dev.gateId, reserved:reserve(dev,'authorize-rework')}
+  })
+  let dev: Task
+  let sync
+  if (pending.local) dev = pending.local
+  else {
+    const {remoteGateId, reserved} = pending
+    let orcaGateError: string | undefined
+    try {
+      confirmResolution(call(['gate-resolve','--id',remoteGateId,'--resolution',clean],reserved.cwd),remoteGateId)
+    } catch (error) {
+      orcaGateError = (error instanceof Error ? error.message : String(error)) || 'Orca gate-resolve failed'
+    }
+    sync = {orcaGateId:remoteGateId,orcaGateResolved:!orcaGateError,...(orcaGateError && {orcaGateError})}
+    dev = finalizeGate(reserved,{...approval,sync})
+  }
+  return {id,rev:dev.rev,reworkUsed:0,maxRework:dev.maxRework,gateId,nextReworkFresh:true,...sync,
+    text:id + ' authorized revision ' + dev.rev + '. Next rework starts fresh.' +
+      (sync?.orcaGateError ? ' Orca gate not resolved: ' + sync.orcaGateError : '')}
 }
 
 function humanGate(dev: Task, call: Adapter, summary: string): never {
@@ -61,23 +146,21 @@ function humanGate(dev: Task, call: Adapter, summary: string): never {
       const current = activeDev(state,dev.id,dev)
       current.pendingGateId = current.gateId || 'gate_' + randomUUID().replaceAll('-','')
       state.audit.push({at:new Date().toISOString(),task:dev.id,action:'gate-required',reason:current.pendingGateId})
-      return current
+      // Prevent approval from overtaking gate-create before we know the native ID.
+      return current.gateId ? current : reserve(current,'gate-create')
     })
     if (!dev.gateId) {
-      let remote
+      let remote: unknown
       try {
-        const result = checked(call(['gate-create','--task',dev.orcaTaskId,'--question',
+        const result = hostResult(call(['gate-create','--task',dev.orcaTaskId,'--question',
           'Rework limit reached for ' + dev.id + '. Decide next revision: ' + summary],dev.cwd))
         remote = result.gateId ?? result.gate?.id ?? result.gate?.gateId ?? result.id
       } catch { /* The local gate remains authoritative. */ }
-      if (remote) dev = transaction(state => {
-        const current = activeDev(state,dev.id,dev)
-        current.gateId = remote
-        return current
-      })
+      dev = finalizeGate(dev,{operation:'gate-create',remoteGateId:exactToken(remote) ? remote : undefined})
     }
   }
-  throw new Error('Rework limit reached. Human gate ' + (dev.gateId ?? dev.pendingGateId) + '. ' + unlockCommand(dev))
+  throw Object.assign(new Error('Rework limit reached. Human gate ' + (dev.gateId ?? dev.pendingGateId) + '. ' + unlockCommand(dev)),
+    {gateId:dev.pendingGateId,orcaGateId:dev.gateId,suggestedCommand:unlockCommand(dev)})
 }
 
 const REJECTION_FIELDS = new Set(['error','message','code','reason','detail','details','result','data','payload'])
@@ -254,12 +337,12 @@ function noReview(state: State, dev: Task) {
   if (running) throw new Error('Active review ' + running.id + '. Wait for its result or run orca-wf stop ' + running.id + ' before rework.')
 }
 
-export function manualRework(id: string, o: Options, call: Adapter) {
+export function manualRework(id: string, o: Options, call: Adapter, hostCall: Adapter = orcaCli) {
   const dev = transaction(state => activeDev(state,id))
   const feedback = o['feedback-file'] ? readFileSync(o['feedback-file'],'utf8').replace(/^\uFEFF/,'') : o.feedback
   if (!feedback?.trim()) throw new Error('Missing --feedback or --feedback-file')
   const advice = packet(dev,{source:'manual',summary:feedback})
-  return rework(dev,advice,o,call,feedback)
+  return rework(dev,advice,o,call,hostCall,feedback)
 }
 
 export function escalatedEffort(current?: string, nextAttempt = 1, rev = 1) {
@@ -269,7 +352,7 @@ export function escalatedEffort(current?: string, nextAttempt = 1, rev = 1) {
   return current // Preserve high and agent-specific tiers.
 }
 
-export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapter, fullFeedback?: string) {
+export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapter, hostCall: Adapter = orcaCli, fullFeedback?: string) {
   const id = dev.id
   const reserved = transaction(state => {
     const current = activeDev(state,id,dev)
@@ -279,8 +362,8 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
   })
   if (!reserved) return humanGate(dev,call,advice.summary)
   const freshAgent = dev.agent
-  const model = o.model ?? dev.model
-  const effort = o.effort ?? (o.escalate === 'true'
+  let model: string | undefined = o.model ?? dev.model
+  const effort = o.effort ?? (o.escalate === 'true' || dev.escalate
     ? escalatedEffort(dev.effort, advice.attempt, advice.rev) : dev.effort)
   let freshReason = o.fresh ? 'flag' : dev.nextReworkFresh ? 'new_revision' :
     model !== dev.model || effort !== dev.effort ? 'model_or_effort_changed' :
@@ -309,7 +392,8 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       else uncertain = false
     }
     if (freshReason) {
-      preflight(freshAgent,call,model)
+      model = launchModel(freshAgent,model,effort,hostCall,dev.cwd)
+      preflight(freshAgent,call,model,hostCall)
       if (dev.dispatchId) {
         const show = showWorker(call,dev)
         if (!reviewSettled(show)) throw new Error('Prior worker is still active or unverifiable: ' + dev.dispatchId)
@@ -373,7 +457,8 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
     })
     return {...current,reworkMode,freshReason,reworkRemaining:current.maxRework - current.reworkUsed}
   } catch (error) {
-    const frozen = uncertain || error instanceof UncertainStart || /outcome_unknown|time[ _-]?out|timed out|invalid orca response/i.test(String(error))
+    const frozen = uncertain || error instanceof UncertainStart ||
+      (!(error instanceof ModelLookupError) && /outcome_unknown|time[ _-]?out|timed out|invalid orca response/i.test(String(error)))
     const launch = started ?? (launchAttempted && error instanceof UncertainStart ? error : undefined)
     failReservation(reserved,error,frozen,launch)
   }

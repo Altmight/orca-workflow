@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { isAbsolute } from 'node:path'
+import { workspaceKey } from '../../plugin/src/runtime.ts'
+import { gitRoot } from './workspace.ts'
 
 export type Adapter = (args: string[], cwd: string) => Record<string, any>
 
@@ -105,10 +107,14 @@ export function getOuterEnvelope(value: unknown) {
   return OUTER_ENVELOPES.get(value as object)
 }
 
+export function getRawResult(report: Record<string,any>) {
+  return RAW_RESULTS.get(report)
+}
+
 export function orcaTimeoutMs(args: string[]) {
   const limit = Number(process.env.ORCA_CLI_TIMEOUT_MS)
   if (Number.isSafeInteger(limit) && limit > 0) return limit
-  return ['worker-show','worker-read','worktree'].includes(args[0]) ? 10000 : 60000
+  return ['worker-show','worker-read','worktree','gate-resolve'].includes(args[0]) ? 10000 : 60000
 }
 
 export const orca: Adapter = (args, cwd) => {
@@ -126,7 +132,7 @@ export function hostResult(report: Record<string,any>) {
   const outer = getOuterEnvelope(report)
   if (outer) checked(outer)
   // RPC metadata such as id belongs to the transport, not to a direct result map.
-  const data = checked(RAW_RESULTS.get(report) ?? (Object.hasOwn(report,'result') ? report.result : report))
+  const data = checked(getRawResult(report) ?? (Object.hasOwn(report,'result') ? report.result : report))
   if (typeof data !== 'object' || [outer ?? report,report,data].some(row => row.success === false ||
       ['error','failed','rejected'].includes(row.status))) {
     throw new Error('Invalid Orca response')
@@ -153,6 +159,31 @@ function plainRecord(value: unknown): value is Record<string,any> {
 
 export function exactToken(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value === value.trim()
+}
+
+export type OrcaRepo = {id:string; path:string; kind:string}
+
+export function listOrcaRepos(hostCall: Adapter = orcaCli): OrcaRepo[] {
+  const report = hostCall(['repo','list'],process.cwd())
+  const result = hostResult(report)
+  if ([getOuterEnvelope(report) ?? report,result].some(row => hostRejected(row,'read')) ||
+      !Array.isArray(result.repos) || !result.repos.every((r:unknown) =>
+        plainRecord(r) && exactToken(r.id) && typeof r.path === 'string' && r.path.trim() && typeof r.kind === 'string')) {
+    throw new Error('Invalid Orca repo list response')
+  }
+  return result.repos
+}
+
+export class AmbiguousRepo extends Error {}
+
+export function resolveOrcaRepoForCwd(cwd: string, hostCall: Adapter = orcaCli): string | undefined {
+  const root = gitRoot(cwd)
+  if (!root) return
+  const key = (path: string) => workspaceKey(path.replaceAll('\\','/')).replaceAll('\\','/').replace(/\/+$/,'')
+  const target = key(root)
+  const ids = new Set(listOrcaRepos(hostCall).filter(r => r.kind === 'git' && key(r.path) === target).map(r => r.id))
+  if (ids.size > 1) throw new AmbiguousRepo('Ambiguous Orca repo for ' + root + '. Pass --repo explicitly.')
+  if (ids.size) return 'id:' + ids.values().next().value
 }
 
 // All consumers must follow the same nested bot chain, including map entries
@@ -556,7 +587,8 @@ function uncertainOutcome(report: Record<string,any>, send: boolean) {
 
 export function checked(report: Report, operation?: string) {
   const send = operation === 'send'
-  if (!report || report.ok === false || (!send && report.error) || uncertainOutcome(report,send)) {
+  const emptyGateError = operation === 'gate-resolve' && Array.isArray(report?.error) && !report.error.length
+  if (!report || report.ok === false || (!send && report.error && !emptyGateError) || uncertainOutcome(report,send)) {
     throw orcaError(report ?? {message:'Empty response'})
   }
   return report

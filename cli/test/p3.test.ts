@@ -1,14 +1,16 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import childProcess, { execFileSync, spawnSync, type SpawnSyncOptions } from 'node:child_process'
+import { once } from 'node:events'
+import { Worker } from 'node:worker_threads'
 import { syncBuiltinESMExports } from 'node:module'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execute } from '../src/commands.ts'
 import { extractReviewVerdict, readReviewPages } from '../src/finish.ts'
 import { exitConfirmed, getOuterEnvelope, orca, reviewSettled, type Adapter } from '../src/orca-adapter.ts'
 import type { State, Task } from '../src/state.ts'
-import { escalatedEffort } from '../src/rework.ts'
+import { authorize, escalatedEffort } from '../src/rework.ts'
 import { runnerResult } from '../src/verification.ts'
 import { baseline } from '../src/workspace.ts'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
@@ -89,7 +91,12 @@ function setup(t: TestContext, send?: SendOutput) {
   const delays:number[] = []
   let now = Date.now()
   const timing = {now:()=>now,sleep:(ms:number)=>{unlocked(); delays.push(ms); now += ms}}
-  const run = (...args:string[]):any => execute(args,adapter,timing)
+  const host: Adapter = args => {
+    unlocked()
+    assert.deepEqual(args.slice(0,3),['agent','models','--agent'])
+    return {agent:args[3],models:[{id:'fixture-model',isDefault:true}]}
+  }
+  const run = (...args:string[]):any => execute(args,adapter,timing,host)
   const mode = (value:string) => run('mode','set',value,'--workspace',cwd)
   mode('team')
   const dev = (...flags:string[]):Task => run('dispatch','dev','--cwd',cwd,'--task','dev','--goal','Original task details','--writable','src',...flags)
@@ -101,7 +108,7 @@ function setup(t: TestContext, send?: SendOutput) {
     write('verify.cjs',"const fs = require('node:fs'); if(fs.existsSync(process.env.ORCA_WF_HOME + '/state.json.lock')) process.exit(88);\n" + script)
     return '"' + process.execPath + '" verify.cjs'
   }
-  return {root,cwd,home,file,state,edit,calls,mock,delays,run,mode,dev,step,retry,review,write,verify}
+  return {root,cwd,home,file,state,edit,calls,mock,delays,adapter,run,mode,dev,step,retry,review,write,verify}
 }
 
 test('advance default criteria retain verification command and both review stages', t => {
@@ -1773,4 +1780,447 @@ test('verify runner bounds both streams, kills a timed out tree and rejects malf
     assert.equal(malformed.ok,false)
     assert.match(malformed.summary,/runner failed.*status.*crash[\s\S]*invalid/)
   }
+})
+
+test('native gate sync accepts either ID and reserves approval without holding the state lock', t => {
+  const f = setup(t)
+  f.dev('--max-rework','0')
+  const approve = (id:string) => f.run('authorize-rework','dev','--gate',id,'--reason','  new evidence  ')
+  f.mock['gate-create'] = () => {
+    assert.throws(() => approve(f.state().tasks.dev.pendingGateId!),/busy/)
+    return {ok:true,result:{gate:{id:'gate_remote'}}}
+  }
+  for (const native of [false,true]) {
+    assert.throws(() => f.retry(),(e:any) => e.orcaGateId === 'gate_remote' && e.gateId.startsWith('gate_'))
+    const pending = f.step()
+    assert.equal(pending.orcaGateId,'gate_remote')
+    assert.notEqual(pending.gateId,pending.orcaGateId)
+    const id = native ? pending.orcaGateId : pending.gateId
+    f.mock['gate-resolve'] = () => {
+      assert.equal(f.state().tasks.dev.operation,'authorize-rework')
+      assert.throws(() => approve(id),/busy/)
+      return {ok:true,result:{gate:{id:'gate_remote',status:'resolved'}}}
+    }
+    const result = approve(id)
+    assert.deepEqual(f.calls.at(-1),['gate-resolve','--id','gate_remote','--resolution','new evidence'])
+    assert.equal(result.orcaGateResolved,true)
+    assert.equal(result.orcaGateId,'gate_remote')
+    assert.equal(result.gateId,id)
+    assert.equal(result.rev,native ? 3 : 2)
+    const {tasks:{dev},audit} = f.state()
+    assert.equal(dev.operation,undefined)
+    assert.equal(dev.operationId,undefined)
+    assert.equal(dev.pendingGateId,undefined)
+    assert.equal(dev.gateId,undefined)
+    assert.equal(dev.lastAuthorizedGate?.reason,'new evidence')
+    assert.equal(audit.at(-1)?.action,'authorize_rework')
+    assert.equal(audit.at(-1)?.orcaGateResolved,true)
+    assert.equal(audit.at(-1)?.gateId,id)
+  }
+})
+
+for (const operation of ['gate-create','gate-resolve']) for (const delayed of [false,true]) {
+  test(operation + ' keeps concurrent sub-research registration during ' + (delayed ? 'recovery' : 'finalization'),async t => {
+    const f = setup(t)
+    f.dev('--max-rework','0')
+    const sibling = f.run('dispatch','sub-research','--parent-task','dev','--goal','first')
+    if (operation === 'gate-resolve') {
+      f.edit(s => Object.assign(s.tasks.dev,{gateId:'remote',pendingGateId:'local'}))
+    }
+    // Start a real CLI dispatch before the gate is reserved. Pause only the
+    // mocked worker-start until the gate adapter is outside the state lock.
+    const phase = new Int32Array(new SharedArrayBuffer(4))
+    const worker = new Worker(`
+      const {parentPort,workerData:{commands,phase}} = require('node:worker_threads')
+      const {execute} = require(commands)
+      execute(['dispatch','sub-research','--parent-task','dev','--goal','second'],args => {
+        if (args[0] !== 'worker-start') throw new Error('Unexpected call')
+        parentPort.postMessage('reserved')
+        if (Atomics.wait(phase,0,0,10000) === 'timed-out') throw new Error('Gate did not start')
+        return {dispatchId:'concurrent',taskId:'task_concurrent'}
+      })
+      Atomics.store(phase,0,2)
+      Atomics.notify(phase,0)
+    `,{eval:true,env:{...process.env},workerData:{commands:join(import.meta.dirname,'../src/commands.ts'),phase}})
+    try {
+      assert.deepEqual(await once(worker,'message'),['reserved'])
+      process.env.ORCA_WF_LOCK_RETRIES = '0'
+      let during:Task | undefined
+      f.mock[operation] = () => {
+        Atomics.store(phase,0,1)
+        Atomics.notify(phase,0)
+        Atomics.wait(phase,0,1,10000)
+        during = f.state().tasks.dev
+        if (delayed) writeFileSync(f.file + '.lock','other')
+        return operation === 'gate-create' ? {gateId:'remote'} : {ok:true,result:{gateId:'remote',outcome:'resolved'}}
+      }
+      const run = () => operation === 'gate-create' ? f.retry() :
+        f.run('authorize-rework','dev','--gate','local','--reason','approved')
+      if (delayed) {
+        assert.throws(run,/Recovery receipt/)
+        rmSync(f.file + '.lock')
+        f.run('status')
+      } else if (operation === 'gate-create') {
+        assert.throws(run,/Human gate remote/)
+      } else assert.equal(run().orcaGateResolved,true)
+      assert.equal(Atomics.load(phase,0),2)
+      assert.equal(during?.operation,operation === 'gate-create' ? 'gate-create' : 'authorize-rework')
+      const {tasks,audit,frozen} = f.state()
+      const {dev} = tasks
+      assert.deepEqual(dev.children,during!.children)
+      assert.equal(dev.children.length,2)
+      assert.equal(dev.children[0],sibling.id)
+      assert.equal(tasks[dev.children[1]].dispatchId,'concurrent')
+      assert.deepEqual(frozen,{})
+      assert.equal(dev.operation,undefined)
+      assert.equal(dev.operationId,undefined)
+      assert.equal(f.calls.filter(args => args[0] === operation).length,1)
+      if (operation === 'gate-create') {
+        assert.equal(dev.gateId,'remote')
+        assert.equal(dev.pendingGateId,during!.pendingGateId)
+        assert.equal(dev.rev,1)
+      } else {
+        assert.equal(dev.rev,2)
+        assert.equal(dev.pendingGateId,undefined)
+        assert.equal(dev.gateId,undefined)
+        assert.equal(audit.findLast(a => a.action === 'authorize_rework')?.orcaGateResolved,true)
+      }
+    } finally { await worker.terminate() }
+  })
+}
+
+for (const operation of ['gate-create','gate-resolve']) {
+  test(operation + ' rejects lifecycle changes, replaced children and reservation takeovers',t => {
+    const f = setup(t)
+    f.dev('--max-rework','0')
+    const original = {...f.state().tasks.dev,children:['existing'],
+      ...(operation === 'gate-resolve' && {gateId:'remote',pendingGateId:'local'})}
+    for (const change of [
+      {status:'stopped'},{status:'accepted'},{status:'FROZEN'},{rev:2},{reworkUsed:1},{maxRework:4},
+      {pendingGateId:'new-local'},{gateId:'new-remote'},{dispatchId:'new-worker'},{orcaTaskId:'task_other'},
+      {worktree:'new-child'},{cwd:f.root},{workspace:f.root},{children:[]},{children:['changed','extra']},
+      {operationId:'replacement'},{operation:'stop'},{operation:undefined,operationId:undefined}
+    ]) {
+      f.edit(s => {s.tasks.dev = original})
+      f.mock[operation] = () => {
+        f.edit(s => Object.assign(s.tasks.dev,change))
+        return operation === 'gate-create' ? {gateId:'remote'} : {ok:true}
+      }
+      const run = () => operation === 'gate-create' ? f.retry() :
+        f.run('authorize-rework','dev','--gate','local','--reason','approved')
+      assert.throws(run,/Task changed during operation|Gate reservation replaced/,JSON.stringify(change))
+      const {tasks:{dev},audit} = f.state()
+      for (const [key,value] of Object.entries(change)) assert.deepEqual(dev[key as keyof Task],value)
+      if (!('operation' in change || 'operationId' in change)) assert.equal(dev.operation,undefined)
+      assert.equal(dev.lastAuthorizedGate,undefined)
+      assert.equal(dev.gateId,change.gateId ?? original.gateId)
+      assert.equal(dev.rev,change.rev ?? 1)
+      assert.ok(!audit.some(a => a.action === 'authorize_rework'))
+    }
+  })
+}
+
+for (const operation of ['gate-create','gate-resolve']) for (const failure of ['busy lock','write failure']) {
+  test(operation + ' replays the outcome once after finalization ' + failure,t => {
+    const f = setup(t)
+    f.dev('--max-rework','1')
+    f.retry()
+    process.env.ORCA_WF_LOCK_RETRIES = '0'
+    const lock = f.file + '.lock'
+    const approve = () => f.run('authorize-rework','dev','--gate',f.state().tasks.dev.pendingGateId!,'--reason','retry')
+    const result = {ok:true,result:{id:'remote',status:'resolved'}}
+    f.mock['gate-create'] = () => ({gateId:'remote'})
+    f.mock['gate-resolve'] = () => result
+    if (operation === 'gate-resolve') assert.throws(() => f.retry(),/Human gate/)
+    let blockWrite = false
+    if (failure === 'write failure') {
+      const rename = fs.renameSync
+      const mock = t.mock.method(fs,'renameSync',(from:fs.PathLike,to:fs.PathLike) => {
+        if (blockWrite && to === f.file) throw new Error('Failed state rename')
+        return rename(from,to)
+      })
+      syncBuiltinESMExports()
+      t.after(() => { mock.mock.restore(); syncBuiltinESMExports() })
+    }
+    f.mock[operation] = () => {
+      if (failure === 'busy lock') writeFileSync(lock,'other')
+      else blockWrite = true
+      return operation === 'gate-create' ? {gateId:'remote'} : result
+    }
+    assert.throws(operation === 'gate-create' ? () => f.retry() : approve,
+      /(?:Busy lock|Failed state rename).*Recovery receipt saved/)
+    const reserved = f.state().tasks.dev
+    const path = f.file + '.' + reserved.operationId + '.recovery.json'
+    assert.ok(existsSync(path))
+    assert.equal(reserved.operation,operation === 'gate-create' ? 'gate-create' : 'authorize-rework')
+    if (failure === 'busy lock') {
+      assert.equal(readFileSync(lock,'utf8'),'other')
+      rmSync(lock)
+    }
+    blockWrite = false
+    f.run('status')
+    const recovered = f.state().tasks.dev
+    assert.equal(recovered.status,'active')
+    assert.equal(recovered.operation,undefined)
+    assert.equal(recovered.operationId,undefined)
+    assert.equal(existsSync(path),false)
+    if (operation === 'gate-create') {
+      assert.equal(recovered.gateId,'remote')
+      assert.equal(recovered.pendingGateId,reserved.pendingGateId)
+      assert.equal(recovered.rev,1)
+      assert.equal(approve().orcaGateResolved,true)
+    }
+    f.run('status')
+    const {tasks:{dev},audit} = f.state()
+    assert.equal(dev.rev,2)
+    assert.equal(dev.reworkUsed,0)
+    assert.equal(dev.pendingGateId,undefined)
+    assert.equal(dev.gateId,undefined)
+    assert.equal(dev.lastAuthorizedGate?.reason,'retry')
+    assert.equal(audit.filter(a => a.action === 'authorize_rework').length,1)
+    assert.equal(audit.at(-1)?.orcaGateResolved,true)
+    assert.equal(f.calls.filter(args => args[0] === 'gate-create').length,1)
+    assert.equal(f.calls.filter(args => args[0] === 'gate-resolve').length,1)
+    assert.equal(f.retry().freshReason,'new_revision')
+  })
+}
+
+test('delayed approval retains a rejected native resolution and clears the local gate',t => {
+  const f = setup(t)
+  f.dev()
+  f.edit(s => Object.assign(s.tasks.dev,{pendingGateId:'local',gateId:'remote',reworkUsed:2}))
+  process.env.ORCA_WF_LOCK_RETRIES = '0'
+  f.mock['gate-resolve'] = () => {
+    writeFileSync(f.file + '.lock','other')
+    return {ok:true,data:{applied:false,reason:'already closed'}}
+  }
+  assert.throws(() => f.run('authorize-rework','dev','--gate','remote','--reason','retry'),/Recovery receipt/)
+  rmSync(f.file + '.lock')
+  f.run('status')
+  const {tasks:{dev},audit} = f.state()
+  assert.equal(dev.rev,2)
+  assert.equal(dev.operation,undefined)
+  assert.equal(dev.pendingGateId,undefined)
+  assert.equal(dev.gateId,undefined)
+  assert.equal(audit.at(-1)?.orcaGateResolved,false)
+  assert.match(audit.at(-1)?.orcaGateError ?? '',/already closed/)
+  assert.equal(f.calls.filter(args => args[0] === 'gate-resolve').length,1)
+})
+
+test('a delayed approval cannot unlock a changed gate', t => {
+  const f = setup(t)
+  f.dev()
+  f.edit(s => Object.assign(s.tasks.dev,{pendingGateId:'local',gateId:'remote'}))
+  process.env.ORCA_WF_LOCK_RETRIES = '0'
+  f.mock['gate-resolve'] = () => {
+    writeFileSync(f.file + '.lock','other')
+    return {ok:true}
+  }
+  assert.throws(() => f.run('authorize-rework','dev','--gate','local','--reason','ok'),/Recovery receipt/)
+  rmSync(f.file + '.lock')
+  f.edit(s => {s.tasks.dev.pendingGateId = 'new-local'})
+  f.run('status')
+  const {tasks:{dev}} = f.state()
+  assert.equal(dev.status,'FROZEN')
+  assert.equal(dev.operation,undefined)
+  assert.equal(dev.pendingGateId,'new-local')
+  assert.equal(dev.rev,1)
+  assert.equal(dev.lastAuthorizedGate,undefined)
+})
+
+const rpcRequestId = 'bbeb6514-4f2c-4fa7-9878-72bd7bbdbda1'
+
+for (const mode of ['authorize','CLI']) test(mode + ' reports native gate resolution independently of local approval', async t => {
+  const f = setup(t)
+  f.dev()
+  const gate = {id:'remote',status:'resolved'}
+  const cases: [boolean, Record<string,unknown>][] = [
+    [true,{ok:true}],
+    [true,{ok:true,result:gate}],
+    [true,{id:rpcRequestId,ok:true,result:{gate}}],
+    [true,{ok:true,result:{status:'resolved',warnings:[],pending:false,failed:false}}],
+    [true,{ok:true,code:'ok',result:{...gate,statusCode:204,error:[],errors:[],refused:false,reachable:true}}],
+    [false,{ok:true,result:{code:'permission_denied'}}],
+    [false,{ok:true,result:{code:'gate_not_found'}}],
+    [false,{ok:true,result:{refused:true}}],
+    [false,{ok:true,result:{unreachable:true}}],
+    [false,{ok:true,result:{changed:false}}],
+    [false,{ok:true,result:{reachable:false}}],
+    [false,{ok:true,result:{blocked:true}}],
+    [false,{ok:true,result:{dryRun:true}}],
+    [false,{id:rpcRequestId,ok:true,code:'forbidden',result:{...gate,code:'ok'}}],
+    [false,{ok:true,refused:true,result:{...gate,refused:false}}],
+    [false,{ok:true,result:{gate,data:{details:[{reasonCode:'run_required'}]}}}]
+  ]
+  if (mode === 'CLI') f.write('orchestration',`
+    if (process.argv[2] !== 'gate-resolve') process.exit(1)
+    console.log(process.env.GATE_RESPONSE)
+  `)
+  for (const [expected,response] of cases) await t.test(JSON.stringify(response),() => {
+    f.edit(s => Object.assign(s.tasks.dev,{pendingGateId:'local',gateId:'remote',reworkUsed:2}))
+    const rev = f.state().tasks.dev.rev
+    const result = mode === 'authorize' ? authorize('dev','local','go',() => response) :
+      JSON.parse(execFileSync(process.execPath,[join(import.meta.dirname,'../bin/orca-wf.mjs'),
+        'authorize-rework','dev','--gate','local','--reason','go','--json'],{
+        cwd:f.cwd,encoding:'utf8',env:{...process.env,ORCA_CLI_COMMAND:process.execPath,GATE_RESPONSE:JSON.stringify(response)}
+      }))
+    const {tasks:{dev},audit} = f.state()
+    const entry = audit.at(-1)!
+    assert.equal(entry.action,'authorize_rework')
+    assert.deepEqual([result.orcaGateResolved,entry.orcaGateResolved],[expected,expected])
+    assert.equal(entry.orcaGateError,result.orcaGateError)
+    if (expected) assert.equal(result.orcaGateError,undefined)
+    else assert.match(result.orcaGateError,/gate-resolve rejected: \w+/)
+    assert.equal(result.rev,rev + 1)
+    assert.equal(dev.rev,result.rev)
+    assert.equal(dev.reworkUsed,0)
+    assert.equal(dev.pendingGateId,undefined)
+    assert.equal(dev.gateId,undefined)
+    assert.equal(dev.operation,undefined)
+    assert.equal(dev.operationId,undefined)
+  })
+})
+
+test('gate resolution accepts consistent envelopes and rejects hidden contradictions after real adapter unwrapping', t => {
+  const f = setup(t)
+  f.dev()
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const gate = {id:'remote',status:'resolved'}
+  for (const [ok,response] of [
+    [true,{ok:true}], [true,{ok:true,result:gate}], [true,{ok:true,result:{gate}}],
+    [true,{id:rpcRequestId,ok:true,result:{gate}}],
+    [true,{id:rpcRequestId,ok:true,result:{...gate,outcome:'succeeded'}}],
+    [true,{ok:true,result:'RESOLVED'}],
+    [false,{id:rpcRequestId,ok:true,result:{...gate,id:'gate_other'}}],
+    [false,{id:rpcRequestId,ok:true,result:{gate:{...gate,id:rpcRequestId}}}],
+    [false,{id:rpcRequestId,ok:true,outcome:'denied',result:{...gate,outcome:'ok'}}],
+    [false,{ok:true,outcome:'resolved',result:{...gate,outcome:'failed'}}],
+    [false,{ok:true,result:{...gate,verdict:'rejected'}}],
+    [false,{ok:true,applied:false,result:{...gate,applied:true}}],
+    [false,{ok:true,id:'other',result:gate}],
+    [false,{ok:true,updated:true,result:{...gate,updated:false}}],
+    [false,{ok:true,result:{gate,data:{result:{resolved:false}}}}]
+  ] as const) {
+    f.edit(s => Object.assign(s.tasks.dev,{pendingGateId:'local',gateId:'remote'}))
+    writeFileSync(join(f.cwd,'orchestration'),'console.log(' + JSON.stringify(JSON.stringify(response)) + ')')
+    const result = execute(['authorize-rework','dev','--gate','local','--reason','go'],orca) as any
+    assert.equal(result.orcaGateResolved,ok,JSON.stringify(response))
+    assert.equal(!!result.orcaGateError,!ok)
+    const {tasks:{dev},audit} = f.state()
+    assert.equal(dev.operation,undefined)
+    assert.equal(audit.at(-1)?.orcaGateResolved,ok)
+    assert.equal(audit.at(-1)?.orcaGateError,result.orcaGateError)
+  }
+})
+
+test('positive resolution vocabulary, RPC UUIDs and empty diagnostics confirm in both result and audit',t => {
+  const f = setup(t)
+  f.dev()
+  const gate = {id:'remote',status:'resolved'}
+  const responses = [
+    {ok:true}, {id:rpcRequestId,ok:true,result:{gate}}, {ok:true,result:{...gate,outcome:'succeeded'}},
+    {succeeded:true,gate_id:'remote'}, {ok:true,errors:[],failure:null,error:false,failureReason:'',failed:false},
+    {ok:true,result:{state:'CLOSED',decision:'approved',action:'applied',verdict:'accepted'}},
+    {ok:true,result:{errorCode:'success',error_code:0,reasonCode:'resolved',statusCode:299}},
+    ...['ok','resolved','success','succeeded','0','200',0,200,204,299].map(code => ({ok:true,data:{code}})),
+    ...['resolved','ok','succeeded','success','completed','done','closed','approved','accepted','applied']
+      .flatMap(result => [{result},{data:{result:result.toUpperCase()}}])
+  ]
+  for (const response of responses) {
+    f.edit(s => Object.assign(s.tasks.dev,{gateId:'remote',pendingGateId:'local'}))
+    f.mock['gate-resolve'] = () => response
+    const result = f.run('authorize-rework','dev','--gate','remote','--reason','ok')
+    assert.equal(result.orcaGateResolved,true,JSON.stringify(response))
+    assert.equal(result.orcaGateError,undefined)
+    const {tasks:{dev},audit} = f.state()
+    assert.equal(audit.at(-1)?.orcaGateResolved,true)
+    assert.equal(audit.at(-1)?.orcaGateError,undefined)
+    assert.equal(dev.operation,undefined)
+    assert.equal(dev.pendingGateId,undefined)
+    assert.equal(dev.gateId,undefined)
+  }
+})
+
+test('denied, malformed, conflicting and offline gate resolutions always release the local reservation', t => {
+  const f = setup(t)
+  f.dev()
+  const cyclic:Record<string,unknown> = {ok:true,nested:{updated:false}}
+  cyclic.self = cyclic
+  const negative = ['pending','open','denied','failed','error','rejected','cancelled','canceled','timeout',
+    'blocked','skipped','not_found','unchanged','refused','aborted','invalid','unrecognized','', ' ok','done ']
+  const responses:unknown[] = [
+    {ok:false},{error:'deleted'},{status:'denied'},{status:'failed'},{status:'error'},
+    {resolved:false},{ok:true,result:{resolved:false}},{ok:true,result:{gate:{status:'denied'}}},
+    {status:'denied',result:{resolved:true}}, {}, new Error('unbound'),
+    {ok:true,applied:false},{ok:true,updated:false},{ok:false,error:{message:'denied'}},
+    {ok:true,result:{gate:{status:'pending'}}},{ok:true,result:{id:'gate_other',status:'resolved'}},
+    {ok:true,gateId:'remote '},{ok:true,data:{gate:{id:' remote'}}},{ok:true,id:null},
+    {ok:true,details:[{data:{result:{resolved:false}}}]},{ok:true,result:{errors:['denied']}},
+    {ok:true,data:{meta:{error:'unavailable'}}},{ok:true,data:{rejected:true,reason:'denied'}},
+    {ok:true,result:{outcome:'failed'}},{ok:true,result:{outcome:'denied'}},{ok:true,result:{verdict:'rejected'}},
+    {ok:true,result:{state:'pending'}},{ok:true,result:{failed:true}},{ok:true,result:{skipped:true}},
+    {ok:true,result:{failureKind:'denied'}},{ok:'false',result:{status:'resolved'}},{ok:true,result:'failed'},
+    {ok:true,gate_id:'other'},{ok:true,result:{gate_id:' remote'}},{ok:true,id:rpcRequestId},
+    {ok:true,id:rpcRequestId + ' ',result:{gate:{id:'remote',status:'resolved'}}},
+    {ok:true,result:{id:rpcRequestId,result:{status:'resolved'}}},
+    {ok:true,details:[{metadata:{decision:'deny'}}]},{ok:true,action:'pending'},{ok:true,outcome:'error'},
+    {ok:true,code:'outcome_unknown'},{ok:true,result:{code:'timeout'}},
+    ...['code','errorCode','error_code','reasonCode','statusCode'].flatMap(key =>
+      ['',' ok','200 ','201','unknown_code','consumer_fenced','conflict',-1,1,199,200.5,300,403,500,null,true,[]]
+        .map(value => ({ok:true,result:{data:{gate:{[key]:value}}}}))),
+    ...['changed','reachable','synced','committed','allowed','authorized','permitted','found','matched','valid','done','completed']
+      .map(key => ({ok:true,result:{data:{[key]:false}}})),
+    ...['ok','resolved','applied','updated','accepted','success','succeeded'].flatMap(key =>
+      [false,'false','true',0,null].map(value => ({ok:true,result:{data:{[key]:value}}}))),
+    ...['failed','rejected','denied','skipped','pending','unchanged','aborted','cancelled','canceled','error',
+      'refused','unreachable','blocked','open','timeout','timedOut','invalid','forbidden','unauthorized',
+      'notFound','missing','conflict','dryRun','dry_run','errored']
+      .map(key => ({ok:true,result:{data:{gate:{[key]:true}}}})),
+    ...['error','errors','errorCode','failure','failureReason','failureKind','rejection','denial','refusal'].flatMap(key =>
+      ['denied',['denied'],{message:'denied'},true].map(value => ({ok:true,details:[{[key]:value}]}))),
+    ...[...negative,1,false,null].flatMap(value =>
+      ['state','status','outcome','verdict','action','decision','result'].map(key =>
+        ({ok:true,result:{data:{gate:{[key]:value}}}}))),
+    null,undefined,true,1,'resolved',[],{ok:true,result:null},{ok:true,result:{}},{ok:true,gate:'remote'},cyclic
+  ]
+  for (const response of responses) {
+    f.edit(s => Object.assign(s.tasks.dev,{gateId:'remote',pendingGateId:'local',reworkUsed:2}))
+    f.mock['gate-resolve'] = () => {
+      if (response instanceof Error) throw response
+      return response as Record<string,any>
+    }
+    const result = f.run('authorize-rework','dev','--gate','local','--reason','ok')
+    assert.equal(result.orcaGateResolved,false,response === cyclic ? 'cyclic' : JSON.stringify(response))
+    assert.ok(result.orcaGateError)
+    const {tasks:{dev},audit} = f.state()
+    assert.equal(dev.operation,undefined)
+    assert.equal(dev.pendingGateId,undefined)
+    assert.equal(dev.gateId,undefined)
+    assert.equal(dev.reworkUsed,0)
+    assert.equal(dev.nextReworkFresh,true)
+    assert.equal(audit.at(-1)?.orcaGateError,result.orcaGateError)
+    assert.equal(audit.at(-1)?.orcaGateId,'remote')
+    assert.equal(audit.at(-1)?.orcaGateResolved,false)
+  }
+})
+
+test('escalation resolves the default tuple before releasing a worker and persists both launch flags', t => {
+  const f = setup(t)
+  f.dev()
+  f.edit(s => { s.tasks.dev.agent = 'dsh' })
+  const tuple = '["deepseek-account","deepseek-flash"]'
+  const retry = (host:Adapter) => execute(['rework','dev','--feedback','fix','--escalate'],f.adapter,{},host)
+  assert.throws(() => retry(() => ({agent:'dsh',models:[]})),/Cannot use --effort "medium".*without --model/)
+  assert.throws(() => retry(() => {throw new Error('Orca timed out')}),/could not resolve a default model/)
+  assert.equal(f.state().tasks.dev.status,'active')
+  assert.equal(f.state().tasks.dev.operation,undefined)
+  assert.equal(f.calls.length,1)
+  retry(args => {
+    assert.deepEqual(args,['agent','models','--agent','dsh','--worktree','path:' + f.cwd])
+    assert.equal(existsSync(f.file + '.lock'),false)
+    return {agent:'dsh',models:[{id:'first'},{id:tuple,isDefault:true}]}
+  })
+  assert.equal(flag(f.calls.at(-1)!,'--model'),tuple)
+  assert.equal(flag(f.calls.at(-1)!,'--effort'),'medium')
+  assert.equal(f.state().tasks.dev.model,tuple)
 })

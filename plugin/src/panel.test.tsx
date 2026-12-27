@@ -191,6 +191,7 @@ test('overview requires reasons, filters research sync and confirms task stops',
   const data = buildWorkbenchData({
     tasks: {
       t: { status: 'active', role: 'dev', workspace: 'demo', pendingGateId: 'g', agent: 'codex',
+        gateId: 'native', recipe: 'node-cli', orcaTaskId: 'task_t', deps: ['facts'], orcaDeps: ['task_facts'],
         maxRework: 2, reworkUsed: 2, updatedAt: '2026-01-01',
         verifyResult: { ok: false, summary: 'retry', exitCode: 1, at: '2026-01-01' } },
       other: { status: 'FROZEN', workspace: 'elsewhere', summary: 'worker missing' }
@@ -203,6 +204,10 @@ test('overview requires reasons, filters research sync and confirms task stops',
     return { snapshot: value, message: 'ok', output: {} }
   } }, async ui => {
     await ui.select(workbench, 'overview')
+    assert.ok(ui.find({ type: 'Text', text: /本地 g · Orca native/ }))
+    assert.ok(ui.find({ type: 'Badge', text: 'node-cli' }))
+    assert.ok(ui.find({ type: 'Text', text: 'Orca · task_t' }))
+    assert.ok(ui.find({ type: 'Text', text: '依赖 1 · facts' }))
     assert.equal(ui.find(button('同步调研')), null)
     assert.equal(ui.find(button('批准开启下一轮'))?.disabled, true)
     await ui.type({ label: '批准理由' }, 'retry')
@@ -257,7 +262,9 @@ test('role pickers track agent and model compatibility and persist drafts throug
     assert.deepEqual(saved[1].roleModels, { dev: { model: 'orchestrator' } })
     await ui.select(model, choices()[0].value)
     await ui.select(effort, 'high')
+    assert.ok(ui.find({ type: 'Text', text: /自动填入该代理的默认模型/ }))
     await ui.select(effort, choices()[0].value)
+    assert.equal(ui.find({ type: 'Text', text: /自动填入该代理的默认模型/ }), null)
     await ui.press(save)
     assert.equal(saved[2].roleModels, undefined)
     await ui.select({ label: '开发' }, 'none')

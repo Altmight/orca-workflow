@@ -57,7 +57,7 @@ function roleCard(role: Role, profile: CollaborationProfile, catalog: AgentModel
   const agent = profile.roles[role]
   const models = agent === 'none' ? [] : catalog.agents[agent]?.models ?? []
   const saved = profile.roleModels?.[role]
-  const defaultModel = models.find(m => m.isDefault)
+  const defaultModel = models.find(m => m.isDefault) ?? models[0]
   const selected = (value?: string) => value ? models.find(m => m.id === value) : defaultModel
   const efforts = selected(saved?.model)?.efforts ?? []
   // Orca rejects empty Select IDs. Keep the UI-only ID distinct from opaque saved values.
@@ -89,6 +89,9 @@ function roleCard(role: Role, profile: CollaborationProfile, catalog: AgentModel
       onChange={value => edit(applyRoleModelChange(profile, role, {
         model: saved?.model, effort: value === inherit ? undefined : value
       }))} />}
+    {agent !== 'none' && !saved?.model && saved?.effort && <Text size="sm" muted>
+      派发时会自动填入该代理的默认模型，使所选思考深度生效。
+    </Text>}
   </Box>
 }
 

@@ -12,6 +12,10 @@ Open **Triad Collaboration** in the right sidebar for the native **Triad Control
 The workbench remembers the last tab for each workspace.
 
 - **总览** shows workers, reviews, verification output and recent tasks.
+  Task rows include the recipe, native task ID and dependencies when present.
+  Pending approvals show the local and native gate IDs. Approval attempts
+  Orca `gate-resolve` and reports whether it succeeded. Local approval
+  stands if remote sync fails.
   **同步任务状态** reconciles research workers in the selected scope. Enter a
   reason to approve rework or unfreeze a task. Check worker exit before
   unfreezing. Stopping a task requires confirmation.
@@ -25,7 +29,12 @@ inspect the catalog. Unavailable saved IDs stay visible. Changing an agent
 clears that role's choices. Changing a model clears an unsupported effort.
 **跟随默认** removes the corresponding override. Model choices preserve Team
 and Duo presets. Dispatch resolves each field from explicit flags, then
-`roleModels`, then legacy Settings. DSH accepts both slash and JSON pair IDs.
+the dev recipe, `roleModels` and legacy Settings. With explicit `--effort`
+and no model, dispatch and fresh rework fill in the agent's default model. DSH accepts both slash and JSON pair IDs.
+
+Use `orca-wf recipes --cwd .` to inspect templates, `dispatch dev --recipe`
+to choose one and `--deps` to link Orca prerequisites. For new child worktrees,
+the CLI matches the Git root automatically or accepts an explicit `--repo`.
 
 The worker watches the runtime directory. Use refresh if watching is unavailable.
 Actions use the CLI checkout referenced by the bootstrap shim. Keep that checkout

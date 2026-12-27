@@ -510,7 +510,13 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       await refresh()
       throw new Error('部分调研任务同步失败 · ' + output.errors.slice(0, 3).join(' / '))
     }
-    const message = typeof output.text === 'string' ? output.text : request.action + ' 已完成'
+    let message = typeof output.text === 'string' ? output.text : request.action + ' 已完成'
+    if (request.action === 'authorize-rework') {
+      message = output.orcaGateResolved === true ? '已批准返工并同步解除 Orca 门禁'
+        : output.orcaGateResolved === false ? '本地返工已批准，但 Orca 门禁未同步解除: ' +
+          (typeof output.orcaGateError === 'string' && output.orcaGateError.trim() || '未收到解除确认')
+        : '已批准返工'
+    }
     return { snapshot: await refresh(), output, message }
   }
 

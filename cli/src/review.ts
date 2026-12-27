@@ -1,6 +1,6 @@
 import { collaborators } from '../../plugin/src/collaboration.ts'
 import { readSettledVerdict, readVerdict } from './finish.ts'
-import type { Adapter } from './orca-adapter.ts'
+import { type Adapter, orcaCli } from './orca-adapter.ts'
 import { packet, rework } from './rework.ts'
 import { activeDev, assertUnchanged, available, release, task, transaction, type State, type Task } from './state.ts'
 import { afterVerification, prepareVerification } from './verification.ts'
@@ -122,7 +122,7 @@ export function accept(id: string, note: string, modeFor: (workspace:string) => 
 }
 
 // advance passes an already polled pair. Explicit finish still requires an active review.
-export function finish(id: string, o: Options, call: Adapter, polled?: {dev:Task; review:Task}) {
+export function finish(id: string, o: Options, call: Adapter, polled?: {dev:Task; review:Task}, hostCall: Adapter = orcaCli) {
   let {dev,review} = transaction(state => polled ? revalidate(state,polled.dev,polled.review) : pair(state,id,o['review-task']))
   const persisted = review.status === 'completed'
   const raw = persisted ? review : polled ? readVerdict(call,review,o['report-file']) :
@@ -159,7 +159,7 @@ export function finish(id: string, o: Options, call: Adapter, polled?: {dev:Task
   if (!o['auto-rework']) return {...result(polled ? 'review_failed' : 'review-failed'),
     reworkAdvice:advice,suggestedCommand:'orca-wf advance ' + id + ' --auto-rework',
     reworkUsed:dev.reworkUsed,reworkRemaining:dev.maxRework - dev.reworkUsed}
-  const updated = rework(dev,advice,o,call)
+  const updated = rework(dev,advice,o,call,hostCall)
   return {...result(polled ? 'rework_dispatched' : 'rework-dispatched'),trigger:'review',...reworkInfo(updated)}
 }
 

@@ -9,6 +9,7 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 const str = (v: unknown) => typeof v === 'string' ? v : ''
+const refs = (value: unknown): string[] => Array.isArray(value) ? value.map(str).filter(id => id.trim()) : []
 const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0
 const time = (v: string) => Date.parse(v) || 0
 
@@ -193,9 +194,13 @@ export function buildWorkbenchData(stateJson: unknown, config: RuntimeConfig,
       ok: v.ok, at: str(v.at), exitCode: typeof v.exitCode === 'number' ? v.exitCode : null,
       summary: str(v.summary).slice(0, 1500)
     } : undefined
+    const recipe = str(t.recipe), orcaTaskId = str(t.orcaTaskId), gateId = str(t.gateId)
+    const deps = refs(t.deps), orcaDeps = refs(t.orcaDeps)
     const parent = str(t.parent), pendingGateId = str(t.pendingGateId), verdict = str(t.verdict)
     return {
       id, workspace, cwd, status, mode: str(t.mode), role: str(t.role), agent: str(t.agent),
+      ...(recipe && { recipe }), ...(orcaTaskId && { orcaTaskId }), ...(gateId && { gateId }),
+      ...(deps.length && { deps }), ...(orcaDeps.length && { orcaDeps }),
       ...(parent && { parent }), ...(pendingGateId && { pendingGateId }),
       rev: count(t.rev) || 1, reworkUsed: count(t.reworkUsed), maxRework: count(t.maxRework),
       createdAt: str(t.createdAt), updatedAt: str(t.updatedAt) || str(t.completedAt) || str(t.createdAt),
@@ -212,7 +217,8 @@ export function buildWorkbenchData(stateJson: unknown, config: RuntimeConfig,
   const gates: PendingGateInfo[] = []
   for (const t of tasks) {
     const { id, pendingGateId, workspace, rev, reworkUsed, maxRework, summary } = t
-    if (pendingGateId) gates.push({ taskId: id, gateId: pendingGateId, workspace, rev, reworkUsed, maxRework, summary })
+    if (pendingGateId) gates.push({ taskId: id, gateId: pendingGateId, ...(t.gateId && { orcaGateId: t.gateId }),
+      workspace, rev, reworkUsed, maxRework, summary })
   }
   const frozenItems: FrozenLockInfo[] = Array.from(frozen, ([id, path]) => {
     const t = byId.get(id)

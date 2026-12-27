@@ -930,10 +930,34 @@ test('actions serialize, recover from errors, refresh state and preserve reports
   }, {}, undefined, runner)
 })
 
+test('Overview distinguishes local approval from confirmed native gate resolution', async () => {
+  const request = { action: 'authorize-rework', taskId: 'checkout', gateId: 'gate_checkout', reason: 'fix' } as const
+  for (const [output, message] of [
+    [{ orcaGateResolved: true }, '已批准返工并同步解除 Orca 门禁'],
+    [{ orcaGateResolved: false, orcaGateError: 'offline' }, '本地返工已批准，但 Orca 门禁未同步解除: offline'],
+    [{}, '已批准返工']
+  ] as const) {
+    await fixture(async worker => {
+      const result = await worker.request('triad.action.run', request)
+      assert.equal(result.message, message)
+    }, {}, undefined, async r => {
+      assert.deepEqual(r, request)
+      return { text: 'authorized revision', ...output }
+    })
+  }
+})
+
 test('memory checks serve stored tasks, ignore injected runners and leave the home empty', () =>
   fixture(async worker => {
     const state = await worker.request('triad.state.get')
     assert.equal(state.gates[0].gateId, 'gate_checkout')
+    assert.equal(state.gates[0].orcaGateId, 'gate_native')
+    const task = state.tasks.find(t => t.id === 'checkout')!
+    assert.equal(task.recipe, 'node-cli')
+    assert.equal(task.orcaTaskId, 'task_checkout')
+    assert.deepEqual(task.deps, ['metrics'])
+    assert.deepEqual(task.orcaDeps, ['task_metrics'])
+    assert.equal(task.gateId, 'gate_native')
     assert.equal(state.frozenItems[0].id, 'docs')
     assert.equal(state.agentModels.status, 'ready')
     assert.equal((await worker.request('triad.models.probe', { force: true })).agentModels.status, 'ready')

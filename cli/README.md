@@ -32,6 +32,11 @@ If the CLI cannot commit a worker receipt, it reports the dispatch ID and
 saves a reservation-specific `state.json.*.recovery.json` beside the state
 file. The next state transaction recovers the ID and freezes the task.
 Run `status --full` after contention clears and inspect Orca before unfreezing.
+Gate creation and approval also save receipts if finalization fails.
+The next state transaction applies the recorded outcome once without
+calling Orca again. A sub-research worker that registers during gate
+processing keeps its place in the child list. Conflicting task changes
+freeze the task for inspection during recovery.
 
 Stopping a worker requires fresh exit evidence from `worker-show`, including
 a released terminal on a settled worker. The CLI attempts `worker-release`
@@ -61,14 +66,14 @@ disabled. In Custom, AGY, Codex and DSH can each fill any of the four roles.
 Assigning a reviewer enables team mode. Team and Duo defaults stay unchanged.
 `dispatch` selects each configured role, including research for sub-research
 and review for `advance`. An unassigned role blocks that dispatch.
-Team dev inherits research delegation unless you pass `--delegation`.
+Team dev inherits research delegation unless a recipe or `--delegation` overrides it.
 
 The sidebar has two tabs. **总览** includes **同步任务状态** for research tasks.
 **协作** probes Orca automatically for all four role cards. To inspect the catalog,
 run `orca-wf models --json`. Add `--agent antigravity|codex|dsh` or `--workspace path`
 to narrow the probe. A failed workspace lookup retries without the worktree.
 Dispatch resolves model and effort independently from `--model` and `--effort`,
-then `roleModels[role]` in the effective profile, then legacy Settings (including
+then the selected dev recipe, `roleModels[role]` in the effective profile, then legacy Settings (including
 DuoDev). Sub-research uses the research selection. DSH preflight reads the provider
 from `provider/model` or a JSON ID such as `["deepseek-account","deepseek-flash"]`.
 
@@ -136,7 +141,9 @@ Opt in with `rework --escalate`, `finish --auto-rework --escalate` or
 capped at high. With no previous effort, the first retry of revision 1 uses
 medium. Later attempts or revisions start at high. Explicit `--effort` wins.
 A changed effort starts a fresh session and is saved on the task. Agent-specific
-tiers outside this ladder are preserved. Supply a model if Orca requires one.
+tiers outside this ladder are preserved. If effort is set without a model,
+dispatch and fresh rework use the agent's default model or the first entry
+in its catalog. If the lookup fails, specify `--model` or clear the effort.
 
 Supply either `--feedback text` or a UTF-8 `--feedback-file path`. Rework
 normally sends structured findings to the existing dispatch to reuse
@@ -151,7 +158,12 @@ remain subject to the original writable scope. An ambiguous send or
 launch freezes the task. Reconcile it with Orca before unfreezing.
 
 `dispatch dev --max-rework n` sets a nonnegative per-revision limit.
-Use the exact gate ID printed in the unlock command after human approval.
+After human approval, use either the local gate ID in the unlock command
+or the native gate ID. **总览** shows both. When a native gate exists,
+`authorize-rework` calls Orca `gate-resolve` with the trimmed reason.
+Check `orcaGateResolved` and `orcaGateError` in JSON or the audit log.
+If sync fails, local approval still takes effect. Check the remote gate
+in Orca before retrying any remote action.
 Authorization records the reason, increments the revision and resets the
 attempt count. It does not itself dispatch work. The next rework starts
 fresh. A limit of zero still allows no rework.
@@ -215,12 +227,47 @@ and baseline checks still apply.
 For a manual workflow, record the actual verdict with `review-result` and
 run `accept` separately. A completed review cannot be consumed twice.
 
+## Task recipes and dependencies
+
+```sh
+orca-wf recipes --cwd . --json
+orca-wf dispatch dev --cwd "$PWD" --task parser --goal "Fix parsing" --recipe node-cli --deps facts,task_123
+```
+
+The read-only catalog lists `node-cli`, `orca-plugin` and `ccfa-skill`.
+Each supplies writable paths, a verification command, two review stages,
+delegation and a two-attempt limit. Inspect verification commands before
+using recipes from a project. They run as trusted shell commands.
+
+Define named recipes in `$ORCA_WF_HOME/recipes.json` or
+`.orca-workflow/recipes.json` at the Git root (the selected directory
+outside Git). A project definition replaces the global or built-in recipe
+of the same name. A global definition replaces a built-in. For example,
+
+```json
+{"recipes":{"parser":{"description":"Parser fixes","writable":["src","test"],"verifyCmd":"npm test","criteria":"Check parser boundaries and regression coverage"}}}
+```
+
+Only `description` is required in a definition. Other supported fields are
+`delegation`, `maxRework`, `escalate`, `model` and `effort`. Set `escalate` to
+`true` for automatic effort increases on retries. Explicit flags override
+recipe fields. Dev requires writable paths from either source. Review inherits
+the dev criteria unless given its own `--criteria`.
+
+Any dispatch accepts repeated or comma-separated `--deps`. Local task names
+resolve to their `orcaTaskId`. Native `task_*` IDs also work. The CLI records
+the references and deduplicated native IDs and sends the graph to Orca.
+**总览** displays the task ID, recipe and dependencies.
+
 ## Dispatch and verification
 
 Use `--goal-file path` in place of `--goal text` for UTF-8 instructions.
 Long specs travel over stdin. An explicit `--worktree` selects the requested
 target even with `--from-bot`, unless a concurrent writer, `--isolate` or
-`--high-risk` requires a separate Git worktree.
+`--high-risk` requires a separate Git worktree. For `new-child`, including
+bot dispatches, the CLI matches the exact Git root in `orca repo list`.
+Folder entries are ignored. Multiple matching IDs require an explicit
+`--repo id:<id>`. With no match, Orca chooses the repository.
 
 ```sh
 orca-wf dispatch dev --cwd "$PWD" --task parser --goal-file goal.md --writable src tests --verify-cmd "npm test"
@@ -236,7 +283,7 @@ Orca calls, verification commands and polling sleeps run outside
 `state.json.lock`. State transactions reserve launches and recheck task
 identity before committing results. Before accepting a reviewed task the
 CLI also rechecks the workspace digest inside the final transaction.
-`worker-show`, `worker-read` and `worktree` queries time out after 10 seconds. All other
+`worker-show`, `worker-read`, `gate-resolve` and `worktree` calls time out after 10 seconds. All other
 Orca calls, including worker startup, default to 60 seconds. Set
 `ORCA_CLI_TIMEOUT_MS` to a positive integer in milliseconds to override both.
 

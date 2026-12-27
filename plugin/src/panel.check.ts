@@ -15,7 +15,8 @@ function scenario(global: CollaborationProfile, override?: CollaborationProfile,
     status: 'active', createdAt: at, updatedAt: at, rev: 1, maxRework: 2, reworkUsed: 2 }
   const state = {
     tasks: {
-      checkout: { ...task, pendingGateId: 'gate_checkout', summary: '修复订单重试',
+      checkout: { ...task, pendingGateId: 'gate_checkout', gateId: 'gate_native', recipe: 'node-cli',
+        orcaTaskId: 'task_checkout', deps: ['metrics'], orcaDeps: ['task_metrics'], summary: '修复订单重试',
         verifyResult: { ok: false, at, exitCode: 1, summary: 'Retry test failed' } },
       docs: { ...task, status: 'FROZEN', workspace: '/docs' },
       review: { ...task, role: 'review', parent: 'checkout', status: 'completed', verdict: 'fail' },

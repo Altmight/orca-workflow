@@ -34,6 +34,7 @@ function alert(taskId: string, workspace: string, detail: string, gateId?: strin
 }
 
 function taskCard(t: WorkbenchTask) {
+  const deps = t.deps ?? t.orcaDeps
   const active = t.status === 'active'
   const confirming = read(stopping) === t.id
   const verified = t.verifyResult
@@ -44,13 +45,17 @@ function taskCard(t: WorkbenchTask) {
     <Stack gap="sm">
       <Row wrap>
         <Badge tone={tone}>{t.status}</Badge>
+        {t.recipe && <Badge tone="neutral">{t.recipe}</Badge>}
         <Text weight="semibold">{t.role + ' · ' + t.agent}</Text>
         {Number.isFinite(updated) && <RelativeTime at={updated} format="short" />}
       </Row>
+      {t.orcaTaskId && <Text size="sm" muted>{'Orca · ' + t.orcaTaskId}</Text>}
+      {deps && <Text size="sm" muted>{'依赖 ' + deps.length + ' · ' + deps.slice(0, 3).join('、') + (deps.length > 3 ? '…' : '')}</Text>}
       {t.parent && <Text size="sm" muted>{'父任务 · ' + t.parent}</Text>}
       <Progress label={'第 ' + t.rev + ' 轮 · 返工 ' + t.reworkUsed + ' / ' + t.maxRework} value={progress} />
       <Collapsible title="任务详情">
         <Stack gap="sm">
+          {t.orcaDeps && t.deps && <Text size="sm" muted>{'Orca 依赖 · ' + t.orcaDeps.join('、')}</Text>}
           {t.summary && <Text>{t.summary}</Text>}
           <KeyValue items={[
             { label: '工作区', value: t.workspace }, { label: '目录', value: t.cwd },
@@ -82,7 +87,7 @@ export function overview(s: PanelStateSnapshot) {
   const tasks = s.tasks.filter(t => !local || t.isCurrentWorkspace).slice(0, 15)
   return <Stack gap="md">
     {s.gates.map(g => alert(g.taskId, g.workspace,
-      g.gateId + ' · 第 ' + g.rev + ' 轮 · 返工 ' + g.reworkUsed + ' / ' + g.maxRework + ' · ' + g.summary, g.gateId))}
+      (g.orcaGateId ? '本地 ' + g.gateId + ' · Orca ' + g.orcaGateId : g.gateId) + ' · 第 ' + g.rev + ' 轮 · 返工 ' + g.reworkUsed + ' / ' + g.maxRework + ' · ' + g.summary, g.gateId))}
     {s.frozenItems.map(f => alert(f.id, f.workspace, f.reason))}
     <Grid columns={2} gap="sm">
       <Box border padding="sm" radius="md" gap="xs">

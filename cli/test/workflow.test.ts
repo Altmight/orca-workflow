@@ -12,7 +12,7 @@ import { extractReviewVerdict, parseReviewVerdict, readReviewPages } from '../sr
 import { assertWritableScope, baseline, gitRoot, changedPathsSinceDev } from '../src/workspace.ts'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from '../src/preflight.ts'
 import { loadConfig, runtimePaths, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
-import { exitConfirmed, hostRows, orcaCli, orcaTimeoutMs, receipt, selectorPath, type Adapter } from '../src/orca-adapter.ts'
+import { exitConfirmed, hostRows, listOrcaRepos, resolveOrcaRepoForCwd, orcaCli, orcaTimeoutMs, receipt, selectorPath, type Adapter } from '../src/orca-adapter.ts'
 import type { State, Task } from '../src/state.ts'
 
 const flag = (args: string[], name: string) => args.includes(name) ? args[args.indexOf(name)+1] : undefined
@@ -2235,4 +2235,204 @@ test('guarded sync-orca forwards only explicit leader options for a drifting bot
     assert.deepEqual(calls.at(-1),['bot','set','--bot','lead','--agent','codex',
       ...(leader.model ? ['--model',leader.model] : []),...(leader.effort ? ['--effort',leader.effort] : [])])
   }
+})
+
+test('dispatch passes ordered local and native dependencies to Orca exactly once', t => {
+  const f = setup(t)
+  f.mode('team')
+  f.start('research','a')
+  const state = f.state()
+  state.tasks.a.orcaTaskId = 'task_one'
+  state.tasks.task_bad = {...state.tasks.a,id:'task_bad',orcaTaskId:'  '}
+  writeFileSync(runtimePaths().state,JSON.stringify(state))
+  const task = f.dev('dev','--deps',' a , task_two,task_one','--deps','a,task_three')
+  assert.deepEqual(task.deps,['a','task_two','task_one','task_three'])
+  assert.deepEqual(f.state().tasks.dev.orcaDeps,['task_one','task_two','task_three'])
+  assert.equal(flag(f.calls.at(-1)!,'--deps'),'["task_one","task_two","task_three"]')
+  for (const value of ['',' ','a,',',a','a,  ,a']) assert.throws(() => f.start('research','b','--deps',value),/deps/)
+  assert.throws(() => f.start('research','b','--deps','b'),/itself/)
+  assert.throws(() => f.start('research','b','--deps','task_bad'),/orcaTaskId/)
+  assert.throws(() => f.start('research','b','--deps','absent'),/Unknown dependency task: absent/)
+  assert.throws(() => f.run('status','--deps','a'),/--deps requires dispatch/)
+  assert.equal(f.calls.length,2)
+})
+
+test('effort-only launches use the marked default or first opaque model and reject unavailable catalogs', t => {
+  const f = setup(t)
+  f.mode('team')
+  updateConfig(config => {config.collaboration = {version:1,global:{
+    ...presetProfile('team'),roleModels:{research:{effort:'high'}}},workspaces:{}}})
+  const start = (id:string,host:Adapter) => execute(['dispatch','research','--task',id,'--cwd',f.cwd,'--goal','read'],
+    f.adapter,{},host) as Task
+  const task = start('read',args => {
+    assert.deepEqual(args,['agent','models','--agent','dsh','--worktree','path:'+f.cwd])
+    return {ok:true,result:[{agent:'dsh',models:[{id:'first'},{id:dshTuple,isDefault:true}]}]}
+  })
+  assert.equal(task.model,dshTuple)
+  assert.equal(f.state().tasks.read.model,dshTuple)
+  assert.equal(flag(f.calls[0],'--model'),dshTuple)
+  assert.equal(flag(f.calls[0],'--effort'),'high')
+  assert.equal(start('first',() => ({agent:'dsh',models:[{id:'one'}]})).model,'one')
+  for (const host of [() => ({agent:'dsh',models:[]}),() => {throw new Error('offline')}]) {
+    assert.throws(() => start('none',host),/Cannot use --effort "high" for agent "dsh" without --model/)
+  }
+  assert.equal(f.calls.length,2)
+})
+
+for (const scenario of ['explicit','auto','unregistered','offline','ambiguous']) {
+  test('new-child repo selector · ' + scenario,t => {
+    const f = setup(t)
+    f.init(f.cwd)
+    f.init(f.child)
+    const sub = join(f.cwd,'src')
+    mkdirSync(sub)
+    f.run('mode','set','team','--workspace',sub)
+    const path = (process.platform === 'win32' ? f.cwd.toUpperCase() : f.cwd).replaceAll('\\','/') + '/'
+    const git = {id:'project',path,kind:'git'}
+    const repos = [{...git,id:'parent',kind:'folder',path:f.root},{...git,id:'folder',kind:'folder'},
+      {...git,id:'other',path:sub}]
+    if (scenario !== 'unregistered') repos.push(git,git)
+    if (scenario === 'ambiguous') repos.push({...git,id:'duplicate'})
+    const calls:string[][] = []
+    const host:Adapter = args => {
+      calls.push(args)
+      if (scenario === 'offline') throw new Error('offline')
+      return {ok:true,result:{repos}}
+    }
+    const start = () => execute(['dispatch','dev','--task','dev','--cwd',sub,'--goal','write','--writable','src',
+      ...(scenario === 'explicit' ? ['--worktree','new-child','--repo','id:selected'] : ['--from-bot'])],f.adapter,{},host)
+    if (scenario === 'ambiguous') {
+      assert.throws(start,/Ambiguous.*--repo/)
+      assert.equal(f.calls.length,0)
+    } else {
+      start()
+      assert.equal(flag(f.calls[0],'--worktree'),'new-child')
+      assert.equal(flag(f.calls[0],'--repo'),scenario === 'explicit' ? 'id:selected' : scenario === 'auto' ? 'id:project' : undefined)
+    }
+    assert.deepEqual(calls,scenario === 'explicit' ? [] : [['repo','list']])
+  })
+}
+
+test('repo options and list responses reject invalid scope, malformed rows and negative envelopes', t => {
+  const f = setup(t)
+  f.mode('team')
+  assert.throws(() => f.dev('dev','--repo','id:project'),/--repo can only/)
+  assert.throws(() => f.run('status','--repo','x'),/--repo requires dispatch/)
+  for (const value of ['',' x','x ']) assert.throws(() => f.dev('dev','--repo',value),/--repo/)
+  assert.equal(resolveOrcaRepoForCwd(f.cwd,() => assert.fail('outside Git')),undefined)
+  const git = {id:'test',kind:'git',path:f.cwd}
+  for (const response of [{ok:false,repos:[]},{status:'denied',result:{repos:[]}},{repos:{}},
+    {repos:[null]},{repos:[{...git,id:' x'}]},{repos:[{...git,path:' '}]},{repos:[{...git,kind:1}]}]) {
+    assert.throws(() => listOrcaRepos(() => response))
+  }
+})
+
+
+test('recipes lists deterministic, read-only layers and finds project overrides from a Git subdirectory', t => {
+  const f = setup(t)
+  f.init(f.cwd)
+  const dir = join(f.cwd,'src')
+  mkdirSync(dir)
+  const catalog = () => JSON.parse(f.bin('recipes','--cwd',dir).stdout)
+  const {sources,recipes} = catalog()
+  assert.deepEqual(recipes.map((r:any) => r.name),['ccfa-skill','node-cli','orca-plugin'])
+  assert.ok(recipes.every((r:any) => r.source === 'builtin' && r.criteria.includes('Stage 2') && r.maxRework === 2))
+  assert.equal(recipes[0].delegation,'forbidden')
+  assert.equal(recipes[2].verifyCmd,'npm run test:plugin')
+  assert.equal(sources.global,join(runtimePaths().home,'recipes.json'))
+  assert.equal(sources.project,join(f.cwd,'.orca-workflow','recipes.json'))
+  assert.equal(existsSync(runtimePaths().home),false)
+  mkdirSync(runtimePaths().home)
+  mkdirSync(join(f.cwd,'.orca-workflow'))
+  writeFileSync(sources.global,JSON.stringify({recipes:{'node-cli':{description:'global'},extra:{description:'extra'}}}))
+  assert.equal(catalog().recipes.find((r:any) => r.name === 'node-cli').source,'global')
+  writeFileSync(sources.project,JSON.stringify({recipes:{'node-cli':{description:'project'}}}))
+  assert.deepEqual(catalog().recipes.find((r:any) => r.name === 'node-cli'),
+    {name:'node-cli',description:'project',source:'project',sourcePath:sources.project})
+  assert.equal(catalog().recipes.find((r:any) => r.name === 'extra').sourcePath,sources.global)
+  assert.match((f.run('recipes','--cwd',dir) as any).text,/node-cli\s+project\s+project/)
+  assert.equal(existsSync(runtimePaths().state),false)
+})
+
+test('recipe files fail closed with path and offending field for malformed schemas', t => {
+  const f = setup(t)
+  const home = runtimePaths().home
+  mkdirSync(home)
+  const file = join(home,'recipes.json')
+  const check = (raw:string,field:string) => {
+    writeFileSync(file,raw)
+    assert.throws(() => f.run('recipes','--cwd',f.cwd), (error:Error) =>
+      error.message.includes(file) && error.message.includes(field),raw)
+  }
+  check('{','SyntaxError')
+  for (const raw of ['null','{}','[]','{"recipes":[]}','{"recipes":null}']) check(raw,'recipes')
+  check('{"recipes":{},"bad":true}','bad')
+  for (const name of ['__proto__','constructor','prototype','bad name',' x','x ','','a'.repeat(65)]) {
+    check(JSON.stringify({recipes:{[name]:{description:'x'}}}),'invalid recipe name')
+  }
+  check('{"recipes":{"x":{"description":"x","__proto__":{}}}}','__proto__')
+  check('{"recipes":{"x":{}}}','description')
+  for (const [field,values] of Object.entries({unknown:[1],description:[1,' '],writable:[[],[''],[' a'],[3],'src'],
+    verifyCmd:[1,' '],criteria:['',false],delegation:['never'],maxRework:[-1,1.5,'2'],escalate:[1],
+    model:[' x','',2],effort:['high ',false]})) {
+    for (const value of values) check(JSON.stringify({recipes:{x:{description:'ok',[field]:value}}}),field)
+  }
+})
+
+for (const override of [false,true]) test('dev recipe and review criteria · ' + (override ? 'CLI overrides' : 'defaults'),t => {
+  const f = setup(t)
+  f.mode('team')
+  updateConfig(config => {config.profiles.dev = {model:'legacy',effort:'low'}})
+  const recipe = {description:'custom',writable:['src','src'],verifyCmd:'node --version',criteria:'check scope',
+    delegation:'required',maxRework:4,model:'new',effort:'medium',escalate:true}
+  writeFileSync(join(runtimePaths().home,'recipes.json'),JSON.stringify({recipes:{custom:recipe}}))
+  const result = f.start('dev','dev','--recipe','custom',...(override ? ['--writable','tests','--criteria','override',
+    '--verify-cmd','node -v','--delegation','forbidden','--max-rework','0','--model','explicit','--effort','high'] : []))
+  assert.equal(result.recipe,'custom')
+  assert.equal(f.state().tasks.dev.escalate,true)
+  assert.deepEqual(result.writable,override ? ['tests'] : ['src'])
+  assert.equal(result.verifyCmd,override ? 'node -v' : recipe.verifyCmd)
+  assert.equal(result.criteria,override ? 'override' : recipe.criteria)
+  assert.equal(result.delegation,override ? 'forbidden' : recipe.delegation)
+  assert.equal(result.maxRework,override ? 0 : recipe.maxRework)
+  assert.equal(flag(f.calls[0],'--model'),override ? 'explicit' : recipe.model)
+  assert.equal(flag(f.calls[0],'--effort'),override ? 'high' : recipe.effort)
+  assert.equal(f.review().criteria,result.criteria)
+  assert.equal(f.state().tasks.dev.verifyResult?.ok,true)
+})
+
+for (const source of ['recipe','dev','review']) test('full review criteria survive dispatch from ' + source,t => {
+  const f = setup(t)
+  f.mode('team')
+  const long = (name:string) => 'A'.repeat(1500) + 'Stage 2 mandatory · ' + name
+  const recipe = {description:'long criteria',writable:['src'],criteria:long('recipe')}
+  writeFileSync(join(runtimePaths().home,'recipes.json'),JSON.stringify({recipes:{custom:recipe}}))
+  const dev = f.start('dev','dev','--recipe','custom',...(source === 'dev' ? ['--criteria',long('dev')] : []))
+  const expected = source === 'dev' ? long('dev') : recipe.criteria
+  assert.equal(dev.criteria,expected)
+  assert.equal(f.state().tasks.dev.criteria,expected)
+  assert.equal(f.state().tasks.dev.reviewCriteria,expected)
+  const review = f.run('dispatch','review','--dev-task','dev',
+    ...(source === 'review' ? ['--criteria',long('review')] : [])) as Task
+  assert.equal(review.criteria,long(source))
+  assert.equal(f.state().tasks[review.id].criteria,long(source))
+  const args = f.calls.at(-1)!
+  assert.equal(args[0],'worker-start')
+  assert.ok(flag(args,'--spec')?.includes('Criteria: ' + long(source)))
+})
+
+test('recipe scope, name and read-only listing restrictions', t => {
+  const f = setup(t)
+  f.mode('team')
+  for (const args of [['status'],['dispatch','research'],['dispatch','review'],['dispatch','sub-research']]) {
+    assert.throws(() => f.run(...args,'--recipe','node-cli'),/--recipe requires dispatch dev/)
+  }
+  for (const name of ['',' node-cli','node-cli ']) assert.throws(() => f.dev('x','--recipe',name),/--recipe/)
+  for (const args of [['--writable','src'],['--model','x'],['--apply'],['--fresh'],['extra']]) {
+    assert.throws(() => f.run('recipes',...args),/Expected recipes/)
+  }
+  assert.throws(() => f.dev('x','--recipe','none'),/Unknown recipe.*ccfa-skill.*node-cli.*orca-plugin/)
+  const dev = f.start('dev','x','--recipe','node-cli')
+  assert.deepEqual(dev.writable,['cli/src','cli/test','README.md','cli/README.md'])
+  assert.equal(dev.verifyCmd,'npm test')
 })

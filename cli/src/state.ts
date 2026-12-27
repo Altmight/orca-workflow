@@ -1,5 +1,5 @@
 import { atomicWrite as writeOnce, locked, readJson, runtimePaths } from '../../plugin/src/runtime.ts'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { unlinkSync } from 'node:fs'
 import type { Mode } from '../../plugin/src/policy.ts'
 import { overlaps, type Baseline } from './workspace.ts'
@@ -33,6 +33,10 @@ export type Task = {
   worktree: string
   dispatchId: string
   orcaTaskId: string
+  deps?: string[]
+  orcaDeps?: string[]
+  recipe?: string
+  escalate?: boolean
   status: 'active' | 'FROZEN' | 'frozen' | 'accepted' | 'stopped' | 'completed' | 'stale'
   operation?: string
   operationId?: string
@@ -73,7 +77,8 @@ export type State = {
   tasks: Record<string,Task>
   locks: Record<string,string>
   frozen: Record<string,string[]>
-  audit: {at:string; action:string; task:string; reason:string}[]
+  audit: {at:string; action:string; task:string; reason:string; gateId?:string;
+    orcaGateId?:string; orcaGateResolved?:boolean; orcaGateError?:string}[]
 }
 
 export function task(state: State, id: string) {
@@ -151,9 +156,83 @@ export function clearReservation(t: Task) {
   delete t.operationId
 }
 
-type Recovery = {reason:string; dispatchId?:string; taskId?:string; path?:string}
+type GateResult =
+  | {operation:'gate-create'; remoteGateId?:string}
+  | {operation:'authorize-rework'; gateId:string; reason:string; at:string;
+      sync?:{orcaGateId:string; orcaGateResolved:boolean; orcaGateError?:string}}
+
+export function applyGateResult(state: State, dev: Task, result: GateResult) {
+  clearReservation(dev)
+  if (result.operation === 'gate-create') {
+    if (result.remoteGateId) dev.gateId = result.remoteGateId
+  } else {
+    const {gateId,reason,at,sync} = result
+    dev.rev = (dev.rev ?? 1) + 1
+    dev.reworkUsed = 0
+    delete dev.pendingGateId
+    delete dev.gateId
+    dev.lastAuthorizedGate = {gateId,reason,at,rev:dev.rev}
+    dev.nextReworkFresh = true
+    state.audit.push({at,task:dev.id,action:sync ? 'authorize_rework' : 'authorize-rework',
+      reason:gateId + ': ' + reason,gateId,...sync})
+  }
+  return dev
+}
+
+type Recovery = {reason:string; dispatchId?:string; taskId?:string; path?:string;
+  gate?:{snapshot:string; childCount?:number; result:GateResult}}
+
+// A sub-research launch already in flight may append a child while Orca
+// handles the gate. Bind the original prefix and every other task field
+// except the two recency fields bumped by that registration. Older receipts
+// without a child count retain their full-snapshot comparison.
+function gateSnapshot(t: Task, childCount?: number) {
+  const snapshot = childCount === undefined || !Array.isArray(t.children) ? t : {
+    ...t,children:t.children.slice(0,childCount),updatedAt:undefined,updateSequence:undefined
+  }
+  return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
+}
+
+function saveRecovery(reserved: Task, recovery: Recovery): never {
+  const path = runtimePaths().state + '.' + reserved.operationId + '.recovery.json'
+  try { atomicWrite(path,JSON.stringify(recovery)) }
+  catch (writeError) { throw new Error(recovery.reason + '. Could not save receipt: ' + String(writeError)) }
+  throw new Error(recovery.reason + '. Recovery receipt saved to ' + path)
+}
+
+export function finalizeGate(reserved: Task, result: GateResult) {
+  const childCount = reserved.children?.length
+  const snapshot = gateSnapshot(reserved,childCount)
+  const owns = (dev: Task) => dev.operationId === reserved.operationId && dev.operation === result.operation
+  try {
+    return transaction(state => {
+      const dev = task(state,reserved.id)
+      if (!owns(dev)) throw new Error('Gate reservation replaced')
+      if (gateSnapshot(dev,childCount) !== snapshot) {
+        clearReservation(dev)
+        throw new Error('Task changed during operation: ' + reserved.id)
+      }
+      return applyGateResult(state,dev,result)
+    })
+  } catch (error) {
+    // A validation error may have already cleared the lease, or another
+    // writer may have replaced it. Only persist an outstanding result.
+    let outstanding = true
+    try { outstanding = previewState(state => Object.hasOwn(state.tasks,reserved.id) && owns(state.tasks[reserved.id])) }
+    catch { /* A transient state read failure must not prevent writing the receipt. */ }
+    if (!outstanding) throw error
+    saveRecovery(reserved,{reason:String(error) + ' finalizing ' + result.operation + ' for ' + reserved.id,
+      gate:{snapshot,childCount,result}})
+  }
+}
 
 function applyRecovery(state: State, t: Task, recovery: Recovery) {
+  const gate = recovery.gate
+  if (gate && gate.result.operation !== t.operation) return
+  if (gate && gate.snapshot === gateSnapshot(t,gate.childCount)) {
+    applyGateResult(state,t,gate.result)
+    return
+  }
   const {reason,dispatchId,taskId,path} = recovery
   clearReservation(t)
   if (dispatchId && dispatchId !== t.dispatchId) {
@@ -190,11 +269,8 @@ export function failReservation(reserved: Task, error: unknown, uncertain: boole
       } else clearReservation(t)
     })
   } catch (commitError) {
-    const path = runtimePaths().state + '.' + reserved.operationId + '.recovery.json'
     recovery.reason += '. Could not commit: ' + String(commitError)
-    try { atomicWrite(path,JSON.stringify(recovery)) }
-    catch (writeError) { throw new Error(recovery.reason + '. Could not save receipt: ' + String(writeError)) }
-    throw new Error(recovery.reason + '. Recovery receipt saved to ' + path)
+    saveRecovery(reserved,recovery)
   }
   if (uncertain) throw new Error('FROZEN: ' + reason)
   throw error

@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { botName, isMode, resolveMode, type Bot } from '../../plugin/src/policy.ts'
 import { loadConfig, locked, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
 import { resolveRuntimeCollaboration, type RuntimeContext } from '../../plugin/src/collaboration.ts'
+import { recipeCatalog } from './recipes.ts'
 import { probeModels } from './models.ts'
 import { syncOrca } from './sync-orca.ts'
 import { parse } from './arguments.ts'
@@ -97,6 +98,13 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   const input = parse(argv)
   const {positionals:[command, arg, value], options:o, required} = input
   if (command === 'models') return probeModels(o.agent, o.workspace, hostCall)
+  if (command === 'recipes') {
+    const catalog = recipeCatalog(o.cwd)
+    if (o.json) return catalog
+    const width = Math.max(...catalog.recipes.map(r => r.name.length))
+    const text = catalog.recipes.map(r => [r.name.padEnd(width),r.source.padEnd(7),r.description.replace(/\s+/g,' ')].join('  ')).join('\n')
+    return {...catalog,text}
+  }
   const config = loadConfig()
   if (command === 'sync-orca') return syncOrca(config,{
     bot:o.bot as Bot | undefined, apply:!!o.apply,
@@ -144,9 +152,9 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   if (command === 'prune') return prune(o,timing.now?.())
   if (command === 'advance') return advance(input,config,collaborationFor,call,timing,hostCall)
   if (command === 'dispatch') return dispatch(input,config,collaborationFor,call,hostCall)
-  if (command === 'finish') return finish(arg,o,call)
-  if (command === 'rework') return manualRework(arg,o,call)
-  if (command === 'authorize-rework') return authorize(arg,required('gate'),required('reason'))
+  if (command === 'finish') return finish(arg,o,call,undefined,hostCall)
+  if (command === 'rework') return manualRework(arg,o,call,hostCall)
+  if (command === 'authorize-rework') return authorize(arg,required('gate'),required('reason'),call)
   if (command === 'accept') return accept(arg,o.note,modeFor)
   if (command === 'stop') return stop(arg,call,o.reason || '')
   if (command === 'review-result') return recordVerdict(required('dev-task'),required('review-task'),required('verdict'),required('summary'))

@@ -42,6 +42,11 @@ export type WorkbenchTask = {
   reworkUsed: number
   maxRework: number
   pendingGateId?: string
+  gateId?: string
+  recipe?: string
+  orcaTaskId?: string
+  deps?: string[]
+  orcaDeps?: string[]
   verdict?: string
   summary: string
   verifyResult?: { ok: boolean; exitCode: number | null; summary: string; at: string }
@@ -51,7 +56,7 @@ export type WorkbenchTask = {
   isCurrentWorkspace: boolean
 }
 export type PendingGateInfo = Pick<WorkbenchTask, 'workspace' | 'rev' | 'reworkUsed' | 'maxRework' | 'summary'> &
-  { taskId: string; gateId: string }
+  { taskId: string; gateId: string; orcaGateId?: string }
 export type FrozenLockInfo = { id: string; workspace: string; reason: string; at: string }
 export type WorkspaceMatrixRow = {
   key: string

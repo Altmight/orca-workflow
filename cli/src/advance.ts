@@ -45,7 +45,7 @@ export function advance(input: ReturnType<typeof parse>, config: RuntimeConfig,
   })
   const base = {id,role:dev.role,status:dev.status}
   if (dev.status !== 'active') return {...base,action:'noop',text:id + ' already ' + dev.status}
-  if (dev.pendingGateId) return {...base,action:'gate_required',gateId:dev.pendingGateId,
+  if (dev.pendingGateId) return {...base,action:'gate_required',gateId:dev.pendingGateId,orcaGateId:dev.gateId,
     suggestedCommand:unlockCommand(dev),text:'Human gate required. ' + unlockCommand(dev)}
   const {mode} = collaborationFor(dev.workspace)
   if (!review && mode !== 'team') throw new Error('Mode ' + mode + ' does not permit review')
@@ -54,9 +54,9 @@ export function advance(input: ReturnType<typeof parse>, config: RuntimeConfig,
     return {...base,action:'waiting',stage:worker.role,reviewTask:review?.id,dispatchId:worker.dispatchId,
       text:id + ' waiting for ' + worker.role + ' ' + worker.dispatchId}
   }
-  if (review) return finish(id,o,call,{dev,review})
+  if (review) return finish(id,o,call,{dev,review},hostCall)
   // Review launch owns the complete scope + verification sequence. Never run it twice.
-  const options = {...o,'dev-task':id}
+  const options = Object.assign({},o,{'dev-task':id})
   const reviewInput = {...input,positionals:['dispatch','review'],options,
     required:(key:string) => key === 'dev-task' ? id : input.required(key)}
   try {
@@ -71,7 +71,7 @@ export function advance(input: ReturnType<typeof parse>, config: RuntimeConfig,
       violations,verifyFailure:verifySummary,checks:current.verifyCmd && verifySummary !== undefined ? [current.verifyCmd] : []})
     const allowed = gateReason !== 'writable_violation'
     if (allowed && o['auto-rework']) {
-      const updated = rework(current,advice,o,call)
+      const updated = rework(current,advice,o,call,hostCall)
       return {...base,action:'rework_dispatched',trigger:'pre_review_gate',gateReason,...reworkInfo(updated),
         text:id + ' dispatched rework for ' + gateReason}
     }

@@ -5,12 +5,27 @@ import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { reviewHeader, type RuntimeConfig } from '../../plugin/src/policy.ts'
 import { collaborators, type ResolvedCollaboration } from '../../plugin/src/collaboration.ts'
 import type { parse } from './arguments.ts'
-import { type Adapter, currentWorktree, orca, orcaCli, selectorPath, startWorker, UncertainStart } from './orca-adapter.ts'
+import { launchModel } from './models.ts'
+import { resolveRecipe } from './recipes.ts'
+import { type Adapter, AmbiguousRepo, currentWorktree, orca, orcaCli, resolveOrcaRepoForCwd, selectorPath, startWorker, UncertainStart } from './orca-adapter.ts'
 import { reviewContract } from './finish.ts'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.ts'
 import { prepareVerification } from './verification.ts'
 import { activeDev, assertUnchanged, checkFrozen, failReservation, isFrozen, reserve, task, transaction, type Task, type State } from './state.ts'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.ts'
+
+function resolveDeps(state: State, id: string, refs: string[]) {
+  return [...new Set(refs.map(ref => {
+    if (ref === id) throw new Error('Task cannot depend on itself: ' + id)
+    if (Object.hasOwn(state.tasks,ref)) {
+      const native = state.tasks[ref].orcaTaskId
+      if (typeof native !== 'string' || !native.trim()) throw new Error('Dependency task ' + ref + ' has no orcaTaskId')
+      return native
+    }
+    if (/^task_[A-Za-z0-9_-]+$/.test(ref)) return ref
+    throw new Error('Unknown dependency task: ' + ref + ' (must match an existing orca-wf task with orcaTaskId or a native Orca task_* ID)')
+  }))]
+}
 
 function sanitize(value: string) {
   return value.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0,60).replace(/^-+|-+$/g,'') || 'triad-' + randomUUID().slice(0,8)
@@ -50,9 +65,9 @@ function preflightSelector(state: State, config: RuntimeConfig, selector: string
   return paths.values().next().value
 }
 
-export function preflight(agent: Task['agent'], call: Adapter, model?: string, hostCall = orcaCli) {
+export function preflight(agent: Task['agent'], call: Adapter, model?: string, hostCall: Adapter = orcaCli) {
   if ((call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1') {
-    const check = agent === 'antigravity' ? checkAntigravityPreflight(hostCall)
+    const check = agent === 'antigravity' ? checkAntigravityPreflight(args => hostCall(args,process.cwd()))
       : agent === 'codex' ? checkCodexPreflight() : checkDshPreflight(process.env,model)
     if (!check.ok) throw new Error('Preflight failed: ' + check.detail)
   }
@@ -63,7 +78,7 @@ export type CollaborationFor = (cwd: string) => ResolvedCollaboration
 export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   collaborationFor: CollaborationFor, call: Adapter, hostCall = orcaCli, advancing?: Task) {
   const state = transaction(state => state)
-  const {positionals, options: o, required, writable} = input
+  const {positionals, options: o, required} = input
   const role = positionals[1]
   if (role !== 'dev' && role !== 'research' && role !== 'sub-research' && role !== 'review') {
     throw new Error('Expected dev, research, sub-research or review')
@@ -86,6 +101,9 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   checkFrozen(state, workspace, cwd)
   const id = parent ? parent.id + '-' + role + '-' + randomUUID().slice(0,8) : required('task')
   if (id in state.tasks) throw new Error('Task ID already used: ' + id)
+  const orcaDeps = o.deps?.length ? resolveDeps(state,id,o.deps) : undefined
+  const recipe = dev && o.recipe ? resolveRecipe(o.recipe,cwd) : undefined
+  const writable = input.writable.length ? input.writable : recipe?.writable ?? []
   const { mode, profile: collaboration } = collaborationFor(workspace)
   if (mode === 'off' || (review && mode !== 'team')) throw new Error('Mode ' + mode + ' does not permit ' + role)
   if (dev && (!writable.length || writable.some(x => !x.trim()))) throw new Error('Missing --writable paths')
@@ -93,12 +111,12 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   const agent = collaboration.roles[assignment]
   if (agent === 'none') throw new Error('Disabled role: ' + assignment + '. Assign it in Triad Collaboration.')
   if (!collaborators.includes(agent)) throw new Error('Invalid agent for ' + role + ': ' + agent)
-  const delegation = dev && mode === 'team' ? o.delegation || collaboration.delegation || 'auto' : 'forbidden'
+  const delegation = dev && mode === 'team' ? o.delegation ?? recipe?.delegation ?? collaboration.delegation ?? 'auto' : 'forbidden'
   if (!['auto','required','forbidden'].includes(delegation)) throw new Error('Invalid delegation')
   const profile = config.profiles[dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research']
   const roleSel = collaboration.roleModels?.[assignment]
-  const model = o.model ?? roleSel?.model ?? profile?.model
-  const effort = o.effort ?? roleSel?.effort ?? profile?.effort
+  const selected = o.model ?? recipe?.model ?? roleSel?.model ?? profile?.model
+  const effort = o.effort ?? recipe?.effort ?? roleSel?.effort ?? profile?.effort
   const item = parent?.item ?? o.item
   if (item && !/^\d+$/.test(item)) throw new Error('Invalid --item')
   if (o['goal-file']) {
@@ -137,15 +155,28 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   if (dev && !root && requested && workspaceKey(requested) !== cwd) {
     throw new Error('Non-Git worktree must match the locked directory')
   }
+  let repo: string | undefined = o.repo
+  if (repo && selector !== 'new-child') {
+    throw new Error('--repo can only be used when creating a new child worktree (--worktree new-child or --from-bot)')
+  }
+  if (!repo && selector === 'new-child') {
+    try { repo = resolveOrcaRepoForCwd(cwd,hostCall) }
+    catch (error) {
+      if (error instanceof AmbiguousRepo) throw error
+      // Older or offline hosts can still infer the repository from their context.
+    }
+  }
+  const model = launchModel(agent,selected,effort,hostCall,cwd)
   preflight(agent,call,model,hostCall)
-  let criteria, snapshot, changedPaths: string[] = []
+  let criteria = dev ? o.criteria ?? recipe?.criteria : undefined
+  let snapshot, changedPaths: string[] = []
   if (review) {
     const current = transaction(s => activeDev(s,parent!.id,parent))
     const verified = prepareVerification(current,Boolean(advancing && !o['allow-empty']))
     parent = verified.dev
     snapshot = verified.baseline
     changedPaths = verified.changedPaths
-    criteria = o.criteria ?? parent.reviewCriteria ?? [
+    criteria = o.criteria ?? parent.criteria ?? parent.reviewCriteria ?? [
       'Review ' + parent.id,
       'Stage 1 (Spec & Scope): verify goal requirements, writable scope boundaries, and zero unintended edits.',
       'Writable: ' + JSON.stringify(parent.writable), 'Changed: ' + JSON.stringify(changedPaths.slice(0,50)),
@@ -157,18 +188,21 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   const spec = [header, 'Task: ' + id, prompt, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',
     review ? reviewContract : 'Return a compact brief: outcome, evidence (file:line), checks, blockers. Omit raw logs.'].join('\n')
   const args = ['worker-start','--agent',agent,'--worktree',selector,'--spec',spec,'--task-title',id]
+  if (repo) args.push('--repo',repo)
+  if (orcaDeps) args.push('--deps',JSON.stringify(orcaDeps))
   if (creating) args.push('--name',sanitize(o.name || id))
   if (sub) args.push('--parent',parent!.orcaTaskId)
   if (item) args.push('--item',item)
-  if (model?.trim()) args.push('--model',model.trim())
+  if (model) args.push('--model',model)
   if (effort?.trim()) args.push('--effort',effort.trim())
 
   const record: Task = {
     id, role, agent, mode, delegation, goal, writable: dev ? writable : [], item, workspace, cwd,
-    worktree: selector, dispatchId: '', orcaTaskId: '', verifyCmd:o['verify-cmd'],
-    model,effort,criteria:criteria?.slice(0,1500),reviewCriteria:dev ? o.criteria?.slice(0,1500) : undefined,
+    worktree: selector, dispatchId: '', orcaTaskId: '', verifyCmd:o['verify-cmd'] ?? recipe?.verifyCmd,
+    deps:o.deps,orcaDeps,recipe:recipe?.name,escalate:dev && o.escalate ? true : recipe?.escalate,
+    model,effort,criteria,reviewCriteria:dev ? criteria : undefined,
     status:'active', parent:parent?.id, children:[], baseline:snapshot, rev:1, reworkUsed:0,
-    maxRework:dev ? Number(o['max-rework'] ?? 2) : 2
+    maxRework:dev ? Number(o['max-rework'] ?? recipe?.maxRework ?? 2) : 2
   }
   function snapshotDev(path: string) {
     const base = gitRoot(path)
