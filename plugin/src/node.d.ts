@@ -2,6 +2,7 @@
 // by the trusted worker and its Node test fixture.
 declare module 'node:fs' {
   export function existsSync(path: string): boolean
+  export function statSync(path: string, options: { throwIfNoEntry: false }): { isFile(): boolean } | undefined
   export function watch(path: string, callback: (event: string, file: string | null) => void): {
     unref(): void
     close(): void
@@ -20,6 +21,8 @@ declare module 'node:fs' {
   export function rmSync(path: string, options: { recursive: true }): void
 }
 declare module 'node:path' {
+  export const delimiter: string
+  export function basename(path: string): string
   export function dirname(path: string): string
   export function isAbsolute(path: string): boolean
   export function join(...paths: string[]): string
@@ -39,6 +42,6 @@ declare module 'node:process' {
 interface ImportMeta { readonly dirname: string }
 declare module 'node:child_process' {
   export function execFile(executable: string, args: string[], options: {
-    shell: false; timeout: number; maxBuffer: number; env: Record<string, string | undefined>
+    shell: false; windowsHide: true; timeout: number; maxBuffer: number; env: Record<string, string | undefined>
   }, callback: (error: Error | null, stdout: string, stderr: string) => void): void
 }

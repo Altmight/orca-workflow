@@ -1,10 +1,10 @@
 import { assert, mockHost, mountWorker, test, type MockHostOptions } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { actionArgs, shimEntry, simulate, type Runner } from './actions.ts'
+import { actionArgs, resolveNodeBinary, shimEntry, simulate, type Runner } from './actions.ts'
 import type { ActionRequest, PanelStateSnapshot, SyncOrcaExpectedChange, SyncOrcaPreview } from './protocol'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import process from 'node:process'
-import { resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import * as main from './worker.ts'
 import { loadConfig, runtimePaths, atomicWrite, workspaceKey, updateConfig, readJson } from './runtime.ts'
 import { reviewHeader, resolveMode } from './policy.ts'
@@ -851,6 +851,30 @@ const requests: ActionRequest[] = [
   { action: 'sync-orca', bot: 'lead', apply: false }, { action: 'authorize-rework', taskId: 't', gateId: 'g', reason: 'ok' },
   { action: 'unfreeze', taskId: 't', reason: 'exit confirmed' }, { action: 'stop', taskId: 't' }
 ]
+
+test('Orca Desktop resolves the first Node on PATH, then standard installs, then the binary name', () => {
+  const runtime = 'D:\\Orca\\resources\\runtime\\bun-aot\\orca-runtime.exe'
+  const windows = process.platform === 'win32'
+  const binary = windows ? 'node.exe' : 'node'
+  const dir = resolve('custom node')
+  const first = join(dir, binary)
+  const standard = windows ? 'C:\\Program Files\\nodejs\\node.exe' : '/opt/homebrew/bin/node'
+  const PATH = [resolve('missing'), `"${dir}"`, resolve('later')].join(delimiter)
+  const exists = (path: string) => [first, resolve('later', binary), standard].includes(path)
+  assert.equal(resolveNodeBinary({ PATH }, runtime, exists), first)
+  assert.equal(resolveNodeBinary({ Path: PATH }, runtime, exists), first)
+  assert.equal(resolveNodeBinary({}, runtime, exists), standard)
+  assert.equal(resolveNodeBinary({}, runtime, () => false), binary)
+})
+
+test('a valid absolute Node override takes priority over the current Node executable', () => {
+  const node = process.platform === 'win32' ? 'C:\\Program Files\\nodejs\\node.exe' : '/usr/local/bin/node'
+  const override = resolve('custom', 'node')
+  assert.equal(resolveNodeBinary({}, node, () => false), node)
+  assert.equal(resolveNodeBinary({ ORCA_WF_NODE: ` ${override} ` }, node, path => path === override), override)
+  assert.equal(resolveNodeBinary({ ORCA_WF_NODE: override }, node, () => false), node)
+  assert.equal(resolveNodeBinary({ ORCA_WF_NODE: 'relative' }, node, () => true), node)
+})
 
 test('bootstrap shims and action arguments never interpolate shell commands', () => {
   assert.equal(shimEntry('node "D:\\a b\\100%%\\cli\\bin\\orca-wf.mjs" %*\r\n'), 'D:\\a b\\100%\\cli\\bin\\orca-wf.mjs')

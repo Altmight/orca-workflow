@@ -1,13 +1,42 @@
 import { simulatedModels } from './models.ts'
 import { execFile } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { basename, delimiter, isAbsolute, join } from 'node:path'
 import process from 'node:process'
 import { runtimePaths } from './runtime.ts'
 import type { ActionRequest } from './protocol'
 
 type Output = Record<string, unknown>
 export type Runner = (request: ActionRequest) => Promise<Output>
+
+function isFile(path: string) {
+  return statSync(path, { throwIfNoEntry: false })?.isFile() === true
+}
+
+// Orca Desktop hosts the worker in its own runtime, but the CLI needs Node.
+export function resolveNodeBinary(env = process.env, execPath = process.execPath, exists = isFile) {
+  const override = env.ORCA_WF_NODE?.trim()
+  if (override && isAbsolute(override) && exists(override)) return override
+  if (/^node(?:\.exe)?$/i.test(basename(execPath))) return execPath
+
+  const windows = process.platform === 'win32'
+  const binary = windows ? 'node.exe' : 'node'
+  for (const entry of (env.PATH || env.Path || '').split(delimiter)) {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1')
+    if (!dir) continue
+    const candidate = join(dir, binary)
+    if (exists(candidate)) return candidate
+  }
+
+  const fallbacks = windows
+    ? [join(env.ProgramFiles || 'C:\\Program Files', 'nodejs', binary),
+       env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'Programs', 'nodejs', binary)]
+    : ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node']
+  for (const candidate of fallbacks) {
+    if (candidate && exists(candidate)) return candidate
+  }
+  return binary
+}
 
 // Read the two shims written by bootstrap. Never evaluate or run the shim itself.
 export function shimEntry(text: string) {
@@ -50,8 +79,8 @@ export function actionArgs(r: ActionRequest): string[] {
 
 export const runCli: Runner = request => new Promise((resolve, reject) => {
   const path = script()
-  execFile(process.execPath, [path, ...actionArgs(request)], {
-    shell: false, timeout: 30000, maxBuffer: 2 * 1024 * 1024, env: process.env
+  execFile(resolveNodeBinary(), [path, ...actionArgs(request)], {
+    shell: false, windowsHide: true, timeout: 30000, maxBuffer: 2 * 1024 * 1024, env: process.env
   }, (error, stdout, stderr) => {
     try {
       const value = JSON.parse(stdout || stderr)
