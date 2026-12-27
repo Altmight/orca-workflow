@@ -56,8 +56,9 @@ Turning collaboration off blocks dispatch.
 
 Team defaults to AGY (Antigravity) as Leader / Planner, Codex for development
 and independent review, and DSH (DeepSeek Harness) for read-only research.
-Duo defaults to AGY leadership and DSH development and research. In Custom,
-AGY and Codex can fill all roles. DSH can only develop or research.
+Duo defaults to AGY leadership and DSH development and research with review
+disabled. In Custom, AGY, Codex and DSH can each fill any of the four roles.
+Assigning a reviewer enables team mode. Team and Duo defaults stay unchanged.
 `dispatch` selects each configured role, including research for sub-research
 and review for `advance`. An unassigned role blocks that dispatch.
 Team dev inherits research delegation unless you pass `--delegation`.

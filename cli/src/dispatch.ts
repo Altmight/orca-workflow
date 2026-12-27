@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { reviewHeader, type RuntimeConfig } from '../../plugin/src/policy.ts'
-import type { ResolvedCollaboration } from '../../plugin/src/collaboration.ts'
+import { collaborators, type ResolvedCollaboration } from '../../plugin/src/collaboration.ts'
 import type { parse } from './arguments.ts'
 import { type Adapter, currentWorktree, orca, orcaCli, selectorPath, startWorker, UncertainStart } from './orca-adapter.ts'
 import { reviewContract } from './finish.ts'
@@ -92,7 +92,7 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   const assignment = sub ? 'research' : role
   const agent = collaboration.roles[assignment]
   if (agent === 'none') throw new Error('Disabled role: ' + assignment + '. Assign it in Triad Collaboration.')
-  if (review && agent === 'dsh') throw new Error('DSH cannot review. Select AGY or Codex.')
+  if (!collaborators.includes(agent)) throw new Error('Invalid agent for ' + role + ': ' + agent)
   const delegation = dev && mode === 'team' ? o.delegation || collaboration.delegation || 'auto' : 'forbidden'
   if (!['auto','required','forbidden'].includes(delegation)) throw new Error('Invalid delegation')
   const profile = config.profiles[dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research']

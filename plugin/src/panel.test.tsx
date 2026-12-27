@@ -84,6 +84,21 @@ test('edits all roster and role controls and saves the exact workspace profile',
   })
 })
 
+test('all four roles offer every collaborator and allow DSH leadership and review', () => fixture({}, async ui => {
+  await ui.select(preset, 'custom')
+  assert.equal(ui.find({ label: 'DSH (DeepSeek Harness)' })?.props.description,
+    '只读源码调研 / 轻量开发（亦可担任领袖或独立审阅）')
+  for (const label of ['领袖 / 计划者 (Leader / Planner)', '开发协作者 (Dev)', '独立审阅协作者 (Review)', '只读调研协作者 (Research)']) {
+    const select = { type: 'Select', label }
+    const options = ui.find(select)?.props.options as { value: string; label: string }[]
+    assert.deepEqual(Object.fromEntries(options.map(option => [option.value, option.label])), {
+      antigravity: 'AGY (Antigravity)', codex: 'Codex', dsh: 'DSH', none: '无'
+    })
+    await ui.select(select, 'dsh')
+    assert.equal(ui.valueOf(select), 'dsh')
+  }
+}))
+
 test('switches scopes without losing drafts, saves global and resets an override', async () => {
   const calls: unknown[] = []
   const disabled = presetProfile('team', false)

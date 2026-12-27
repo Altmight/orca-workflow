@@ -36,7 +36,7 @@ test('normalization filters malformed values, sorts collaborators and repairs in
   })
   assert.deepEqual(profile.collaborators, ['antigravity', 'dsh'])
   assert.equal(profile.delegation, 'auto')
-  assert.deepEqual(profile.roles, { leader: 'antigravity', dev: 'dsh', review: 'antigravity', research: 'none' })
+  assert.deepEqual(profile.roles, { leader: 'antigravity', dev: 'dsh', review: 'dsh', research: 'none' })
   const store = normalizeStore({ workspaces: { x: profile, y: null, z: 'broken' } }, 'duo')
   assert.deepEqual(store.global, duo)
   assert.deepEqual(Object.keys(store.workspaces), ['x'])
@@ -64,8 +64,8 @@ test('roster edits reassign absent agents and fill available roles without mutat
   const withoutReview = applyRoleChange(light, 'review', 'none')
   assert.equal(deriveMode(withoutReview), 'duo')
   assert.deepEqual(withoutReview.roles, duo.roles)
-  const soloDsh = applyCollaboratorToggle(withoutReview, 'antigravity', false)
-  assert.equal(soloDsh.roles.leader, 'none')
+  const soloDsh = applyCollaboratorToggle(duo, 'antigravity', false)
+  assert.deepEqual(soloDsh.roles, { leader: 'dsh', dev: 'dsh', review: 'none', research: 'dsh' })
   assert.deepEqual(soloDsh.collaborators, ['dsh'])
   assert.equal(deriveMode(soloDsh), 'duo')
   const empty = applyCollaboratorToggle(soloDsh, 'dsh', false)
@@ -76,28 +76,46 @@ test('roster edits reassign absent agents and fill available roles without mutat
   assert.deepEqual(team, presetProfile('team'))
 })
 
-test('role changes add the agent and never allow DSH review', () => {
+test('all roles support all collaborators in role-specific fallback order', () => {
+  assert.deepEqual(eligible.leader, ['antigravity', 'codex', 'dsh'])
+  assert.deepEqual(eligible.dev, ['codex', 'dsh', 'antigravity'])
+  assert.deepEqual(eligible.review, ['codex', 'antigravity', 'dsh'])
+  assert.deepEqual(eligible.research, ['dsh', 'codex', 'antigravity'])
+})
+
+test('DSH leadership preserves duo until an independent reviewer is assigned', () => {
+  const led = applyRoleChange(duo, 'leader', 'dsh')
+  assert.equal(led.preset, 'custom')
+  assert.deepEqual(led.roles, { ...duo.roles, leader: 'dsh' })
+  assert.equal(deriveMode(led), 'duo')
+  const reviewed = applyRoleChange(led, 'review', 'dsh')
+  assert.deepEqual(reviewed.roles, { ...led.roles, review: 'dsh' })
+  assert.equal(deriveMode(reviewed), 'team')
+  assert.equal(deriveMode(applyRoleChange(reviewed, 'review', 'none')), 'duo')
+})
+
+test('role changes add the agent and disabling a role keeps the roster', () => {
   const custom = applyRoleChange(duo, 'review', 'codex')
   assert.equal(custom.preset, 'custom')
   assert.deepEqual(custom.collaborators, [...collaborators])
   assert.equal(custom.roles.review, 'codex')
-  assert.deepEqual(applyRoleChange(custom, 'review', 'dsh'), custom)
   const without = applyRoleChange(custom, 'review', 'none')
   assert.equal(without.roles.review, 'none')
   assert.deepEqual(without.collaborators, custom.collaborators)
 })
 
-test('migration recognizes AGY aliases, keeps an explicit empty leader and never assigns DSH leadership or review', () => {
+test('migration recognizes AGY aliases, keeps an explicit empty leader and repairs removed agents', () => {
   assert.deepEqual(collaborators, ['antigravity', 'codex', 'dsh'])
-  assert.deepEqual(eligible.leader, ['antigravity', 'codex'])
-  assert.deepEqual(eligible.review, ['codex', 'antigravity'])
   const input = { preset: 'custom', collaborators: ['codex', 'agy', 'claude', 'agy'],
     roles: { leader: 'none', dev: 'agy', review: 'agy', research: 'claude' } }
   const profile = normalizeProfile(input)
   assert.deepEqual(profile.collaborators, ['antigravity', 'codex'])
   assert.deepEqual(profile.roles, { leader: 'none', dev: 'antigravity', review: 'antigravity', research: 'codex' })
   assert.equal(normalizeProfile({ ...input, roles: { leader: 'agy' } }).roles.leader, 'antigravity')
-  assert.deepEqual(applyRoleChange(team, 'leader', 'dsh'), team)
+  const repaired = normalizeProfile({ preset: 'custom', collaborators: ['claude', 'dsh'],
+    roles: { leader: 'claude', dev: 'claude', review: 'claude', research: 'claude' } })
+  assert.deepEqual(repaired.collaborators, ['dsh'])
+  assert.deepEqual(repaired.roles, { leader: 'dsh', dev: 'dsh', review: 'dsh', research: 'dsh' })
   assert.equal(deriveMode(applyRoleChange(duo, 'research', 'none')), 'duo')
   assert.equal(deriveMode(applyRoleChange(duo, 'research', 'antigravity')), 'team')
   assert.equal(deriveMode(applyRoleChange(duo, 'leader', 'codex')), 'team')

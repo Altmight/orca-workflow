@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { normalizeProfile, presetProfile } from '../../plugin/src/collaboration.ts'
+import { applyRoleChange, normalizeProfile, presetProfile } from '../../plugin/src/collaboration.ts'
 import { dispatch } from '../src/dispatch.ts'
 import { parse } from '../src/arguments.ts'
 import { execute } from '../src/commands.ts'
@@ -111,15 +111,45 @@ test('custom dispatch uses workspace roles, delegation and independent AGY revie
   assert.notEqual(reviewer.dispatchId,task.dispatchId)
   assert.deepEqual(calls.filter(c => c[0] === 'worker-start').map(c => flag(c,'--agent')),
     ['antigravity','codex','codex','antigravity'])
-  const tampered = state()
-  tampered.tasks[reviewer.id].agent = 'dsh'
-  writeFileSync(runtimePaths().state,JSON.stringify(tampered))
-  assert.throws(() => verdict(reviewer),/independent review/)
-  tampered.tasks[reviewer.id].agent = 'antigravity'
-  writeFileSync(runtimePaths().state,JSON.stringify(tampered))
   verdict(reviewer)
   run('accept',task.id)
 })
+
+for (const launch of ['dispatch review','advance']) {
+  test(launch + ' preflights a read-only DSH review and accepts its independent pass', t => {
+    const {mode,dev,review,run,calls,state,verdict} = setup(t)
+    mode('team')
+    updateConfig(config => {
+      const global = applyRoleChange(presetProfile('duo'),'review','dsh')
+      config.collaboration = {version:1,global,workspaces:{}}
+    })
+    const task = dev()
+    assert.equal(task.agent,'dsh')
+    delete process.env.ORCA_WF_SKIP_PREFLIGHT
+    delete process.env.DEEPSEEK_API_KEY
+    process.env.ORCA_WF_PREFLIGHT = '1'
+    function startReview() {
+      if (launch === 'dispatch review') return review()
+      const result = run('advance',task.id,'--allow-empty') as {action:string; reviewTask:string}
+      assert.equal(result.action,'review_dispatched')
+      return state().tasks[result.reviewTask]
+    }
+    assert.throws(startReview,/Preflight failed: DSH .*DEEPSEEK_API_KEY/)
+    assert.equal(calls.filter(c => c[0] === 'worker-start').length,1)
+    process.env.DEEPSEEK_API_KEY = 'fixture'
+    const reviewer = startReview()
+    const args = calls.at(-1)!
+    assert.equal(args[0],'worker-start')
+    assert.equal(flag(args,'--agent'),'dsh')
+    assert.equal(flag(args,'--spec')?.split('\n')[0],'[triad-wf role=review delegation=forbidden READ-ONLY]')
+    assert.equal(reviewer.agent,'dsh')
+    assert.notEqual(reviewer.dispatchId,task.dispatchId)
+    assert.notEqual(reviewer.orcaTaskId,task.orcaTaskId)
+    verdict(reviewer)
+    run('accept',task.id)
+    assert.equal(state().tasks[task.id].status,'accepted')
+  })
+}
 
 test('bot targets use their own profile and --delegation overrides team defaults', t => {
   const {dev,run,calls,review} = setup(t)
@@ -138,7 +168,9 @@ test('bot targets use their own profile and --delegation overrides team defaults
   assert.equal(review().agent,'codex')
 })
 
-test('disabled roles and DSH review guard prevent any unauthorized worker start', t => {
+const invalidAgents = ['claude','unknown','']
+
+test('disabled roles and unknown reviewers fail before preflight or worker start', t => {
   const {mode,dev,start,review,calls,adapter} = setup(t)
   mode('team')
   updateConfig(config => {
@@ -151,10 +183,36 @@ test('disabled roles and DSH review guard prevent any unauthorized worker start'
   updateConfig(config => {config.collaboration!.global.roles.dev = 'antigravity'})
   dev()
   assert.throws(() => review(),/Disabled role: review/)
-  const invalid = {...custom,roles:{...custom.roles,review:'dsh' as const}}
-  assert.throws(() => dispatch(parse(['dispatch','review','--dev-task','dev']),loadConfig(),
-    () => ({mode:'team',profile:invalid,source:'global',hasWorkspaceOverride:false}),adapter),/DSH cannot review/)
+  delete process.env.ORCA_WF_SKIP_PREFLIGHT
+  process.env.ORCA_WF_PREFLIGHT = '1'
+  for (const agent of invalidAgents) {
+    const invalid = {...custom,roles:{...custom.roles,review:agent as Task['agent']}}
+    assert.throws(() => dispatch(parse(['dispatch','review','--dev-task','dev']),loadConfig(),
+      () => ({mode:'team',profile:invalid,source:'global',hasWorkspaceOverride:false}),adapter),
+      {message:'Invalid agent for review: ' + agent})
+  }
   assert.equal(calls.length,1)
+})
+
+test('unknown agents in persisted reviews cannot submit a verdict or authorize acceptance', t => {
+  const {mode,dev,review,state,verdict,run} = setup(t)
+  mode('team')
+  const task = dev()
+  const reviewer = review()
+  function rejectTampering(action: () => unknown) {
+    const saved = state()
+    for (const agent of invalidAgents) {
+      const tampered = structuredClone(saved)
+      tampered.tasks[reviewer.id].agent = agent as Task['agent']
+      writeFileSync(runtimePaths().state,JSON.stringify(tampered))
+      assert.throws(action,/Missing or stale independent review/)
+    }
+    writeFileSync(runtimePaths().state,JSON.stringify(saved))
+  }
+  rejectTampering(() => verdict(reviewer))
+  verdict(reviewer)
+  rejectTampering(() => run('accept',task.id))
+  assert.equal(state().tasks[task.id].status,'active')
 })
 
 test('AGY preflight checks only installed agents and fails closed before launch', t => {
@@ -230,6 +288,29 @@ test('sync-orca previews local bot drift, compares the global default and applie
   assert.throws(() => sync('extra'),/Unexpected argument/)
   assert.throws(() => sync('--apply','--dry-run'),/Expected sync-orca/)
   assert.equal(calls.length,7)
+})
+
+test('sync-orca previews and applies a DSH leader for the selected bot', t => {
+  const {adapter} = setup(t)
+  updateConfig(config => {
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{
+      'bot:lead':applyRoleChange(presetProfile('team'),'leader','dsh')
+    }}
+  })
+  const calls:string[][] = []
+  const sync = (...options:string[]) => execute(['sync-orca','--bot','lead',...options],adapter,{},args => {
+    calls.push(args)
+    if (args[0] === 'agent') return {agents:['antigravity','dsh']}
+    if (args[1] === 'list') return {bots:[{name:'lead',agent:'antigravity'}]}
+    assert.deepEqual(args,['bot','set','--bot','lead','--agent','dsh'])
+    return {bot:{name:'lead',agent:'dsh'}}
+  }) as any
+  const preview = sync('--json')
+  assert.deepEqual(calls,[['bot','list'],['agent','installed']])
+  assert.deepEqual(preview.bots,[{bot:'lead',source:'workspace',current:'antigravity',desired:'dsh',status:'drift',applied:false}])
+  const applied = sync('--apply')
+  assert.equal(calls.length,5)
+  assert.deepEqual(applied.bots,[{...preview.bots[0],status:'synced',applied:true}])
 })
 
 test('sync-orca skips off and unassigned leaders, leaves missing bots alone and fails on host errors', t => {

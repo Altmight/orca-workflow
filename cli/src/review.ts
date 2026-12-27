@@ -1,3 +1,4 @@
+import { collaborators } from '../../plugin/src/collaboration.ts'
 import { readSettledVerdict, readVerdict } from './finish.ts'
 import type { Adapter } from './orca-adapter.ts'
 import { packet, rework } from './rework.ts'
@@ -16,7 +17,7 @@ export function latestReview(state: State, dev: Task) {
 
 function independent(state: State, dev: Task, review: Task) {
   if (review.role !== 'review' || review.parent !== dev.id || latestReview(state,dev)?.id !== review.id ||
-      (review.agent !== 'codex' && review.agent !== 'antigravity') ||
+      !collaborators.includes(review.agent) ||
       review.dispatchId === dev.dispatchId || review.orcaTaskId === dev.orcaTaskId ||
       review.cwd !== dev.cwd || review.worktree !== dev.worktree ||
       review.status === 'stale' || review.status === 'stopped') throw new Error('Missing or stale independent review')

@@ -12,9 +12,9 @@ the global default or **当前工作区** to override the focused workspace.
 Team assigns Leader / Planner to AGY (Antigravity), development and independent
 review to Codex, and research to DSH (DeepSeek Harness). Duo pairs AGY leadership
 with DSH development and research, disables review and forbids delegation.
-Choose Custom to edit all four roles and the research delegation policy.
-AGY and Codex can fill any role. DSH can develop or research. Save to update
-the status bar. Older custom profiles without a leader gain AGY on upgrade.
+In Custom, assign AGY, Codex or DSH to any of the four roles and choose
+the research delegation policy. Team and Duo defaults stay unchanged.
+Save to update the status bar. Older custom profiles without a leader gain AGY on upgrade.
 An explicit **无** keeps the role disabled.
 Turning collaboration off preserves the roster for the next time you enable it.
 

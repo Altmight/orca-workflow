@@ -60,7 +60,7 @@ const labels = { ...names, antigravity: 'AGY (Antigravity)' }
 const descriptions = {
   antigravity: '领袖 / 计划者，统筹决策与验收（亦可参与开发或调研）',
   codex: '代码实现、独立审阅或规划协作',
-  dsh: '只读源码调研 / 轻量开发（不负责领袖与审阅）'
+  dsh: '只读源码调研 / 轻量开发（亦可担任领袖或独立审阅）'
 }
 const roleLabels = { leader: '领袖 / 计划者 (Leader / Planner)', dev: '开发协作者 (Dev)', review: '独立审阅协作者 (Review)', research: '只读调研协作者 (Research)' }
 

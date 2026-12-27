@@ -30,9 +30,9 @@ The status bar and launch and prompt hooks reflect the saved profile. The CLI re
 | Team | AGY | Codex | Codex | DSH | Auto |
 | Duo | AGY | DSH | None | DSH | Forbidden |
 
-Custom profiles can use AGY or Codex for leadership and review. All three agents
-can develop or research. Choose **None** to disable a role. Check the effective
-assignments with `orca-wf mode show --json`.
+In **Custom**, AGY, Codex and DSH can each fill any of the four roles.
+The Team and Duo defaults above stay unchanged. Choose **None** to disable
+a role. Check the effective assignments with `orca-wf mode show --json`.
 
 `orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]` previews each bot's
 agent against its Leader / Planner. Only `--apply` updates differing bots via
@@ -126,9 +126,11 @@ orca-wf dispatch review --dev-task parser --criteria "Verify bounds and regressi
 orca-wf review-result --dev-task parser --review-task "$review" --verdict "$verdict" --summary "$evidence"
 ```
 
-Use `--from-bot` for bot-initiated development. Delegation is auto, required
-or forbidden. Reviews always use a fresh read-only AGY or Codex worker with delegation
-forbidden. Use `orca-wf accept parser` only on a passing, unchanged snapshot.
+Use `--from-bot` for bot-initiated development. Developer delegation can be
+auto, required or forbidden. Reviews use the configured reviewer (Codex by
+default in Team, or AGY, Codex or DSH in Custom). Each review starts a fresh,
+independent worker with `READ-ONLY` and `delegation=forbidden`.
+Use `orca-wf accept parser` only on a passing, unchanged snapshot.
 After a failed review use `orca-wf rework parser --feedback "…"` and review
 again. A third rework request opens an Orca gate for the owner.
 

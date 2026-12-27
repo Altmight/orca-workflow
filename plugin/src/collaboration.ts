@@ -30,8 +30,10 @@ export type ResolvedCollaboration = {
 type Role = keyof CollaborationProfile['roles']
 export const names = { antigravity: 'AGY', codex: 'Codex', dsh: 'DSH', none: 'None' } as const
 export const eligible: Record<Role, CollaboratorId[]> = {
-  leader: ['antigravity', 'codex'], dev: ['codex', 'dsh', 'antigravity'],
-  review: ['codex', 'antigravity'], research: ['dsh', 'codex', 'antigravity']
+  leader: ['antigravity', 'codex', 'dsh'],
+  dev: ['codex', 'dsh', 'antigravity'],
+  review: ['codex', 'antigravity', 'dsh'],
+  research: ['dsh', 'codex', 'antigravity']
 }
 
 export function presetProfile(preset: 'team' | 'duo', enabled = true): CollaborationProfile {
@@ -98,7 +100,7 @@ export function deriveMode(profile: CollaborationProfile): Mode {
   if (profile.preset !== 'custom') return profile.preset
   return !roster.includes('codex') && roles.review === 'none' && roles.dev === 'dsh' &&
     (roles.research === 'dsh' || roles.research === 'none') &&
-    (roles.leader === 'antigravity' || roles.leader === 'none') ? 'duo' : 'team'
+    (roles.leader === 'antigravity' || roles.leader === 'dsh' || roles.leader === 'none') ? 'duo' : 'team'
 }
 
 export function applyCollaboratorToggle(profile: CollaborationProfile, id: CollaboratorId, included: boolean) {
