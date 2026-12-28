@@ -42,7 +42,8 @@ export function prune(o                       , now = Date.now()) {
     let skippedNoTimestamp = 0, archivedGroups = 0
     const tasks         = []
     for (const group of components(state)) {
-      if (group.some(t => isFrozen(state,t) || t.operation || t.pendingGateId || t.gateId || leases.has(t.id) ||
+      if (group.some(t => isFrozen(state,t) || t.operation || leases.has(t.id) ||
+          (t.status !== 'stopped' && (t.pendingGateId || t.gateId)) ||
           !(t.role === 'dev' ? ['accepted','stopped'] : ['accepted','stopped','completed','stale']).includes(t.status))) continue
       if (!o.all) {
         let latest = -Infinity

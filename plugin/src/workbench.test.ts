@@ -110,6 +110,12 @@ function notice(dev: Record<string, unknown>, reviews = {}, audit: unknown[] = [
   return data.gates[0].reason
 }
 
+test('stopped tasks with legacy gate IDs do not show a pending gate', () => {
+  const data = buildWorkbenchData({ tasks: { checkout: { ...gatedDev, status:'stopped' } } }, fromSettings(), focus)
+  assert.equal(data.runtimeCounts.pendingGates,0)
+  assert.deepEqual(data.gates,[])
+})
+
 test('CLI rework exhaustion shows the linked failed review and limit, never the original dev goal', () => {
   const dev = { ...gatedDev, lastReworkPacket: { summary: 'earlier attempt' } }
   const reviews = {

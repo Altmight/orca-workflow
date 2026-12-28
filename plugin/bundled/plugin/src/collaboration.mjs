@@ -141,6 +141,10 @@ export function deriveMode(profile                      )       {
     (roles.leader === 'antigravity' || roles.leader === 'dsh' || roles.leader === 'none') ? 'duo' : 'team'
 }
 
+export function missingTeamReviewer(profile                      , mode = deriveMode(profile)) {
+  return mode === 'team' && profile.roles.review === 'none'
+}
+
 export function applyCollaboratorToggle(profile                      , id                , included         ) {
   if (profile.collaborators.includes(id) === included) return profile
   const roles = { ...profile.roles }

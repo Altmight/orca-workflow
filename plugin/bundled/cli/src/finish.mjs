@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
-import { checked, getOuterEnvelope, reviewSettled, showWorker,              } from './orca-adapter.mjs'
+import { isDeepStrictEqual } from 'node:util'
+import { checked, checkWorkerIdentity, scanOrcaValues, successful, showWorker, validReadMetadata,              } from './orca-adapter.mjs'
 
 
 const missing = 'Missing ORCA_WF_REVIEW_JSON block in review output'
@@ -35,7 +36,9 @@ export function parseReviewVerdict(text        )                            {
   let last
   for (const match of text.matchAll(fences)) last = match
   if (!last) return
-  if (opening.test(text.slice(last.index + last[0].length))) throw new Error('Malformed ORCA_WF_REVIEW_JSON fence')
+  const trailing = text.slice(last.index + last[0].length)
+  if (opening.test(trailing)) throw new Error('Malformed ORCA_WF_REVIEW_JSON fence')
+  if (trailing.trim()) throw new Error('Superseded or retracted ORCA_WF_REVIEW_JSON verdict')
   let data
   try { data = JSON.parse(last[1]) }
   catch { throw new Error('Invalid JSON in ORCA_WF_REVIEW_JSON block') }
@@ -58,52 +61,115 @@ export function parseReviewVerdict(text        )                            {
 
 
 function pageSources(page      )         {
-  const outer = getOuterEnvelope(page)
-  const result = page?.result && typeof page.result === 'object' && !Array.isArray(page.result) ? page.result : undefined
-  return [page?.transcript,page,result?.transcript,result,outer?.transcript,outer]
-    .filter((source)                 => Boolean(source && typeof source === 'object' && !Array.isArray(source)))
+  const sources         = []
+  // The bounded scan includes shadowed outer fields from the real adapter.
+  const complete = scanOrcaValues(page,value => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) sources.push(value)
+  },(_owner,key) => key === 'result' || key === 'transcript' ? true : 'skip')
+  if (!complete) throw new Error(invalidPage)
+  return sources
 }
-function messages(page      ) {
-  for (const source of pageSources(page)) if (Array.isArray(source.messages)) return source.messages
-  return []
+const invalidPage = 'Failed or malformed review transcript page. Use --report-file <path> with the complete reply.'
+function reviewPage(page      ) {
+  if (!validReadMetadata(page)) throw new Error(invalidPage)
+  let rows
+  let limited
+  const bookmarks = new Set               ()
+  let hasNextCursor = false
+  for (const source of pageSources(page)) {
+    if ([source.transcript,source.result].some(value => value != null && (typeof value !== 'object' || Array.isArray(value))) ||
+        (source.limited !== undefined && typeof source.limited !== 'boolean') ||
+        [source.nextCursor,source.cursor].some(value => value != null && (typeof value !== 'string' || !value.trim()))) {
+      throw new Error(invalidPage)
+    }
+    // A wrapper cannot redirect a transcript to a different continuation
+    // or declare EOF while the transcript still has pages.
+    if (source.limited !== undefined) {
+      if (limited !== undefined && limited !== source.limited) throw new Error(invalidPage)
+      limited = source.limited
+    }
+    if (source.nextCursor !== undefined) bookmarks.add(source.nextCursor)
+    if (source.cursor !== undefined) bookmarks.add(source.cursor)
+    hasNextCursor ||= typeof source.nextCursor === 'string'
+    if (bookmarks.size > 1) throw new Error('Conflicting review cursors. Use --report-file <path>.')
+    if (!Object.hasOwn(source,'messages')) continue
+    const values = source.messages
+    if (!Array.isArray(values) || values.some(row => typeof row?.role !== 'string' || !row.role || row.role !== row.role.trim().toLowerCase()) ||
+        (rows && !isDeepStrictEqual(rows,values))) throw new Error(invalidPage)
+    rows = values
+  }
+  if (limited && !hasNextCursor) {
+    throw new Error('Incomplete clipped review transcript: limited without nextCursor. Use --report-file <path>.')
+  }
+  return {rows,limited,next:bookmarks.values().next().value}
 }
-function warnings(page      ) {
-  return pageSources(page).flatMap(source => [source.warnings,source.transcript?.warnings])
+function indicatesClipping(source       ) {
+  if (source?.clipped || source?.truncated) return true
+  if (!source?.warnings && !source?.warning) return false
+  // Scan warning metadata only. A valid review can itself discuss clipping.
+  let clipped = false
+  const complete = scanOrcaValues([source.warning,source.warnings],(value,key) => {
+    if ((typeof value === 'string' && /clipp(?:ed|ing)|truncat(?:ed|ion)/i.test(value)) ||
+        (value === true && /clipped|truncated/i.test(key))) clipped = true
+  })
+  return clipped || !complete
+}
+
+// Blocks and flat text can coexist. A tool-only block list has no opinion
+// about the assistant's prose, and two text views must agree.
+function assistantText(message      )         {
+  const views = new Set        ()
+  const add = (text        ) => views.add(text.replace(/\r\n/g,'\n').trimEnd())
+  for (const field of ['blocks','content','text']) {
+    const value = message[field]
+    if (value === undefined) continue
+    if (field !== 'blocks' && typeof value === 'string') {
+      add(value)
+      continue
+    }
+    if (field === 'text' || !Array.isArray(value)) throw new Error(invalidPage)
+    const parts           = []
+    for (const block of value) {
+      if (block?.type === 'tool-call' || block?.type === 'tool-result') continue
+      if (block?.type !== 'text' || typeof block.text !== 'string') throw new Error(invalidPage)
+      parts.push(block.text)
+    }
+    if (parts.length) add(parts.join('\n'))
+  }
+  if (views.size > 1) throw new Error(invalidPage)
+  // A tool event can echo a fence but cannot supply the reviewer's verdict.
+  if (message.type === 'tool-call' || message.type === 'tool-result') return ''
+  return views.values().next().value ?? ''
 }
 
 export function extractReviewVerdict(pages        ) {
-  const texts           = []
-  const clipped = pages.some(page => warnings(page).some(w => /clipp(?:ed|ing)|truncated/i.test(String(w))))
+  let text = ''
+  const clipped = pages.some(page => pageSources(page).some(indicatesClipping))
   const clippingError = 'Orca transcript clipping interrupted ORCA_WF_REVIEW_JSON. Retry with --report-file <path> containing the complete fenced reply.'
-  for (const page of pages) {
-    for (const message of messages(page)) {
-      if (message?.role !== 'assistant' || message.type === 'tool-call' || message.type === 'tool-result') continue
-      // Structured blocks take precedence over any flattened tool output.
-      const blocks = message.blocks ?? message.content
-      if (Array.isArray(blocks) && blocks.length) {
-        for (const block of blocks) {
-          if (block?.type === 'text' && typeof block.text === 'string') texts.push(block.text)
-        }
-      } else if (typeof message.text === 'string') texts.push(message.text)
-      else if (typeof message.content === 'string') texts.push(message.content)
+  for (const [index,page] of pages.entries()) {
+    const {rows,limited} = reviewPage(page)
+    if (index === pages.length - 1 && (!rows || limited)) {
+      throw new Error(invalidPage)
+    }
+    for (const message of rows ?? []) {
+      if (message?.role !== 'assistant') continue
+      // A clipped turn may have lost all of its text, leaving only tool events.
+      if (indicatesClipping(message) || [message.blocks,message.content].some(
+        blocks => Array.isArray(blocks) && blocks.some(indicatesClipping))) {
+        text = '… (truncated)'
+        continue
+      }
+      // Every assistant message supersedes the prior turn, even across pages
+      // and even when it contains only tool events and no review text.
+      text = assistantText(message)
     }
   }
-  for (const text of texts.reverse()) {
-    const truncated = /(?:…|\.\.\.)\s*\(truncated\)/i.test(text)
-    if (!opening.test(text)) {
-      if (truncated) throw new Error(clippingError)
-      continue
-    }
-    try {
-      const parsed = parseReviewVerdict(text)
-      if (!parsed) throw new Error('Malformed ORCA_WF_REVIEW_JSON fence')
-      return parsed
-    } catch (error) {
-      if (clipped || truncated) throw new Error(clippingError)
-      throw error
-    }
-  }
-  throw new Error(clipped ? clippingError : missing)
+  if (clipped || /(?:…|\.\.\.)\s*\(truncated\)/i.test(text)) throw new Error(clippingError)
+  if (!opening.test(text)) throw new Error(missing + ' in final assistant turn (superseded or retracted). Use --report-file <path>.')
+  if (!text.trimEnd().endsWith('```')) throw new Error('Malformed or superseded review verdict. ' + clippingError)
+  const parsed = parseReviewVerdict(text)
+  if (!parsed) throw new Error('Malformed ORCA_WF_REVIEW_JSON fence. ' + clippingError)
+  return parsed
 }
 
 export function readReviewPages(call         , review      , maxPages = 200) {
@@ -111,20 +177,22 @@ export function readReviewPages(call         , review      , maxPages = 200) {
   const seen = new Set        ()
   let cursor
   while (pages.length < maxPages) {
-    const page = checked(call(['worker-read','--dispatch',review.dispatchId,'--source','auto','--limit','50',
-      ...(cursor ? ['--cursor',cursor] : [])],review.cwd))
+    let page
+    try {
+      page = checked(call(['worker-read','--dispatch',review.dispatchId,'--source','auto','--limit','50',
+        ...(cursor ? ['--cursor',cursor] : [])],review.cwd),'worker-read')
+      for (const source of pageSources(page)) checkWorkerIdentity(source,review.dispatchId,review.orcaTaskId)
+    } catch (error) {
+      throw new Error(invalidPage + ' ' + String(error),{cause:error})
+    }
     pages.push(page)
-    const outer = getOuterEnvelope(page)
-    const result = page.result && typeof page.result === 'object' && !Array.isArray(page.result) ? page.result : undefined
-    const pick = (key        ) => page[key] ?? page.transcript?.[key] ?? outer?.[key] ?? outer?.transcript?.[key] ??
-      result?.[key] ?? result?.transcript?.[key]
-    const next = pick('nextCursor') ?? pick('cursor')
-    const limited = pick('limited')
+    const {rows,limited,next} = reviewPage(page)
+    // Cursor-only bookmarks may lead to another page, but cannot establish EOF.
+    if (!rows && (!next || next === cursor || limited === false)) throw new Error(invalidPage)
     // Orca echoes the last cursor at EOF. Legacy responses may omit limited.
     if (!next) return pages
-    if (typeof next !== 'string') throw new Error('Invalid or repeated review cursor (pagination cycle)')
     if (seen.has(next)) {
-      if (next === cursor && (limited === false || (limited === undefined && !messages(page).length))) return pages
+      if (next === cursor && (limited === false || (limited === undefined && !rows?.length))) return pages
       throw new Error('Invalid or repeated review cursor (pagination cycle)')
     }
     // An unseen bookmark at the hard cap leaves the transcript unverifiable.
@@ -137,7 +205,7 @@ export function readReviewPages(call         , review      , maxPages = 200) {
 }
 
 export function readSettledVerdict(call         , review      , report         ) {
-  if (!reviewSettled(showWorker(call,review))) throw new Error('Review worker ' + review.id + ' is not settled yet')
+  if (!successful(showWorker(call,review),review)) throw new Error('Review worker ' + review.id + ' is not settled yet')
   return readVerdict(call,review,report)
 }
 

@@ -7,10 +7,11 @@ import { probeModels } from './models.mjs'
 import { syncOrca } from './sync-orca.mjs'
 import { parse } from './arguments.mjs'
 import { dispatch } from './dispatch.mjs'
+import { resume } from './resume.mjs'
 import { advance,             } from './advance.mjs'
-import { exitConfirmed, isSettledReclaimable, orca, orcaCli, requireRelease, settledState, showWorker,              } from './orca-adapter.mjs'
-import { assertUnchanged, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, release, reserve, task, transaction,           } from './state.mjs'
-import { authorize, manualRework } from './rework.mjs'
+import { checkWorkerIdentity, exitConfirmed, isSettledReclaimable, orca, orcaCli, requireRelease, researchSettlement, showWorker,              } from './orca-adapter.mjs'
+import { assertUnchanged, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, reconcile, release, reserve, task, transaction,           } from './state.mjs'
+import { authorize, confirmResolution, manualRework } from './rework.mjs'
 import { accept, finish, recordVerdict } from './review.mjs'
 import { prune } from './prune.mjs'
 import { directory } from './workspace.mjs'
@@ -23,22 +24,31 @@ function stop(id        , call         , reason        ) {
   })
   let failure
   const args = ['--dispatch', t.dispatchId]
-  function request(op        ) {
-    try { return call([op,...args], t.cwd) }
-    catch { return undefined }
+  let stopped, shown
+  try {
+    stopped = call(['worker-stop',...args],t.cwd)
+    checkWorkerIdentity(stopped,t.dispatchId,t.orcaTaskId)
+  } catch (error) {
+    failure = 'worker-stop failed for ' + t.id + ': ' + String(error)
   }
-  const stopped = request('worker-stop')
-  const shown = request('worker-show')
+  try { shown = showWorker(call,t) }
+  catch (error) { failure ??= String(error) }
   let confirmed = exitConfirmed(stopped,shown)
-  if (!confirmed && isSettledReclaimable(stopped,shown)) {
+  if (!failure && !confirmed && isSettledReclaimable(stopped,shown)) {
     try {
-      const released = requireRelease(call(['worker-release',...args],t.cwd))
-      confirmed = exitConfirmed(released,request('worker-show'))
+      const released = requireRelease(call(['worker-release',...args],t.cwd),t)
+      confirmed = exitConfirmed(released,showWorker(call,t))
     } catch (error) {
       failure = 'worker-release failed for ' + t.id + ': ' + String(error)
     }
   }
   if (failure || !confirmed) failReservation(t,failure || reason || 'Stop unverifiable',true)
+  let gateError
+  if (t.gateId) {
+    try {
+      confirmResolution(call(['gate-resolve','--id',t.gateId,'--resolution','Cancelled: worker stopped. ' + reason],t.cwd),t.gateId)
+    } catch (error) { gateError = String(error).slice(0,500) }
+  }
   try {
     return transaction(state => {
       const current = task(state,id)
@@ -46,6 +56,12 @@ function stop(id        , call         , reason        ) {
       clearReservation(current)
       current.status = 'stopped'
       current.note = reason
+      if (t.pendingGateId || t.gateId) {
+        state.audit.push({task:id,at:new Date().toISOString(),action:'gate-cancelled',reason:reason || 'Worker stopped',
+          gateId:t.pendingGateId,orcaGateId:t.gateId,orcaGateResolved:t.gateId ? !gateError : undefined,orcaGateError:gateError})
+        delete current.pendingGateId
+        delete current.gateId
+      }
       release(state,current)
       return current
     })
@@ -59,10 +75,10 @@ export function reconcileActiveResearch(call         , workspaceFilter         )
     t.status === 'active' && !t.operation && !isFrozen(state,t) && ['research','sub-research'].includes(t.role) &&
     t.dispatchId?.trim() && (!workspaceFilter || inWorkspace(t,workspaceFilter))))
   const errors           = []
-  const settled = new Map             ()
+  const settled = new Map                                                         ()
   for (const t of workers) {
     try {
-      const outcome = settledState(showWorker(call,t))
+      const outcome = researchSettlement(showWorker(call,t))
       if (outcome) settled.set(t,outcome)
     } catch (error) { errors.push((t.id + ': ' + String(error)).slice(0,500)) }
   }
@@ -72,8 +88,8 @@ export function reconcileActiveResearch(call         , workspaceFilter         )
       const t = state.tasks[snapshot.id]
       if (!t || t.status !== 'active' || t.operation || t.dispatchId !== snapshot.dispatchId ||
           t.role !== snapshot.role || isFrozen(state,t)) continue
-      const reason = 'Synced: Orca worker ' + outcome
-      t.status = ['stopped','failed','errored','cancelled','canceled','error'].includes(outcome) ? 'stopped' : 'completed'
+      const reason = 'Synced: Orca worker ' + outcome.reason
+      t.status = outcome.status
       t.note = reason
       release(state,t)
       state.audit.push({task:t.id,at:new Date().toISOString(),action:'sync',reason})
@@ -108,8 +124,9 @@ export function execute(argv          , call          = orca, timing         = {
   const config = loadConfig()
   if (command === 'sync-orca') return syncOrca(config,{
     bot:o.bot                   , apply:!!o.apply,
-    expectedCurrent:o['expected-current'], expectedDesired:o['expected-desired']
-  },hostCall)
+    expectedCurrent:o['expected-current'], expectedDesired:o['expected-desired'],
+    expectedModel:o['expected-model'], expectedEffort:o['expected-effort']
+  },hostCall,loadConfig)
   const envId = process.env.ORCA_WF_WORKSPACE || process.env.TRIAD_WF_WORKSPACE
   const envMode = process.env.ORCA_WF_MODE || process.env.TRIAD_WF_MODE
   const context = workspaceKey(o.workspace || envId || process.cwd())
@@ -155,7 +172,9 @@ export function execute(argv          , call          = orca, timing         = {
   if (command === 'finish') return finish(arg,o,call,undefined,hostCall)
   if (command === 'rework') return manualRework(arg,o,call,hostCall)
   if (command === 'authorize-rework') return authorize(arg,required('gate'),required('reason'),call)
-  if (command === 'accept') return accept(arg,o.note,modeFor)
+  if (command === 'resume') return resume(arg,call)
+  if (command === 'reconcile') return reconcile(arg,required('reason'))
+  if (command === 'accept') return accept(arg,o.note,modeFor,call,o.reason)
   if (command === 'stop') return stop(arg,call,o.reason || '')
   if (command === 'review-result') return recordVerdict(required('dev-task'),required('review-task'),required('verdict'),required('summary'))
   if (command === 'sync' || command === 'status') {
@@ -165,7 +184,7 @@ export function execute(argv          , call          = orca, timing         = {
       const limit = o.limit === undefined ? Infinity : Number(o.limit)
       const latest =    (items    ) => limit ? items.slice(-limit) : []
       const filtered = Object.values(state.tasks).filter(t => (!o.workspace || inWorkspace(t,workspace)) &&
-        (!o.active || t.status === 'active' || isFrozen(state,t) || t.pendingGateId ||
+        (!o.active || t.status === 'active' || isFrozen(state,t) || (t.status !== 'stopped' && t.pendingGateId) ||
           (t.role === 'review' && t.status === 'completed' && t.parent && state.tasks[t.parent]?.status === 'active' &&
             state.tasks[t.parent].latestReview === t.id)))
       const time = (t     ) => Date.parse(t.updatedAt || t.completedAt || t.createdAt || '') || 0

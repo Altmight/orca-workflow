@@ -5,11 +5,12 @@ import { spawnSync } from 'node:child_process'
 import { join, resolve, basename } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { disableTable, hasTool } from '../lib/io.mjs'
+import { scholarTool } from '../lib/backup.mjs'
 
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 
 const mock = String.raw`
-import {appendFileSync,existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {appendFileSync,existsSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 const [name,...args] = process.argv.slice(2)
 const root = process.env.ORCA_WF_HOME
@@ -34,14 +35,32 @@ if (cmd.startsWith('bot tools add')) {
       process.exit(1)
     }
   }
+  if (process.env.CAPTURE_RETRY) {
+    const backup = join(root,'backups',readdirSync(join(root,'backups')).sort().at(-1))
+    const read = path => readFileSync(path,'utf8')
+    writeFileSync(join(root,'interrupted'),JSON.stringify({
+      manifest:read(join(backup,'manifest.json')),seal:read(join(backup,'manifest.sha256')),
+      mcp:read(join(process.env.GEMINI_CONFIG_DIR,'mcp_config.json')),
+      toml:read(join(process.env.CODEX_HOME,'config.toml'))
+    }))
+  }
   if (process.env.FAIL_ADD) process.exit(2)
   if (!process.env.UNCONFIRMED) writeFileSync(tool,'1')
+  if (process.env.LOST_ADD) process.exit(2)
   ok({})
 } else if (cmd.startsWith('bot tools rm')) {
-  rmSync(tool)
+  if (!process.env.KEEP_TOOL) rmSync(tool)
   ok({})
 } else if (cmd.startsWith('bot tools')) {
-  ok({own:existsSync(tool)?[{name:'zotero-mcp'}]:[], inherited:[{name:'zotero-mcp'}]})
+  if (process.env.FAIL_VERIFY && existsSync(tool) && !existsSync(join(root,'probed'))) {
+    writeFileSync(join(root,'probed'),'1')
+    process.exit(2)
+  }
+  const url = process.env.TOOL_URL || process.env.ZOTERO_MCP_URL
+  const row = process.env.NATIVE_TOOL ? {name:'zotero-mcp',detail:url,remote:true} :
+    {name:'zotero-mcp',bot:process.env.TOOL_OWNER || 'scholar',status:process.env.TOOL_STATUS,enabled:process.env.TOOL_STATUS !== 'disabled',id:process.env.TOOL_ID || 'original',url}
+  if (process.env.TOOL_DETAIL) row.detail = process.env.TOOL_DETAIL
+  ok({own:existsSync(tool)?[row]:[], inherited:[{name:'zotero-mcp'}]})
 } else if (cmd.startsWith('agent hooks status')) {
   ok({agents:[{agentId:'dsh',status:'partial',missing:['@deepseek-ai/dsh-hook-protocol']}]})
 } else if (cmd.startsWith('agent installed')) {
@@ -375,6 +394,43 @@ test('inherited zotero-mcp name collision migrates transactionally and restores 
   assert.deepEqual(json('agy/mcp_config.json'),{mcpServers:{other:{args:[]}}})
 })
 
+function interruptedRetry(t: TestContext) {
+  const f = fixture(t)
+  for (const [file,data] of Object.entries(files)) f.put(file,data)
+  Object.assign(f.env,{COLLIDE_GLOBAL_MCP:'1',CAPTURE_RETRY:'1',FAIL_ADD:'1'})
+  const {backup} = f.run('cutover','--apply')
+  const interrupted = f.json('wf/interrupted')
+  delete f.env.CAPTURE_RETRY
+  // Replay exactly the bytes captured by the mock during the second add.
+  writeFileSync(join(backup,'manifest.json'),interrupted.manifest)
+  writeFileSync(join(backup,'manifest.sha256'),interrupted.seal)
+  f.put('agy/mcp_config.json',interrupted.mcp)
+  f.put('codex/config.toml',interrupted.toml)
+  assert.notEqual(interrupted.mcp,files['agy/mcp_config.json'])
+  assert.notEqual(interrupted.toml,toml)
+  return f
+}
+
+for (const attached of [false,true]) test('interrupted collision retry restores globals before another add ' + attached,t => {
+  const f = interruptedRetry(t)
+  if (attached) f.put('wf/attached','1')
+  const result = f.run('cutover','--apply')
+  assert.equal(result.zoteroMigrated,false)
+  assert.equal(f.read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+  assert.equal(f.read('codex/config.toml'),toml)
+  assert.equal(f.exists('wf/attached'),false)
+  assert.equal(f.calls().filter(call=>call.startsWith('bot tools add')).length,4)
+})
+
+test('interrupted collision retry refuses to overwrite newer configuration',t => {
+  const f = interruptedRetry(t)
+  const changed = toml + '# later user edit'
+  f.put('codex/config.toml',changed)
+  assert.throws(()=>f.run('cutover','--apply'),/changed|modified/i)
+  assert.equal(f.read('codex/config.toml'),changed)
+  assert.equal(f.calls().filter(call=>call.startsWith('bot tools add')).length,2)
+})
+
 test('TOML editing preserves unrelated tables and missing final newline', () => {
   const text = '[mcp_servers.zotero-mcp]\nurl = "x"\n[[something]]\nenabled=true'
   const updated = disableTable(text,'mcp_servers','zotero-mcp')
@@ -483,4 +539,175 @@ test('doctor statically reports missing hosts and route credentials without expo
   assert.equal(report.find(c=>c.name==='codex host binary').ok,process.platform !== 'win32')
   assert.equal(report.find(c=>c.name==='dsh acp route').ok,false)
   assert.doesNotMatch(JSON.stringify(report),/do-not-print/)
+})
+
+test('nested arrays do not split a TOML table or duplicate enabled', () => {
+  const text = '[mcp_servers.zotero-mcp]\nargs = [\n [1, 2],\n ["a]", "#["] # ]\n]\nenabled = true # keep\n[next]\nenabled = true\n'
+  const updated = disableTable(text,'mcp_servers','zotero-mcp')
+  assert.equal(updated,text.replace('true','false'))
+  assert.equal(disableTable(updated,'mcp_servers','zotero-mcp'),updated)
+})
+
+for (const quote of ['"',"'"]) for (const count of [4,5]) {
+  test('TOML nested multiline string ending with ' + quote.repeat(count) + ' preserves table boundaries', () => {
+    const text = [
+      '[mcp_servers.zotero-mcp]',
+      'args = [',
+      '  [' + quote.repeat(3) + 'value',
+      '[example]',
+      'enabled = true',
+      'tail' + quote.repeat(count) + '], # keep',
+      ']',
+      'enabled = true # target',
+      '[next]',
+      'enabled = true'
+    ].join('\r\n')
+    const updated = disableTable(text,'mcp_servers','zotero-mcp')
+    assert.equal(updated,text.replace('true # target','false # target'))
+    assert.equal(disableTable(updated,'mcp_servers','zotero-mcp'),updated)
+  })
+}
+
+test('native bot tools detail must be a remote HTTP endpoint consistent with every alias', () => {
+  const url = 'https://example.invalid/mcp'
+  const row = {name:'zotero-mcp',detail:url,remote:true}
+  const read = (fields:object) => scholarTool({own:[{...row,...fields}]})
+  assert.equal(read({})?.url,url)
+  assert.equal(read({url})?.url,url)
+  assert.equal(scholarTool({own:[],inherited:[row]}),undefined)
+  for (const fields of [
+    {remote:false},{remote:undefined},{remote:'true'},{remote:false,url},
+    {detail:'node server.js'},{detail:'file:///mcp'},{detail:'http://'},
+    {detail:'https://example.invalid/mcp (inactive)'},{detail:42},
+    {url:url + '/replacement'},{config:{serverUrl:url + '/replacement'}}
+  ]) assert.throws(()=>read(fields),/endpoint/)
+})
+
+test('tool detail must agree with endpoint aliases even without a remote flag',() => {
+  const url = 'https://old.invalid/mcp'
+  const read = (fields:object) => scholarTool({own:[{name:'zotero-mcp',detail:url,...fields}]})
+  assert.equal(read({url})?.url,url)
+  for (const fields of [{url},{config:{serverUrl:url}}]) {
+    assert.throws(()=>read({...fields,detail:'https://replacement.invalid/mcp'}),/endpoint/)
+    assert.throws(()=>read({...fields,detail:'node server.js'}),/endpoint/)
+  }
+})
+
+test('native bot tools cutover preserves a pre-existing remote attachment',t => {
+  const f = fixture(t)
+  for (const [file,data] of Object.entries(files)) f.put(file,data)
+  f.env.NATIVE_TOOL = '1'
+  f.put('wf/attached','1')
+  assert.equal(f.run('cutover','--apply').zoteroMigrated,true)
+  f.run('rollback','--apply')
+  assert.ok(f.exists('wf/attached'))
+  assert.ok(!f.calls().some(call=>/^bot tools (add|rm)/.test(call)))
+})
+
+test('native bot tools rollback verifies the exact detail before removal',t => {
+  const f = fixture(t)
+  for (const [file,data] of Object.entries(files)) f.put(file,data)
+  f.env.NATIVE_TOOL = '1'
+  const {backup,zoteroMigrated} = f.run('cutover','--apply')
+  assert.equal(zoteroMigrated,true)
+  const manifest = JSON.parse(readFileSync(join(backup,'manifest.json'),'utf8'))
+  assert.deepEqual(manifest.zotero,{bot:'scholar',name:'zotero-mcp',url:f.env.ZOTERO_MCP_URL,phase:'committed'})
+  f.env.TOOL_URL = f.env.ZOTERO_MCP_URL + '/replacement'
+  assert.throws(()=>f.run('rollback','--apply'),/replacement/)
+  assert.ok(f.exists('wf/attached'))
+  assert.ok(!f.calls().some(call=>call.startsWith('bot tools rm')))
+  delete f.env.TOOL_URL
+  f.run('rollback','--apply')
+  assert.ok(!f.exists('wf/attached'))
+  assert.equal(f.read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+})
+
+test('native bot tools can reconcile a lost add receipt',t => {
+  const f = fixture(t)
+  for (const [file,data] of Object.entries(files)) f.put(file,data)
+  f.env.NATIVE_TOOL = f.env.LOST_ADD = '1'
+  const result = f.run('cutover','--apply')
+  assert.equal(result.zoteroMigrated,false)
+  assert.equal(f.exists('wf/attached'),false)
+  assert.equal(f.calls().filter(call=>call.startsWith('bot tools rm')).length,1)
+  assert.equal(f.read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+})
+
+for (const failure of ['FAIL_VERIFY','LOST_ADD']) test('compensate a confirmed addition after ' + failure, t => {
+  const f = fixture(t)
+  for (const [file,data] of Object.entries(files)) f.put(file,data)
+  f.env[failure] = '1'
+  const result = f.run('cutover','--apply')
+  assert.equal(result.zoteroMigrated,false)
+  assert.equal(f.exists('wf/attached'),false)
+  assert.equal(f.calls().filter(call=>call.startsWith('bot tools rm')).length,1)
+  assert.equal(f.read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+  const manifest = JSON.parse(readFileSync(join(result.backup,'manifest.json'),'utf8'))
+  assert.equal(manifest.zotero.phase,'detached')
+  assert.equal(manifest.addedZotero,false)
+})
+
+for (const status of ['disabled','error']) {
+  test('unhealthy pre-existing tool prevents migration without ownership transfer ' + status,t => {
+    const f = fixture(t)
+    for (const [file,data] of Object.entries(files)) f.put(file,data)
+    f.put('wf/attached','1')
+    f.env.TOOL_STATUS = status
+    const result = f.run('cutover','--apply')
+    assert.equal(result.zoteroMigrated,false)
+    assert.equal(f.exists('wf/attached'),true)
+    assert.ok(!f.calls().some(call=>/^bot tools (add|rm)/.test(call)))
+    assert.equal(f.read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+  })
+
+  test('unhealthy owned tool is compensated after failed verification ' + status,t => {
+    const f = fixture(t)
+    for (const [file,data] of Object.entries(files)) f.put(file,data)
+    f.env.TOOL_STATUS = status
+    const result = f.run('cutover','--apply')
+    assert.equal(result.zoteroMigrated,false)
+    assert.equal(f.exists('wf/attached'),false)
+    assert.equal(f.calls().filter(call=>call.startsWith('bot tools rm')).length,1)
+    assert.equal(f.read('agy/mcp_config.json'),files['agy/mcp_config.json'])
+  })
+
+  test('rollback never treats an unhealthy owned tool as absent ' + status,t => {
+    const f = fixture(t)
+    for (const [file,data] of Object.entries(files)) f.put(file,data)
+    const {backup} = f.run('cutover','--apply')
+    const phase = () => JSON.parse(readFileSync(join(backup,'manifest.json'),'utf8')).zotero.phase
+    f.env.TOOL_STATUS = status
+    f.env.TOOL_ID = 'replacement'
+    assert.throws(()=>f.run('rollback','--apply'),/replacement/)
+    assert.equal(phase(),'committed')
+    assert.ok(!f.calls().some(call=>call.startsWith('bot tools rm')))
+    delete f.env.TOOL_ID
+    f.env.KEEP_TOOL = '1'
+    assert.throws(()=>f.run('rollback','--apply'),/Cannot verify Zotero removal/)
+    assert.equal(phase(),'removing')
+    delete f.env.KEEP_TOOL
+    f.run('rollback','--apply')
+    assert.equal(phase(),'detached')
+    assert.equal(f.exists('wf/attached'),false)
+  })
+}
+
+test('rollback checks endpoint and tool ID before removing or restoring files', t => {
+  const f = fixture(t)
+  for (const [file,data] of Object.entries(files)) f.put(file,data)
+  const {backup} = f.run('cutover','--apply')
+  const manifest = JSON.parse(readFileSync(join(backup,'manifest.json'),'utf8'))
+  assert.deepEqual(manifest.zotero,{bot:'scholar',name:'zotero-mcp',url:f.env.ZOTERO_MCP_URL,toolId:'original',phase:'committed'})
+  f.env.TOOL_DETAIL = 'https://replacement.invalid/mcp'
+  assert.throws(()=>f.run('rollback','--apply'),/endpoint/)
+  assert.ok(f.exists('wf/attached'))
+  assert.ok(!f.calls().some(call=>call.startsWith('bot tools rm')))
+  delete f.env.TOOL_DETAIL
+  for (const key of ['TOOL_URL','TOOL_ID','TOOL_OWNER']) {
+    f.env[key] = 'replacement'
+    assert.throws(()=>f.run('rollback','--apply'),/replacement/)
+    assert.ok(f.exists('wf/attached'))
+    assert.ok(!f.calls().some(call=>call.startsWith('bot tools rm')))
+    delete f.env[key]
+  }
 })

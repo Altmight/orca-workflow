@@ -72,9 +72,10 @@ export function actionArgs(r: ActionRequest): string[] {
     case 'sync-orca': {
       if (!r.apply) return ['sync-orca', ...(r.bot ? ['--bot', r.bot] : []), '--json']
       if (r.expectedChanges?.length !== 1) throw new Error('A sync-orca write requires exactly one transition')
-      const { bot, current, desired } = r.expectedChanges[0]
+      const { bot, current, desired, model, effort } = r.expectedChanges[0]
       if (r.bot !== undefined && r.bot !== bot) throw new Error('Mismatched sync-orca bot')
-      return ['sync-orca', '--bot', bot, '--apply', '--expected-current', current, '--expected-desired', desired, '--json']
+      return ['sync-orca', '--bot', bot, '--apply', '--expected-current', current, '--expected-desired', desired,
+        ...(model ? ['--expected-model', model] : []), ...(effort ? ['--expected-effort', effort] : []), '--json']
     }
   }
 }

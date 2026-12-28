@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { reviewHeader, type RuntimeConfig } from '../../plugin/src/policy.ts'
-import { collaborators, type ResolvedCollaboration } from '../../plugin/src/collaboration.ts'
+import { collaborators, missingTeamReviewer, type ResolvedCollaboration } from '../../plugin/src/collaboration.ts'
 import type { parse } from './arguments.ts'
 import { launchModel } from './models.ts'
 import { resolveRecipe } from './recipes.ts'
@@ -11,7 +11,7 @@ import { type Adapter, AmbiguousRepo, currentWorktree, orca, orcaCli, resolveOrc
 import { reviewContract } from './finish.ts'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.ts'
 import { prepareVerification } from './verification.ts'
-import { activeDev, assertUnchanged, checkFrozen, failReservation, isFrozen, reserve, task, transaction, type Task, type State } from './state.ts'
+import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, task, transaction, type Task, type State } from './state.ts'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.ts'
 
 function resolveDeps(state: State, id: string, refs: string[]) {
@@ -106,6 +106,9 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   const writable = input.writable.length ? input.writable : recipe?.writable ?? []
   const { mode, profile: collaboration } = collaborationFor(workspace)
   if (mode === 'off' || (review && mode !== 'team')) throw new Error('Mode ' + mode + ' does not permit ' + role)
+  if (dev && collaboration.roles.dev !== 'none' && missingTeamReviewer(collaboration,mode)) {
+    throw new Error('Team mode requires an independent reviewer. Assign the disabled review role in Triad Collaboration.')
+  }
   if (dev && (!writable.length || writable.some(x => !x.trim()))) throw new Error('Missing --writable paths')
   const assignment = sub ? 'research' : role
   const agent = collaboration.roles[assignment]
@@ -268,6 +271,7 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
     if (review && baseline(cwd).sha256 !== snapshot!.sha256) throw new Error('Workspace drift during review launch')
     transaction(s => {
       assertUnchanged(task(s,id),reservation)
+      assertWorkerAvailable(s,reservation,record.dispatchId,record.orcaTaskId)
       checkFrozen(s,workspace,record.cwd,actualRoot ?? record.cwd)
       if (dev && !root && s.locks[cwd] !== id) throw new Error('Lost write lock during launch')
       if (dev && Object.values(s.tasks).some(t => t.id !== id && t.role === 'dev' && t.status === 'active' &&

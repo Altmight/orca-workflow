@@ -50,9 +50,10 @@ function setup(t: TestContext) {
       if (!mock.current) throw new Error('Coordinator unavailable')
       return mock.current
     }
-    if (args[0] === 'worker-show') return mock.showReport ?? (mock.liveness === undefined ? {} : {observation: {liveness:mock.liveness}})
+    if (args[0] === 'worker-show') return mock.showReport ?? (mock.liveness === undefined ? {} : {state:mock.liveness === 'exited' ? 'succeeded' : 'running',observation: {liveness:mock.liveness}})
     if (args[0] === 'worker-stop' && mock.stopUnknown) throw new Error('stop_unknown')
     if (args[0] === 'worker-stop') return mock.stopReport
+    if (args[0] === 'send') return {messageId:'mock-delivered'}
     if (args[0] === 'gate-create') return {gate:{id:'gate-42'}}
     const path = mock.wrongTree || flag(args,'--worktree') === 'new-child' ? child : dir
     return {task:{id:'orca-' + calls.length},dispatch:{id:'dispatch-' + calls.length},worktree:{path,id:'repo::' + path}}
@@ -109,7 +110,7 @@ for (const source of ['default', 'stored', 'explicit']) test('dispatch review cr
   else {
     assert.match(result.criteria!,/Review dev\nStage 1 \(Spec & Scope\).*\nScope to audit .*src.*tests.*\nChanged: .*src/)
     assert.match(result.criteria!,/Stage 2 \(Quality & Regressions\)/)
-    assert.ok(flag(f.calls.at(-1)!,'--spec').includes(result.criteria!))
+    assert.ok(spec.includes(result.criteria!))
   }
 })
 
@@ -151,7 +152,8 @@ for (const launch of ['dispatch review','advance']) {
     process.env.ORCA_WF_PREFLIGHT = '1'
     function startReview() {
       if (launch === 'dispatch review') return review()
-      const result = run('advance',task.id,'--allow-empty') as {action:string; reviewTask:string}
+      const result = run('advance',task.id,'--allow-empty')
+      assert.ok('action' in result && 'reviewTask' in result && typeof result.reviewTask === 'string')
       assert.equal(result.action,'review_dispatched')
       return state().tasks[result.reviewTask]
     }
@@ -202,7 +204,11 @@ test('disabled roles and unknown reviewers fail before preflight or worker start
   assert.throws(() => start('research','facts'),/Disabled role: research/)
   assert.equal(calls.length,0)
   updateConfig(config => {config.collaboration!.global.roles.dev = 'antigravity'})
+  assert.throws(() => dev(),/Team mode requires an independent reviewer/)
+  assert.equal(calls.length,0)
+  updateConfig(config => {config.collaboration!.global.roles.review = 'codex'})
   dev()
+  updateConfig(config => {config.collaboration!.global.roles.review = 'none'})
   assert.throws(() => review(),/Disabled role: review/)
   delete process.env.ORCA_WF_SKIP_PREFLIGHT
   process.env.ORCA_WF_PREFLIGHT = '1'
@@ -361,6 +367,34 @@ test('guarded sync-orca rechecks live agent and leader before issuing a single b
   assert.deepEqual(result.bots,[{...row,status:'synced',applied:true}])
   assert.deepEqual(calls.slice(-2),[['bot','list'],['bot','set','--bot','lead','--agent','antigravity']])
   assert.equal(calls.filter(args => args[1] === 'set').length,1)
+})
+
+test('guarded bot sync binds normalized leader model and effort before writing', t => {
+  const f = setup(t)
+  const writes:string[][] = []
+  const host:typeof orcaCli = args => {
+    if (args[0] === 'agent') return {agents:['codex','antigravity']}
+    if (args[1] === 'list') return {bots:[{name:'lead',agent:'codex'}]}
+    writes.push(args)
+    return {bot:{name:'lead',agent:'antigravity'}}
+  }
+  const configure = (model:string,effort:string) => updateConfig(config => {
+    config.collaboration = {version:1,global:{...presetProfile('team'),roleModels:{leader:{model,effort}}},workspaces:{}}
+  })
+  configure(' model-A ',' high ')
+  const row = (execute(['sync-orca','--bot','lead'],f.adapter,{},host) as any).bots[0]
+  const {bot,current,desired,model,effort} = row
+  assert.deepEqual([model,effort],['model-A','high'])
+  const apply = () => execute(actionArgs({action:'sync-orca',bot,apply:true,
+    expectedChanges:[{bot,current,desired,model,effort}]}),f.adapter,{},host)
+  configure('model-B','high')
+  assert.throws(apply,/Stale/)
+  configure('model-A','low')
+  assert.throws(apply,/Stale/)
+  assert.equal(writes.length,0)
+  configure('model-A','high')
+  apply()
+  assert.deepEqual(writes[0].slice(-4),['--model','model-A','--effort','high'])
 })
 
 test('sync-orca previews and applies a DSH leader for the selected bot', t => {
@@ -1120,6 +1154,7 @@ for (const unknown of [true,false]) test('freeze on ' + (unknown ? 'stop_unknown
   assert.throws(() => run('unfreeze','dev'),/reason/)
   run('unfreeze','dev','--reason','Verified')
   assert.equal(state().audit.at(-1)?.reason,'Verified')
+  mock.liveness = 'exited'
   run('accept','dev')
   checkpoint()
   assert.match(readFileSync(join(cwd,'.handoff','handoff.md'),'utf8'),/Done[\s\S]+Check/)
@@ -1462,6 +1497,24 @@ test('status and checkpoint reconcile settled research but preserve frozen and l
   assert.equal(state().tasks.r3.status,'FROZEN')
 })
 
+test('DSH whitespace key needs a nonempty credential reference',t => {
+  const {root} = setup(t)
+  const env = {DSH_HOME:root,DEEPSEEK_API_KEY:' \t '}
+  const keys = join(root,'.credentials.yaml')
+  for (const ref of ['', '   ', '# comment', 'null', 'NULL  # comment', '~', "''", '"   "', "' ' # comment", '{}', '[]']) {
+    writeFileSync(keys,'refs:\n  DEEPSEEK_API_KEY: ' + ref + '\n  OTHER: hidden\n')
+    const result = checkDshPreflight(env)
+    assert.equal(result.ok,false,JSON.stringify(ref))
+    assert.doesNotMatch(JSON.stringify(result),/hidden/)
+  }
+  for (const ref of ['hidden', '"hidden#1" # comment', "'hidden'", 'hidden#2']) {
+    writeFileSync(keys,'refs:\n  DEEPSEEK_API_KEY: ' + ref + '\n')
+    const result = checkDshPreflight(env)
+    assert.equal(result.ok,true)
+    assert.doesNotMatch(JSON.stringify(result),/hidden/)
+  }
+})
+
 test('DSH preflight handles route precedence, credential key sections and overrides',t => {
   const {root,mode,start,calls} = setup(t)
   const env = {DSH_HOME:join(root,'dsh')}
@@ -1470,6 +1523,7 @@ test('DSH preflight handles route precedence, credential key sections and overri
   const patch = join(dir,'cordis.patch.yml')
   const keys = join(env.DSH_HOME,'.credentials.yaml')
   assert.equal(checkDshPreflight(env).ok,false)
+  assert.equal(checkDshPreflight({...env,DEEPSEEK_API_KEY:' \t '}).ok,false)
   assert.equal(checkDshPreflight({...env,DEEPSEEK_API_KEY:'dummy'}).ok,true)
   writeFileSync(keys,'records:\n  DEEPSEEK_API_KEY: hidden\n')
   assert.equal(checkDshPreflight(env).ok,false)
@@ -1788,8 +1842,9 @@ test('review extraction trusts only assistant text and never falls back beyond m
     {...assistant(pass),blocks:[{type:'tool-call',text:pass},{type:'tool-result',text:pass}]}]
   assert.throws(() => extractReviewVerdict([{messages:fake}]),/Missing ORCA_WF_REVIEW_JSON block in review output/)
   const earlier = {transcript:{messages:[assistant(pass)]}}
-  const latest = {messages:[{role:'assistant',blocks:[...assistant(pass).blocks,...assistant(fail).blocks]},...fake]}
+  const latest = {messages:[...fake,{role:'assistant',blocks:[...assistant(pass).blocks,...assistant(fail).blocks]}]}
   assert.equal(extractReviewVerdict([earlier,latest]).verdict,'fail')
+  assert.throws(() => extractReviewVerdict([earlier,latest,{messages:fake}]),/superseded.*--report-file/)
   for (const field of ['text','content']) {
     const extract = (text:string) => extractReviewVerdict([earlier,{messages:[{role:'assistant',[field]:text}]}])
     assert.equal(extract(fail).verdict,'fail')
@@ -1830,7 +1885,7 @@ function finishFixture(t: TestContext, text = pass) {
   const call: Adapter = (args,cwd) => {
     if (['worker-show','worker-read'].includes(args[0])) {
       assert.equal(existsSync(runtimePaths().state + '.lock'),false)
-      assert.equal(flag(args,'--dispatch'),review.dispatchId)
+      assert.ok(flag(args,'--dispatch') === review.dispatchId || (args[0] === 'worker-show' && flag(args,'--dispatch') === dev.dispatchId))
       assert.equal(cwd,review.cwd)
     }
     if (args[0] === 'worker-read') {
@@ -1890,7 +1945,7 @@ test('finish requires settled, non-conflicting worker-show evidence even with a 
   mock.showReport = {state:'succeeded',ok:false}
   assert.throws(() => finish('--report-file',file),/Orca worker-show failed/)
   assert.throws(() => execute(['finish','dev'],() => {throw Error('offline')}),/Orca worker-show failed.*offline/)
-  mock.showReport = {stage:'settled',terminalState:'released'}
+  mock.showReport = {state:'succeeded',stage:'settled',terminalState:'released'}
   writeFileSync(file,'no verdict')
   assert.throws(() => finish('--report-file',file),/Missing ORCA_WF_REVIEW_JSON/)
   assert.equal(state().tasks[review.id].status,'active')
@@ -2235,7 +2290,8 @@ test('guarded sync-orca forwards only explicit leader options for a drifting bot
         'bot:lead':{...custom,roleModels:{leader,dev:{model:'unrelated'}}}
       }}
     })
-    execute(['sync-orca','--bot','lead','--apply','--expected-current','antigravity','--expected-desired','codex'],
+    execute(['sync-orca','--bot','lead','--apply','--expected-current','antigravity','--expected-desired','codex',
+      ...(leader.model ? ['--expected-model',leader.model] : []),...(leader.effort ? ['--expected-effort',leader.effort] : [])],
       adapter,{},host)
     assert.deepEqual(calls.at(-1),['bot','set','--bot','lead','--agent','codex',
       ...(leader.model ? ['--model',leader.model] : []),...(leader.effort ? ['--effort',leader.effort] : [])])
@@ -2267,7 +2323,7 @@ test('effort-only launches use the marked default or first opaque model and reje
   f.mode('team')
   updateConfig(config => {config.collaboration = {version:1,global:{
     ...presetProfile('team'),roleModels:{research:{effort:'high'}}},workspaces:{}}})
-  const start = (id:string,host:Adapter) => execute(['dispatch','research','--task',id,'--cwd',f.cwd,'--goal','read'],
+  const start = (id:string,host:typeof orcaCli) => execute(['dispatch','research','--task',id,'--cwd',f.cwd,'--goal','read'],
     f.adapter,{},host) as Task
   const task = start('read',args => {
     assert.deepEqual(args,['agent','models','--agent','dsh','--worktree','path:'+f.cwd])
@@ -2299,7 +2355,7 @@ for (const scenario of ['explicit','auto','unregistered','offline','ambiguous'])
     if (scenario !== 'unregistered') repos.push(git,git)
     if (scenario === 'ambiguous') repos.push({...git,id:'duplicate'})
     const calls:string[][] = []
-    const host:Adapter = args => {
+    const host:typeof orcaCli = args => {
       calls.push(args)
       if (scenario === 'offline') throw new Error('offline')
       return {ok:true,result:{repos}}

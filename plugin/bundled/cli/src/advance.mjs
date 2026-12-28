@@ -1,7 +1,7 @@
 
 
 import { dispatch,                       } from './dispatch.mjs'
-import { orcaCli, reviewSettled, showWorker,              } from './orca-adapter.mjs'
+import { orcaCli, successful, showWorker,              } from './orca-adapter.mjs'
 import { finish, latestReview, reworkInfo } from './review.mjs'
 import { packet, rework, unlockCommand } from './rework.mjs'
 import { activeDev, available, isFrozen, task, transaction,           } from './state.mjs'
@@ -23,7 +23,7 @@ function settled(worker      , wait         , timeout        , call         , ti
       throw error
     }
     if (wait && now() >= deadline) break
-    if (reviewSettled(shown)) return true
+    if (successful(shown,worker)) return true
     if (!wait) return false
     const remaining = deadline - now()
     if (remaining <= 0) break
@@ -61,7 +61,7 @@ export function advance(input                          , config               ,
   }
   if (review) return finish(id,o,call,{dev,review},hostCall)
   // Review launch owns the complete scope + verification sequence. Never run it twice.
-  const options = Object.assign({},o,{'dev-task':id})
+  const options = Object.assign({},o,{'dev-task':id,model:o['review-model'],effort:o['review-effort']})
   const reviewInput = {...input,positionals:['dispatch','review'],options,
     required:(key       ) => key === 'dev-task' ? id : input.required(key)}
   try {

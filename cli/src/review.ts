@@ -1,6 +1,6 @@
 import { collaborators } from '../../plugin/src/collaboration.ts'
 import { readSettledVerdict, readVerdict } from './finish.ts'
-import { type Adapter, orcaCli } from './orca-adapter.ts'
+import { type Adapter, orcaCli, showWorker, successful } from './orca-adapter.ts'
 import { packet, rework } from './rework.ts'
 import { activeDev, assertUnchanged, available, release, task, transaction, type State, type Task } from './state.ts'
 import { afterVerification, prepareVerification } from './verification.ts'
@@ -18,7 +18,7 @@ export function latestReview(state: State, dev: Task) {
 function independent(state: State, dev: Task, review: Task) {
   if (review.role !== 'review' || review.parent !== dev.id || latestReview(state,dev)?.id !== review.id ||
       !collaborators.includes(review.agent) ||
-      review.dispatchId === dev.dispatchId || review.orcaTaskId === dev.orcaTaskId ||
+      (review.dispatchId && review.dispatchId === dev.dispatchId) || (review.orcaTaskId && review.orcaTaskId === dev.orcaTaskId) ||
       review.cwd !== dev.cwd || review.worktree !== dev.worktree ||
       review.status === 'stale' || review.status === 'stopped') throw new Error('Missing or stale independent review')
   available(review)
@@ -103,21 +103,34 @@ function verifyPass(dev: Task, review: Task) {
   return verified
 }
 
-export function accept(id: string, note: string, modeFor: (workspace:string) => string) {
+function requireSuccess(worker: Task, call: Adapter) {
+  if (!worker.dispatchId && !worker.orcaTaskId) return
+  if (!worker.dispatchId?.trim()) throw new Error('Missing Orca dispatch ID for ' + worker.id)
+  if (!successful(showWorker(call,worker),worker)) throw new Error(worker.role + ' worker ' + worker.id + ' is not settled yet')
+}
+
+export function accept(id: string, note: string, modeFor: (workspace:string) => string, call: Adapter, override?: string) {
   const {dev,review} = transaction(state => {
     const dev = activeDev(state,id)
     if (dev.pendingGateId) throw new Error('Human gate required: ' + dev.pendingGateId)
-    if (dev.mode !== 'team' && modeFor(dev.workspace) !== 'team') return {dev}
     const review = latestReview(state,dev)
+    // A linked review remains binding when the workspace switches back to duo.
+    if ((!review || review.status === 'stopped') && dev.mode !== 'team' && modeFor(dev.workspace) !== 'team') return {dev}
     if (!review || review.verdict !== 'pass' || review.status !== 'completed') throw new Error('Latest independent review must pass')
     independent(state,dev,review)
     return {dev,review}
   })
+  for (const worker of review ? [dev,review] : [dev]) {
+    if (override && (worker.dispatchId || worker.orcaTaskId)) throw new Error('Manual override requires offline tasks without Orca IDs')
+    requireSuccess(worker,call)
+  }
   const verified = prepareVerification(dev)
   if (review) requireBaseline(verified.dev,review,verified.baseline)
   return transaction(state => {
     const current = review ? revalidate(state,verified.dev,review).dev : activeDev(state,id,verified.dev)
-    return acceptDev(state,current,verified.baseline.sha256,note,review)
+    const accepted = acceptDev(state,current,verified.baseline.sha256,note,review)
+    if (override) state.audit.push({task:id,at:new Date().toISOString(),action:'manual-override',reason:override})
+    return accepted
   })
 }
 
@@ -133,8 +146,12 @@ export function finish(id: string, o: Options, call: Adapter, polled?: {dev:Task
     checks:(raw.checks ?? []).slice(0,20).map(s => s.slice(0,200)),
     violations:(raw.violations ?? []).slice(0,20).map(s => s.slice(0,300))}
   const pass = verdict === 'pass', failed = verdict === 'fail'
-  if (!persisted || pass) {
+  if (!persisted || pass || (failed && o['auto-rework'])) {
     transaction(state => revalidate(state,dev,review))
+    if (persisted) requireSuccess(review,call)
+    requireSuccess(dev,call)
+  }
+  if (!persisted || pass) {
     const verified = pass ? verifyPass(dev,review) : undefined
     if (verified) dev = verified.dev
     else requireBaseline(dev,review)

@@ -6,9 +6,10 @@ import { Worker } from 'node:worker_threads'
 import { syncBuiltinESMExports } from 'node:module'
 import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { hostname } from 'node:os'
 import { execute } from '../src/commands.ts'
 import { extractReviewVerdict, readReviewPages } from '../src/finish.ts'
-import { exitConfirmed, getOuterEnvelope, orca, reviewSettled, type Adapter } from '../src/orca-adapter.ts'
+import { delivery, exitConfirmed, getOuterEnvelope, orca, receipt, retryConfirmed, reviewSettled, settlement, type Adapter, type orcaCli } from '../src/orca-adapter.ts'
 import type { State, Task } from '../src/state.ts'
 import { authorize, escalatedEffort } from '../src/rework.ts'
 import { runnerResult } from '../src/verification.ts'
@@ -84,6 +85,7 @@ function setup(t: TestContext, send?: SendOutput) {
     if (mock[op]) return mock[op]()
     if (op === 'worker-show') return calls.at(-2)?.[0] === 'worker-release' ?
       {stage:'settled',terminalState:'released',liveness:'exited'} : idle
+    if (op === 'send') return {messageId:'msg_1'}
     if (op === 'worker-read') return {messages:[{role:'assistant',text:fence('pass')}]}
     if (op === 'worker-start') return {dispatchId:'d' + calls.length,taskId:'t' + calls.length,worktree:{path:dir,id:'repo::' + dir}}
     return {ok:true}
@@ -91,7 +93,7 @@ function setup(t: TestContext, send?: SendOutput) {
   const delays:number[] = []
   let now = Date.now()
   const timing = {now:()=>now,sleep:(ms:number)=>{unlocked(); delays.push(ms); now += ms}}
-  const host: Adapter = args => {
+  const host: typeof orcaCli = args => {
     unlocked()
     assert.deepEqual(args.slice(0,3),['agent','models','--agent'])
     return {agent:args[3],models:[{id:'fixture-model',isDefault:true}]}
@@ -326,7 +328,7 @@ test('completed manual pass advances once without worker I/O, preserving legacy 
   f.dev()
   const r = f.review()
   f.run('review-result','--dev-task','dev','--review-task',r.id,'--verdict','pass','--summary','checked')
-  f.edit(s=>{for(const task of Object.values(s.tasks)) {delete task.createdAt;delete task.updatedAt;delete task.completedAt}})
+  f.edit(s=>{for(const task of Object.values(s.tasks)) {delete task.createdAt;delete task.updatedAt;delete task.completedAt;task.dispatchId='';task.orcaTaskId=''}})
   const before = f.calls.length
   assert.equal(f.step().action,'accepted')
   assert.equal(f.calls.length,before)
@@ -349,12 +351,15 @@ for (const error of ['timeout','outcome_unknown: session not found','session clo
 for (const response of [
   {ok:false,error:'unknown recipient: dispatch:ctx_old'},
   {ok:false,error:'unknown dispatch: ctx_old'},
+  {ok:false,error:'unknown dispatch: ctx_old',result:{dispatchId:'ctx_old',taskId:'task_old'}},
   {ok:false,error:'unknown session'},
   {ok:false,error:'unknown worker'}
 ]) {
   test('deterministic unresumable send falls back fresh: ' + response.error,t => {
     const f = setup(t)
+    f.mock['worker-start'] = () => ({dispatchId:'ctx_old',taskId:'task_old'})
     f.dev()
+    delete f.mock['worker-start']
     f.mock.send = () => response
     const result = f.retry()
     assert.equal(result.reworkMode,'fresh')
@@ -363,6 +368,29 @@ for (const response of [
     assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','send','worker-show','worker-release','worker-show','worker-start'])
   })
 }
+
+for (const rejection of [
+  {error:'unknown dispatch: ctx_111',result:{dispatchId:'ctx_222',taskId:'task_222'}},
+  {error:'unknown dispatch: ctx_111',result:{dispatchId:'ctx_111',taskId:'task_222'}},
+  {error:'unknown dispatch: ctx_222',result:{dispatchId:'ctx_111',taskId:'task_111'}},
+  {code:'unknown_dispatch',details:[{data:{dispatchId:'ctx_222'}}]},
+  {code:'unknown_dispatch',recipient:'dispatch:ctx_222'},
+  {code:'unknown_dispatch',argv:['send','--to=dispatch:ctx_222']}
+]) test('conflicting send rejection freezes without fallback ' + JSON.stringify(rejection),t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => ({dispatchId:'ctx_111',taskId:'task_111'})
+  f.dev()
+  delete f.mock['worker-start']
+  f.mock.send = () => ({ok:false,...rejection})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const state = f.state()
+  assert.equal(state.locks[f.cwd],'dev')
+  assert.equal(state.tasks.dev.status,'FROZEN')
+  assert.equal(state.tasks.dev.dispatchId,'ctx_111')
+  assert.equal(state.tasks.dev.orcaTaskId,'task_111')
+  assert.equal(state.tasks.dev.reworkUsed,0)
+  assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','send'])
+})
 
 for (const response of [
   {ok:false,code:'outcome_unknown',error:'unknown dispatch'},
@@ -404,6 +432,7 @@ test('unresumable dispatch falls back to exact Git worktree after release, retai
 
 test('real adapter deterministic unknown recipient falls back to fresh rework',t => {
   const f = setup(t)
+  f.mock['worker-start'] = () => ({dispatchId:'ctx_old',taskId:'task_old'})
   const original = f.dev()
   process.env.ORCA_CLI_COMMAND = process.execPath
   writeFileSync(join(f.cwd,'orchestration'),[
@@ -414,6 +443,7 @@ test('real adapter deterministic unknown recipient falls back to fresh rework',t
     "else process.exit(2)"
   ].join('\n'))
   const result = execute(['rework','dev','--feedback','fix it'],orca)
+  assert.ok('reworkMode' in result && 'freshReason' in result && 'dispatchId' in result)
   assert.equal(result.reworkMode,'fresh')
   assert.equal(result.freshReason,'session_unresumable')
   assert.equal(result.dispatchId,'ctx_fresh')
@@ -454,7 +484,7 @@ test('manual UTF-8 feedback is bounded in state and delivered intact by stdin on
   const args = f.calls.at(-1)!
   assert.ok(flag(args,'--body').endsWith(message))
   process.env.ORCA_CLI_COMMAND = process.execPath
-  f.write('orchestration',"import {readFileSync} from 'node:fs';console.log(JSON.stringify({args:process.argv,body:readFileSync(0,'utf8')}))")
+  f.write('orchestration',"import {readFileSync} from 'node:fs';console.log(JSON.stringify({messageId:'msg_1',args:process.argv,body:readFileSync(0,'utf8')}))")
   const sent = orca(args,f.cwd)
   assert.equal(flag(sent.args,'--body-file'),'-')
   assert.equal(sent.body,flag(args,'--body'))
@@ -469,7 +499,7 @@ test('launch and rework reservations exclude competing writers and freeze uncert
   f.dev()
   f.mock.send = () => {
     assert.throws(()=>f.retry(),/busy/)
-    return {ok:true}
+    return {ok:true,messageId:'msg_1'}
   }
   f.retry()
   f.mock['worker-start'] = () => {throw Error('outcome_unknown')}
@@ -636,9 +666,114 @@ test('pagination follows nextCursor even on empty pages and fails closed on cycl
   assert.throws(()=>readReviewPages(()=>({messages:[],limited:true,nextCursor:cursors.shift()}),review),/cycle/)
   let page=0
   assert.throws(()=>readReviewPages(()=>({limited:true,nextCursor:String(++page)}),review,3),/pagination limit \(3 pages\)/)
-  assert.equal(readReviewPages(()=>({limited:true}),review).length,1)
+  assert.throws(()=>readReviewPages(()=>({limited:true}),review),/limited without nextCursor.*--report-file/)
   page=0
   assert.equal(readReviewPages(()=>++page < 30 ? {nextCursor:String(page)} : {messages:[]},review).length,30)
+})
+
+test('conflicting review bookmarks cannot skip a retraction or consume an older pass',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const transcript = {messages:[{role:'assistant',text:fence('pass')}],limited:true,nextCursor:'A'}
+  for (const first of [
+    {nextCursor:'B',transcript},
+    {nextCursor:'B',result:{transcript}},
+    {nextCursor:'B',result:{result:{transcript}}},
+    {cursor:'B',transcript},
+    {limited:false,transcript}
+  ]) {
+    let reads = 0
+    f.mock['worker-read'] = () => {
+      if (!reads++) return first
+      const retracted = flag(f.calls.at(-1)!,'--cursor') === 'A'
+      return {messages:retracted ? [{role:'assistant',text:'Retracted'}] : [],limited:false}
+    }
+    assert.throws(()=>f.run('finish','dev'),/--report-file/)
+    assert.equal(reads,1)
+    assert.equal(f.state().tasks[review.id].verdict,undefined)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+  const pages = readReviewPages(args=>args.includes('--cursor') ? {messages:[],limited:false} :
+    {nextCursor:'A',limited:true,result:{transcript}},review)
+  assert.equal(extractReviewVerdict(pages).verdict,'pass')
+})
+
+test('real adapter rejects shadowed nextCursor conflicts across result unwrapping',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',[
+    "const first = {nextCursor:'B',result:{messages:[],limited:true,nextCursor:'A'}}",
+    "console.log(JSON.stringify(process.argv.includes('--cursor') ? {messages:[]} : first))"
+  ].join('\n'))
+  assert.throws(()=>readReviewPages(orca,review),/--report-file/)
+})
+
+for (const eof of [
+  {status:'failed'}, {}, {limited:false}, {messages:null}, {messages:[null]}, {messages:[{}]},
+  {messages:[],limited:'false'}, {messages:[],nextCursor:0}, {messages:{},nextCursor:'end'},
+  {status:'failed',messages:[]}, {result:{success:false,transcript:{messages:[]}}},
+  {transcript:{outcome:'failed',messages:[]}}, {transcript:{messages:'bad'},messages:[]},
+  {result:{messages:[]},transcript:'malformed'}, {messages:[],errors:['worker-read failed']}
+]) test('failed or malformed review EOF cannot restore a pass ' + JSON.stringify(eof),t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const first = {messages:[{role:'assistant',text:fence('pass')}],limited:true,nextCursor:'end'}
+  assert.throws(()=>extractReviewVerdict([first,eof]),/--report-file/)
+  let reads = 0
+  f.mock['worker-read'] = () => ++reads === 1 ? first : eof
+  assert.throws(()=>f.run('finish','dev'),/--report-file/)
+  assert.equal(reads,2)
+  assert.equal(f.state().tasks[review.id].status,'active')
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+for (const conflict of [
+  {dispatchId:'other'}, {taskId:'other'}, {projection:{dispatchId:'other'}}, {projection:{id:'other'}},
+  {result:{transcript:{projection:{taskId:'other'}}}},
+  {status:{worker:'failed'}}, {status:{worker:'exited'}}, {projection:{outcome:'failed'}},
+  {worker:{outcome:{kind:'failed'}}},
+  {result:{transcript:{worker:{outcome:{kind:'REFUSED'}}}}},
+  {projection:{status:{kind:[['failed']]}}},
+  {projection:{failureReason:'Agent failed to start'}}, {failed:'yes'},
+  {projection:{stage:{worker:'failed',dispatch:'completed'}}},
+  {projection:{reason:'Worker exited without reporting'}},
+  {release:{worker:{state:'failed'}}}, {stop:{result:{worker:{outcome:'failed'}}}},
+  {status:{worker:'failed'},result:{status:{worker:'succeeded'}}}
+]) test('worker-read rejects conflicting review metadata on every page ' + JSON.stringify(conflict),t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const ids = {dispatchId:review.dispatchId,taskId:review.orcaTaskId}
+  const first = {...ids,messages:[{role:'assistant',text:fence('pass')}],limited:true,nextCursor:'end'}
+  const last = {...ids,messages:[],limited:false}
+  for (const index of [0,1]) {
+    const pages = [first,last].map((page,i)=>i === index ? {...page,...conflict} : page)
+    let reads = 0
+    f.mock['worker-read'] = () => pages[reads++]
+    assert.throws(()=>f.run('finish','dev'),/--report-file/)
+    assert.equal(reads,index + 1)
+    assert.equal(f.state().tasks[review.id].verdict,undefined)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+})
+
+for (const live of [true,false]) test('worker-read accepts successful review and ignores tool metadata, live=' + live,t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const ids = {dispatchId:review.dispatchId,taskId:review.orcaTaskId}
+  f.mock['worker-read'] = () => ({
+    ...ids,status:{worker:'succeeded',terminal:live ? 'running' : 'exited',liveness:live ? 'live' : 'exited'},
+    projection:{...ids,id:ids.dispatchId,outcome:'succeeded',
+      stage:{worker:'succeeded',dispatch:'completed',detail:'settled',activity:live ? 'done' : 'unknown'}},
+    worker:{outcome:{kind:'succeeded'}},
+    transcript:{messages:[{role:'tool',status:'failed',outcome:{kind:'failed'},dispatchId:'other'},{role:'assistant',text:fence('pass')}]}
+  })
+  assert.equal(f.run('finish','dev').action,'accepted')
 })
 
 test('live Orca EOF can echo the previous cursor even on the final allowed page',t => {
@@ -678,7 +813,7 @@ test('real adapter distinguishes an unseen cursor at the page cap from early and
   assert.equal(read({limited:false,nextCursor:'bookmark1'},3).length,2)
   assert.equal(read({limited:false,nextCursor:'first'}).length,2)
   assert.equal(read({nextCursor:'first'}).length,2)
-  assert.equal(read({limited:true}).length,2)
+  assert.throws(()=>read({limited:true}),/limited without nextCursor.*--report-file/)
   assert.throws(()=>read({limited:true,nextCursor:'first'}),/cycle/)
 })
 
@@ -776,7 +911,7 @@ for (const action of ['start','rework','stop']) {
     const dispatchId = action === 'stop' ? prior!.dispatchId : 'new-dispatch'
     f.mock[action === 'stop' ? 'worker-show' : 'worker-start'] = () => {
       writeFileSync(lock,'other')
-      return {dispatchId,taskId:'new-task',liveness:'exited'}
+      return {dispatchId,taskId:action === 'stop' ? prior!.orcaTaskId : 'new-task',liveness:'exited'}
     }
     const run = () => action === 'stop' ? f.run('stop','dev') : action === 'start' ? f.dev() : f.retry('--fresh')
     assert.throws(run,new RegExp('Busy lock.*dispatchId ' + dispatchId + '.*Recovery receipt'))
@@ -861,7 +996,7 @@ test('concurrent sibling sub-research appends both children without freezing',t 
   const f = setup(t)
   f.dev()
   const sub = () => f.run('dispatch','sub-research','--parent-task','dev','--goal','read')
-  let sibling
+  let sibling: Task | undefined
   f.mock['worker-start'] = () => {
     delete f.mock['worker-start']
     sibling = sub()
@@ -869,6 +1004,7 @@ test('concurrent sibling sub-research appends both children without freezing',t 
   }
   const first = sub()
   const state = f.state()
+  assert.ok(sibling)
   assert.deepEqual(state.tasks.dev.children,[sibling.id,first.id])
   assert.deepEqual(state.frozen,{})
   assert.equal(state.tasks[first.id].status,'active')
@@ -1075,6 +1211,7 @@ test('real adapter preserves outer failure envelopes across result unwrapping in
     "console.log(JSON.stringify(responses[d]))"
   ].join('\n'))
   const sync = execute(['sync'],orca)
+  assert.ok('synced' in sync)
   assert.equal(sync.synced,Object.keys(cases).length)
   const {tasks} = f.state()
   for (const [id,status] of Object.entries(expected)) {
@@ -1110,6 +1247,7 @@ test('real adapter preserves outer unsettled signals and clipping warnings acros
     "else process.exit(2)"
   ].join('\n'))
   const sync = execute(['sync'],orca)
+  assert.ok('synced' in sync)
   assert.equal(sync.synced,0)
   assert.equal(f.state().tasks.unsettled.status,'active')
   assert.throws(()=>execute(['finish','dev'],orca),/Orca transcript clipping.*--report-file <path>/)
@@ -1138,6 +1276,29 @@ test('exitConfirmed rejects outer unsettled envelopes on real adapter and unit p
     assert.equal(exitConfirmed({state:'succeeded',stage:'settled'},show),false,key)
   }
 })
+
+for (const at of ['worker-stop','worker-show','task','worker-release','after-release','observation']) {
+  test('stop retains ownership on unrelated worker evidence at ' + at,t => {
+    const f = setup(t)
+    const dev = f.dev()
+    const ids = {dispatchId:dev.dispatchId,taskId:dev.orcaTaskId}
+    const other = {...ids,dispatchId:'unrelated'}
+    f.mock['worker-stop'] = () => at === 'worker-stop' ? other : ids
+    f.mock['worker-release'] = () => at === 'worker-release' ? {release:other} : ids
+    f.mock['worker-show'] = () => {
+      if (at === 'observation') return {...ids,observation:{...other,status:'exited'}}
+      if (at === 'worker-show') return {...other,liveness:'exited'}
+      if (at === 'task') return {...ids,taskId:'unrelated',liveness:'exited'}
+      if (at === 'worker-stop') return {...ids,liveness:'exited'}
+      if (f.calls.at(-2)?.[0] !== 'worker-release') return {...idle,...ids}
+      return {result:{worker:{dispatch:at === 'after-release' ? other : ids},liveness:'exited'}}
+    }
+    assert.throws(()=>f.run('stop','dev'),/FROZEN/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().tasks.dev.status,'FROZEN')
+    assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+  })
+}
 
 test('stop freezes instead of releasing lease when worker-show returns outer unsettled envelope',t => {
   const f = setup(t)
@@ -1172,6 +1333,8 @@ function sendCase(name:string, payload:object, status:number, subprocess = false
 }
 
 const ambiguousSends: SendCase[] = [
+  sendCase('conflicting send rejection IDs',{ok:false,error:'unknown dispatch: d1',
+    result:{dispatchId:'ctx_222',taskId:'task_222'}},1),
   ...[
     {_meta:{runtimeId:'rt-eownerdead'}},
     {argv:['orchestration','send','--to','dispatch:ctx_enotrecoverable']},
@@ -1422,6 +1585,7 @@ for (const [name,script] of Object.entries({
   'clean deep result':"console.log(JSON.stringify(" + JSON.stringify({ok:false,error:'unknown dispatch',result:projected({code:'dispatch_closed'},20,'details')}) + "));process.exitCode=1"
 })) test('real adapter deterministic unknown dispatch falls back to fresh rework: ' + name,t => {
   const f = setup(t)
+  f.mock['worker-start'] = () => ({dispatchId:'ctx_old',taskId:'task_1'})
   const original = f.dev()
   process.env.ORCA_CLI_COMMAND = process.execPath
   writeFileSync(join(f.cwd,'orchestration'),[
@@ -1432,6 +1596,7 @@ for (const [name,script] of Object.entries({
     "else process.exit(2)"
   ].join('\n'))
   const result = execute(['rework','dev','--feedback','fix it'],orca)
+  assert.ok('reworkMode' in result && 'freshReason' in result && 'dispatchId' in result)
   assert.equal(result.reworkMode,'fresh')
   assert.equal(result.freshReason,'session_unresumable')
   assert.equal(result.dispatchId,'ctx_fresh')
@@ -1443,8 +1608,8 @@ for (const [name,script] of Object.entries({
 for (const result of [
   {messageId:'msg_1',code:'ok',lifecycle:'delivered'},
   {messageId:'msg_1',code:0,deliveryState:'delivered',waitingOnHuman:'unknown'},
-  {code:[null,'',[],[' OK ','Success','succeeded','delivered','sent','accepted','recorded','queued','completed','0',0]]},
-  {errorCode:'ok',statusCode:null,deliveryCode:[],sendCode:'',resultCode:'0'},
+  {messageId:'msg_1',code:[null,'',[],[' OK ','Success','succeeded','delivered','sent','accepted','recorded','queued','completed','0',0]]},
+  {messageId:'msg_1',errorCode:'ok',statusCode:null,deliveryCode:[],sendCode:'',resultCode:'0'},
   {messageId:'msg_1',lifecycle:'delivered',waitingOnHuman:'unknown'},
   {messageId:'msg_1',deliveryState:'delivered',lifecycle:'completed',waitingOnHuman:'unknown'},
   {messageId:'msg_1',delivery:{error:null},errors:[],lifecycle:'delivered'},
@@ -1459,6 +1624,7 @@ for (const result of [
     "console.log(JSON.stringify(" + JSON.stringify({ok:true,result}) + "))"
   ].join('\n'))
   const response = execute(['rework','dev','--feedback','fix it'],orca)
+  assert.ok('reworkMode' in response)
   assert.equal(response.reworkMode,'reuse')
   const task = f.state().tasks.dev
   assert.equal(task.status,'active')
@@ -2209,7 +2375,7 @@ test('escalation resolves the default tuple before releasing a worker and persis
   f.dev()
   f.edit(s => { s.tasks.dev.agent = 'dsh' })
   const tuple = '["deepseek-account","deepseek-flash"]'
-  const retry = (host:Adapter) => execute(['rework','dev','--feedback','fix','--escalate'],f.adapter,{},host)
+  const retry = (host:typeof orcaCli) => execute(['rework','dev','--feedback','fix','--escalate'],f.adapter,{},host)
   assert.throws(() => retry(() => ({agent:'dsh',models:[]})),/Cannot use --effort "medium".*without --model/)
   assert.throws(() => retry(() => {throw new Error('Orca timed out')}),/could not resolve a default model/)
   assert.equal(f.state().tasks.dev.status,'active')
@@ -2223,4 +2389,1641 @@ test('escalation resolves the default tuple before releasing a worker and persis
   assert.equal(flag(f.calls.at(-1)!,'--model'),tuple)
   assert.equal(flag(f.calls.at(-1)!,'--effort'),'medium')
   assert.equal(f.state().tasks.dev.model,tuple)
+})
+
+for (const error of ['EPIPE','socket hang up','Transport channel closed','ECONNRESET','ETIMEDOUT']) {
+  test('uncertain start retains ownership after ' + error,t => {
+    const f = setup(t)
+    f.mock['worker-start'] = () => {throw Error(error)}
+    assert.throws(()=>f.dev(),/FROZEN.*worker-list/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().tasks.dev.status,'FROZEN')
+    assert.throws(()=>f.run('dispatch','dev','--task','second','--cwd',f.cwd,'--goal','test','--writable','src'),/FROZEN/)
+    assert.equal(f.calls.length,1)
+  })
+}
+
+for (const response of [
+  {ok:false}, {ok:false,status:'unknown'}, {ok:false,error:'connection lost'},
+  {ok:false,code:'invalid_argument',cause:'EPIPE'},
+  {ok:false,error:{code:'invalid_argument',diagnostic:'Transport channel closed'}},
+  {ok:false,code:'invalid_argument',result:{vendorData:[[{trace:['socket hang up']}]]}},
+  {ok:false,code:'invalid_argument',extra:{arbitraryKey:'ERR_IPC_CHANNEL_CLOSED'}},
+  {ok:false,code:'invalid_argument',cause:{errors:['EPIPE']}},
+  {ok:false,code:'invalid_argument',cause:{errors:[['socket hang up']]}},
+  {ok:false,code:'invalid_argument',cause:{errorCode:'EPIPE'}},
+  {ok:false,error:{code:'invalid_argument',cause:{details:[{error_code:'ECONNRESET'}]}}},
+  {ok:false,code:'invalid_argument',cause:{errorMessage:'socket hang up'}},
+  {ok:false,error:{code:'invalid_argument',cause:'socket hang up'}},
+  {ok:false,code:'invalid_argument',cause:[['Transport channel closed']]},
+  {ok:false,status:'failed',error:{details:{status:'unknown'}}},
+  {ok:false,error:{message:'connection lost',code:'request_rejected'}},
+  {ok:true,status:'unknown',dispatchId:'candidate',taskId:'candidate_task'}
+]) test('ambiguous negative start protects ownership ' + JSON.stringify(response),t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => response
+  assert.throws(()=>f.dev(),/FROZEN.*worker-list/)
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.equal(f.state().tasks.dev.status,'FROZEN')
+  assert.throws(()=>f.run('dispatch','dev','--cwd',f.cwd,'--task','second','--goal','work','--writable','src'),/FROZEN/)
+  assert.equal(f.calls.length,1)
+})
+
+for (const echo of [
+  {argv:['worker-start','--spec','implement validation']},
+  {command:'worker-start --spec "preflight checks"'},
+  {error:{code:'internal_error',message:'processing rejected input',details:{argv:['unknown option']}}}
+]) test('echoed diagnostic cannot release an ambiguous start ' + JSON.stringify(echo),t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => ({ok:false,code:'internal_error',...echo})
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.throws(()=>f.run('dispatch','dev','--cwd',f.cwd,'--task','next','--goal','work','--writable','src'),/FROZEN/)
+  assert.equal(f.calls.length,1)
+})
+
+test('structured prelaunch validation releases even with EPIPE in echoed argv',t => {
+  const f = setup(t)
+  const refusal = {ok:false,error:{id:'diagnostic',code:'invalid_argument',message:'Invalid argument --agent'},argv:['worker-start','--spec','fix EPIPE']}
+  f.mock['worker-start'] = () => refusal
+  assert.throws(()=>f.dev(),/invalid_argument/)
+  assert.deepEqual(f.state().locks,{})
+  assert.deepEqual(f.state().tasks,{})
+  f.mock['worker-start'] = () => ({...refusal,cause:{code:'EPIPE'}})
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+test('RPC request ID cannot complete a partial launch receipt or become a recovery candidate',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const rpc = {id:'rpc-request',ok:true,result:{taskId:'native-task'}}
+  f.write('orchestration','console.log(JSON.stringify('+JSON.stringify(rpc)+'))')
+  const reply = orca(['worker-start'],f.cwd)
+  assert.equal(getOuterEnvelope(reply)?.id,rpc.id)
+  assert.equal(reply.id,undefined)
+  assert.throws(()=>receipt(rpc),/task and dispatch IDs/)
+  assert.throws(()=>receipt({id:rpc.id,ok:true,taskId:'native-task'}),/task and dispatch IDs/)
+  f.mock['worker-start'] = () => reply
+  assert.throws(()=>f.dev(),/FROZEN.*worker-list/)
+  const {tasks,locks} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId],['','native-task'])
+  assert.equal(locks[f.cwd],'dev')
+  assert.throws(()=>f.run('dispatch','dev','--cwd',f.cwd,'--task','second','--goal','work','--writable','src'),/FROZEN/)
+  assert.equal(f.calls.length,1)
+})
+
+test('RPC request ID on a definite validation refusal releases the reservation',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const rpc = {id:'rpc-request',ok:false,error:{code:'invalid_argument',data:{id:'diagnostic'}}}
+  f.write('orchestration','console.log(JSON.stringify('+JSON.stringify(rpc)+'));process.exitCode=1')
+  f.mock['worker-start'] = () => orca(['worker-start'],f.cwd)
+  assert.throws(()=>f.dev(),/invalid_argument/)
+  assert.deepEqual(f.state().tasks,{})
+  assert.deepEqual(f.state().locks,{})
+})
+
+test('RPC request ID never shadows an inner launch ID on success or transport loss',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const rpc = {id:'rpc-request',ok:true,result:{id:'worker-dispatch',taskId:'native-task'}}
+  assert.equal(receipt(rpc.result).dispatchId,'worker-dispatch')
+  const output = 'console.log(JSON.stringify('+JSON.stringify(rpc)+'))'
+  f.write('orchestration',output)
+  assert.equal(receipt(orca(['worker-start'],f.cwd)).dispatchId,'worker-dispatch')
+  f.write('orchestration',output+";console.error('EPIPE')")
+  f.mock['worker-start'] = () => orca(['worker-start'],f.cwd)
+  assert.throws(()=>f.dev(),/FROZEN/)
+  const {dev} = f.state().tasks
+  assert.deepEqual([dev.dispatchId,dev.orcaTaskId],['worker-dispatch','native-task'])
+})
+
+test('real launch refusal ignores echoed transport text but retains unrelated diagnostics',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const launch = () => execute(['dispatch','dev','--task','dev','--cwd',f.cwd,'--goal','fix EPIPE','--writable','src'],
+    (args,cwd)=>args[0] === 'worker-start' ? orca(args,cwd) : f.adapter(args,cwd))
+  const refusal = {ok:false,error:{code:'invalid_argument'},argv:['--spec','fix EPIPE'],spec:'fix EPIPE'}
+  for (const extra of [{},{vendor:{trace:'ECONNRESET'}}]) {
+    f.write('orchestration','console.log(JSON.stringify('+JSON.stringify({...refusal,...extra})+'));process.exitCode=1')
+    if ('vendor' in extra) {
+      assert.throws(launch,/FROZEN/)
+      assert.equal(f.state().locks[f.cwd],'dev')
+    } else {
+      assert.throws(launch,/invalid_argument/)
+      assert.deepEqual(f.state().locks,{})
+    }
+  }
+})
+
+test('stderr-only argument refusal releases a launch reservation unless transport was lost',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.mock['worker-start'] = () => orca(['worker-start'],f.cwd)
+  f.write('orchestration',"console.error('Invalid argument --agent');process.exitCode=1")
+  assert.throws(()=>f.dev(),/Invalid argument --agent/)
+  assert.deepEqual(f.state().locks,{})
+  assert.deepEqual(f.state().tasks,{})
+  f.write('orchestration',"console.error('Invalid argument --agent\\nEPIPE');process.exitCode=1")
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+test('worktree paths containing timeout are not transport failures',t => {
+  const f = setup(t)
+  const path = join(f.root,'fix-timeout')
+  const ids = {dispatchId:'d',taskId:'t'}
+  for (const tree of [
+    {worktree:{path}}, {worker:{worktreePath:path}}, {workspace:{cwd:path}},
+    {worktreeSelector:'path:' + path}, {worktree:{id:'repo::' + path,path}}
+  ]) {
+    assert.equal(receipt({...ids,...tree}).path,path)
+    assert.equal(delivery({...ids,...tree,messageId:'m'}).dispatchId,'d')
+  }
+  assert.throws(()=>receipt({...ids,worktree:{path,diagnostic:'EPIPE'}}))
+  assert.throws(()=>receipt({...ids,worktree:{path},cause:'timeout'}))
+})
+
+test('transport text in request echoes does not veto receipts or mask nested diagnostics',() => {
+  const echo = {argv:['--spec','fix EPIPE'],spec:'socket hang up',body:'Transport channel closed',subject:'timeout'}
+  assert.equal(receipt({...echo,dispatchId:'d',taskId:'t'}).dispatchId,'d')
+  assert.equal(delivery({...echo,messageId:'m'}).followUp,false)
+  const nested = {body:{trace:'EPIPE'}}
+  assert.throws(()=>receipt({...nested,dispatchId:'d',taskId:'t'}))
+  assert.throws(()=>delivery({...nested,messageId:'m'}))
+})
+
+test('transport loss on stderr vetoes otherwise successful launch and send receipts',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',[
+    "console.log(JSON.stringify({dispatchId:'candidate',taskId:'task',messageId:'m'}))",
+    "process.stderr.write('Transport channel closed')"
+  ].join('\n'))
+  f.mock['worker-start'] = () => orca(['worker-start'],f.cwd)
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.state().tasks.dev.dispatchId,'candidate')
+  assert.throws(()=>orca(['send'],f.cwd),/Transport channel closed/)
+})
+
+test('missing or inaccessible Orca executable releases the launch reservation',t => {
+  const f = setup(t)
+  for (const code of ['ENOENT','EACCES']) {
+    f.mock['worker-start'] = () => {throw Object.assign(Error('spawnSync orca ' + code),{code})}
+    assert.throws(()=>f.dev(),new RegExp(code))
+    assert.deepEqual(f.state().locks,{})
+    assert.deepEqual(f.state().tasks,{})
+  }
+})
+
+for (const ids of [
+  {worker:{id:'candidate'},taskId:'task'},
+  {worker:{id:'candidate',taskId:'task'}},
+  {result:{worker:{id:'candidate'},task:{id:'task'}}},
+  {result:{id:'candidate',taskId:'task'}},
+  {worker:'candidate',task:'task'}
+]) test('refused launch preserves receipt identity ' + JSON.stringify(ids),t => {
+  const f = setup(t)
+  assert.equal(receipt(ids).dispatchId,'candidate')
+  f.mock['worker-start'] = () => ({status:'refused',...ids})
+  assert.throws(()=>f.dev(),/FROZEN.*candidate/)
+  const {tasks,locks} = f.state()
+  assert.deepEqual([tasks.dev.status,tasks.dev.dispatchId,tasks.dev.orcaTaskId],['FROZEN','candidate','task'])
+  assert.equal(locks[f.cwd],'dev')
+  assert.throws(()=>f.run('dispatch','dev','--cwd',f.cwd,'--task','second','--goal','work','--writable','src'),/FROZEN/)
+  assert.equal(f.calls.length,1)
+})
+
+test('EPIPE freezes the reported new child and prevents a second writer there',t => {
+  const f = setup(t)
+  execFileSync('git',['init','--quiet',f.cwd])
+  const child = join(f.root,'reported child')
+  mkdirSync(child)
+  f.mock['worker-start'] = () => {
+    throw Object.assign(Error('EPIPE'),{worktreePath:child,worker:{id:'candidate'},taskId:'task'})
+  }
+  assert.throws(()=>f.dev('--isolate','--repo','id:repo'),/FROZEN/)
+  assert.equal(flag(f.calls[0],'--worktree'),'new-child')
+  const {tasks,frozen} = f.state()
+  assert.deepEqual(frozen[f.cwd],['dev'])
+  assert.deepEqual(frozen[workspaceKey(child)],['dev'])
+  assert.equal(tasks.dev.dispatchId,'candidate')
+  assert.throws(()=>f.run('dispatch','dev','--cwd',child,'--task','second','--goal','work','--writable','src'),/FROZEN/)
+  assert.equal(f.calls.length,1)
+})
+
+test('failed launch retains all reported worktree paths despite malformed siblings',t => {
+  const f = setup(t)
+  const paths = ['child','other','third'].map(name=>join(f.root,name))
+  f.mock['worker-start'] = () => ({ok:false,error:{code:'EPIPE',details:{
+    workspacePath:paths[0],worker:{worktree:{id:'id:repo::' + paths[1],path:'invalid'}},
+    projection:{workspace:{path:paths[2]}}
+  }},previousDispatch:{worktreePath:f.root}})
+  assert.throws(()=>f.dev(),/FROZEN/)
+  const {frozen} = f.state()
+  for (const path of paths) assert.deepEqual(frozen[workspaceKey(path)],['dev'])
+  assert.equal(frozen[workspaceKey(f.root)],undefined)
+})
+
+for (const negative of [
+  {cause:'EPIPE'},{worker:{cause:'ECONNRESET'}},
+  {observation:{vendor:[[{note:'Transport channel closed'}]]}},
+  {cause:{errorCode:'ETIMEDOUT'}},
+  {failedStage:'agent_readiness'}, {result:{dispatchId:'candidate',taskId:'task',failedStage:'agent_readiness'}},
+  {projection:{stage:{worker:'failed'}}}, {status:{worker:'failed'}},
+  {outcome:{worker:'failed'}}, {worker:{state:{dispatch:'denied'}}},
+  {outcome:{terminal:'error'},result:{dispatchId:'candidate',taskId:'task',outcome:'succeeded'}},
+  {worker:{dispatch:{failureReason:'startup refused'}}}, {failureCode:'agent_unavailable'},
+  {failure:{message:'worker failed to start'}}, {failureDetails:[{stage:'agent_readiness'}]},
+  {accepted:false}, {code:'denied'}, {accepted:false,code:'denied'},
+  {accepted:false,result:{accepted:true,dispatchId:'candidate',taskId:'task'}},
+  {code:'DENIED',result:{code:'ok',dispatchId:'candidate',taskId:'task'}},
+  {worker:{dispatch:{accepted:false}}}, {result:{dispatchId:'candidate',taskId:'task',worker:{code:'refused'}}},
+  {timeout:true},{success:false},{timedOut:true},{result:{timeout:true}},{worker:{dispatch:{success:false}}}
+]) test('negative launch flags freeze even with both IDs ' + JSON.stringify(negative),t => {
+  const f = setup(t)
+  const reply = {ok:true,dispatchId:'candidate',taskId:'task',...negative}
+  f.mock['worker-start'] = () => reply
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.throws(()=>receipt(reply))
+  const {tasks,locks} = f.state()
+  assert.equal(locks[f.cwd],'dev')
+  assert.deepEqual([tasks.dev.status,tasks.dev.dispatchId,tasks.dev.orcaTaskId],['FROZEN','candidate','task'])
+  assert.throws(()=>f.run('dispatch','dev','--cwd',f.cwd,'--task','next','--goal','work','--writable','src'),/FROZEN/)
+  assert.equal(f.calls.length,1)
+})
+
+test('definite refusal releases the reservation and negative receipts never launch',t => {
+  const f = setup(t)
+  assert.equal(receipt({dispatchId:'d',taskId:'t',accepted:true,code:'ok'}).dispatchId,'d')
+  f.mock['worker-start'] = () => ({accepted:false,code:'denied'})
+  assert.throws(()=>f.dev(),/denied/)
+  assert.deepEqual(f.state().locks,{})
+  assert.equal(receipt({dispatchId:'d',taskId:'t',failedStage:null,failureReason:'',failure:false,failures:[]}).dispatchId,'d')
+  f.mock['worker-start'] = () => ({failedStage:'validation'})
+  assert.throws(()=>f.dev(),/validation/)
+  assert.deepEqual(f.state().locks,{})
+  f.mock['worker-start'] = () => {throw Error('Invalid argument --agent')}
+  assert.throws(()=>f.dev(),/Invalid argument/)
+  assert.deepEqual(f.state().locks,{})
+  assert.deepEqual(f.state().tasks,{})
+  for (const negative of [{status:'failed'},{outcome:'failed'},{refused:true}]) {
+    assert.throws(()=>receipt({...negative,dispatchId:'candidate',taskId:'task'}))
+  }
+  f.mock['worker-start'] = () => ({status:'failed',dispatchId:'candidate',taskId:'task'})
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.state().tasks.dev.dispatchId,'candidate')
+})
+
+for (const conflict of [
+  {dispatch:{id:'other'}}, {task:{id:'other'}},
+  {worker:{dispatch:{dispatchId:'next',id:'other',taskId:'task'}}},
+  {result:{dispatchId:'next',taskId:'other'}}
+]) test('conflicting start identities freeze ownership ' + JSON.stringify(conflict),t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => ({dispatchId:'next',taskId:'task',...conflict})
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.state().tasks.dev.status,'FROZEN')
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.throws(()=>f.run('dispatch','dev','--cwd',f.cwd,'--task','another','--goal','work','--writable','src'),/FROZEN/)
+  assert.equal(f.calls.length,1)
+})
+
+const deadWorker = {stage:'settled',state:'failed',terminalState:'released',liveness:'exited'}
+const unreported = 'Worker exited without reporting'
+
+test('research sync stops unreported exits and retains the diagnostic in the audit',t => {
+  const f = setup(t)
+  f.dev()
+  const research = f.run('dispatch','research','--task','r','--cwd',f.cwd,'--goal','read')
+  const helper = f.run('dispatch','sub-research','--parent-task','dev','--goal','inspect')
+  f.mock['worker-show'] = () => ({...deadWorker,state:'succeeded',projection:{reason:unreported}})
+  assert.equal(f.run('sync').synced,2)
+  const {tasks,audit} = f.state()
+  for (const {id} of [research,helper]) {
+    assert.equal(tasks[id].status,'stopped')
+    assert.ok(tasks[id].note?.includes(unreported))
+    assert.ok(audit.some(entry=>entry.task===id && entry.action==='sync' && entry.reason.includes(unreported)))
+  }
+  assert.equal(tasks.dev.status,'active')
+})
+
+for (const flag of [{running:true},{exited:false},{active:true}]) {
+  test('boolean liveness vetoes retry and unlock ' + JSON.stringify(flag),t => {
+    const f = setup(t)
+    f.dev()
+    for (const report of [
+      {...deadWorker,...flag},
+      {...deadWorker,worker:{dispatch:{projection:flag}}},
+      {...flag,result:{...deadWorker,running:false,exited:true,active:false}}
+    ]) {
+      f.mock['worker-show'] = () => report
+      assert.equal(retryConfirmed(report),false)
+      assert.equal(exitConfirmed({},report),false)
+      assert.equal(exitConfirmed(flag,deadWorker),false)
+      assert.equal(settlement({...report,state:'succeeded'}).status,'pending')
+      assert.throws(()=>f.run('resume','dev'),/unverifiable/)
+      assert.throws(()=>f.retry('--fresh'),/unverifiable/)
+    }
+    assert.equal(retryConfirmed({...deadWorker,running:false,exited:true,active:false}),true)
+    assert.throws(()=>f.run('stop','dev'),/FROZEN/)
+    assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  })
+}
+
+test('real adapter retains shadowed status and projection contradictions',t => {
+  const f = setup(t)
+  const ids = {dispatchId:'ctx_next',taskId:'task_next'}
+  const replies = {
+    failed:{status:{reason:unreported},result:{...deadWorker,state:'succeeded',status:{worker:'succeeded'}}},
+    live:{status:{terminal:'running'},result:{...deadWorker,status:{terminal:'exited'}}},
+    send:{projection:{taskId:'other'},result:{...ids,delivery:'follow_up',projection:ids}}
+  }
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',[
+    'const replies = ' + JSON.stringify(replies),
+    'console.log(JSON.stringify(replies[process.argv[2] === "send" ? "send" : process.argv[4]]))'
+  ].join('\n'))
+  const show = (id:string) => orca(['worker-show','--dispatch',id],f.cwd)
+  assert.deepEqual(settlement(show('failed')),{status:'failed',reason:unreported})
+  assert.equal(retryConfirmed(show('live')),false)
+  assert.throws(()=>orca(['send','--to','dispatch:ctx_old'],f.cwd),/identity mismatch/)
+})
+
+test('structured worker metadata can veto completion or retry but cannot prove exit',t => {
+  const f = setup(t)
+  f.mode('duo')
+  f.dev()
+  const released = {state:'failed',terminalState:'released'}
+  const success = {...released,state:'succeeded'}
+  for (const wrap of [
+    (status:object) => ({status}),
+    (stage:object) => ({result:{worker:{dispatch:{projection:{stage}}}}}),
+    (outcome:object) => ({task:{status:{outcome}}}),
+    (status:object) => ({status,result:{status:{worker:'completed'}}})
+  ]) {
+    const failed = {...success,...wrap({reason:unreported})}
+    f.mock['worker-show'] = () => failed
+    assert.deepEqual(settlement(failed),{status:'failed',reason:unreported})
+    assert.throws(()=>f.run('accept','dev'),/failed.*resume/)
+    assert.equal(retryConfirmed(failed),false)
+    const running = {...released,...wrap({terminal:'running'})}
+    f.mock['worker-show'] = () => running
+    assert.equal(exitConfirmed({},running),false)
+    assert.equal(retryConfirmed(running),false)
+    assert.equal(retryConfirmed({...released,...wrap({terminal:'unverifiable'})}),false)
+    assert.throws(()=>f.run('resume','dev'),/unverifiable/)
+    assert.equal(retryConfirmed({...released,...wrap({worker:'succeeded'})}),false)
+    assert.equal(exitConfirmed({},wrap(deadWorker)),false)
+    assert.equal(settlement({...success,previousDispatch:wrap({reason:unreported})}).status,'succeeded')
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+for (const failure of [{state:'failed'},{reason:unreported},{failed:true},{success:false},
+  {failure:unreported},{details:{failure:{message:unreported}}}]) {
+  test('current task failure vetoes successful dispatch ' + JSON.stringify(failure),t => {
+    const f = setup(t)
+    f.mode('duo')
+    const dev = f.dev()
+    const task = {id:dev.orcaTaskId,...failure}
+    f.mock['worker-show'] = () => ({...idle,dispatchId:dev.dispatchId,task})
+    assert.throws(()=>f.run('accept','dev'),/failed.*resume/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(settlement({result:{...idle,worker:{dispatch:{task}}}}).status,'failed')
+    assert.equal(settlement({...idle,previousDispatch:{task}}).status,'succeeded')
+    assert.equal(exitConfirmed({},{task:{...task,liveness:'exited'}}),false)
+  })
+}
+
+test('matching top-level identities cannot mask another worker during resume or accept',t => {
+  const f = setup(t)
+  f.mode('duo')
+  const dev = f.dev()
+  const ids = {dispatchId:dev.dispatchId,taskId:dev.orcaTaskId}
+  for (const conflict of [
+    {dispatch:{id:'other'}}, {task:{id:'other'}},
+    {worker:{dispatch:{...ids,id:'other'}}},
+    {dispatch:{...ids,task:{id:'other'}}},
+    {taskId:'other',result:ids}
+  ]) {
+    const report = {...ids,...conflict}
+    f.mock['worker-show'] = () => ({...deadWorker,...report})
+    assert.throws(()=>f.run('resume','dev'),/identity mismatch/)
+    f.mock['worker-show'] = () => ({...idle,...report})
+    assert.throws(()=>f.run('accept','dev'),/identity mismatch/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  f.mock['worker-show'] = () => ({...idle,...ids,dispatch:{...ids,id:dev.dispatchId},task:{id:dev.orcaTaskId}})
+  assert.equal(f.run('accept','dev').status,'accepted')
+})
+
+for (const show of [
+  deadWorker,{stage:'settled',terminalState:'released'},
+  {...deadWorker,state:'succeeded',worker:{outcome:{kind:'failed'}}},
+  {...deadWorker,state:'succeeded',failedStage:'agent_readiness',failureReason:'Agent failed to start'},
+  {...idle,projection:{failedStage:'agent_readiness'}},
+  {failureReason:'Agent failed to start',result:{...idle,failureReason:null}},
+  {...idle,worker:{dispatch:{failureDetails:[{stage:'agent_readiness'}]}}},
+  {...idle,liveness:'exited',terminalState:'released',reason:'Worker exited without reporting'},
+  {...idle,failure:unreported}, {...idle,details:unreported}, {...idle,outcome:unreported},
+  {...idle,worker:{dispatch:{lastFailure:{details:[{message:unreported}]}}}},
+  {details:[{cause:unreported}],result:{...idle,details:[]}},
+  {...idle,projection:{terminationReason:'WORKER_EXITED_WITHOUT_REPORTING'}},
+  {...idle,failed:true},{...idle,success:false},{...idle,worker:{dispatch:{succeeded:false}}},
+  {failed:true,result:{...idle,failed:false}}
+]) {
+  test('failed and exit-only workers never advance or approve ' + JSON.stringify(show),t => {
+    const f = setup(t)
+    f.dev()
+    f.mock['worker-show'] = () => show
+    assert.throws(()=>f.step(),/orca-wf resume dev/)
+    const review = f.review()
+    assert.throws(()=>f.step(),/orca-wf stop .*dispatch review/)
+    assert.throws(()=>f.run('finish','dev'),/orca-wf stop .*dispatch review/)
+    assert.ok(!f.calls.some(a=>a[0]==='worker-read'))
+    f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','pass','--summary','old')
+    assert.throws(()=>f.run('accept','dev'),/resume/)
+    assert.throws(()=>f.step(),/completed locally.*orca-wf dispatch review --dev-task dev/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  })
+}
+
+test('failure diagnostics veto success without supplying dispatch exit or overriding history scope',t => {
+  const failure = {message:unreported,liveness:'exited',terminalState:'released'}
+  const report = {...deadWorker,state:'succeeded',details:{failure}}
+  assert.deepEqual(settlement(report),{status:'failed',reason:unreported})
+  assert.equal(exitConfirmed({},{state:'failed',details:{failure}}),false)
+  assert.equal(settlement({...idle,previousDispatch:{details:{failure:unreported}},spec:unreported}).status,'succeeded')
+  assert.equal(settlement({...idle,failedStage:null,failureReason:'',failures:[],
+    previousDispatch:{failedStage:'agent_readiness',failureReason:'Agent failed to start'}}).status,'succeeded')
+  const f = setup(t)
+  f.dev()
+  f.mock['worker-show'] = () => report
+  assert.throws(()=>f.run('resume','dev'),/successful|unverifiable/)
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+})
+
+test('contradictory worker flags cannot justify retry or masquerade as success',t => {
+  const f = setup(t)
+  f.dev()
+  const exited = {...deadWorker,state:'succeeded'}
+  for (const flag of [{failed:true},{success:false},{succeeded:false}]) {
+    const show = {...exited,...flag}
+    f.mock['worker-show'] = () => show
+    assert.notEqual(settlement(show).status,'succeeded')
+    assert.throws(()=>f.run('resume','dev'),/unverifiable/)
+    assert.equal(settlement({...exited,previousDispatch:flag}).status,'succeeded')
+  }
+  assert.equal(settlement({...exited,failed:false,success:true}).status,'succeeded')
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+for (const [name,nested] of Object.entries({
+  status:(worker:string)=>({status:{worker}}),
+  outcomeKind:(kind:string)=>({worker:{outcome:{kind}}}),
+  projection:(worker:string)=>({projection:{stage:{worker,dispatch:'completed',detail:'settled'}}})
+})) {
+  test(name + ' worker failure blocks acceptance despite a successful state',t => {
+    const f = setup(t)
+    f.mode('duo')
+    f.dev()
+    const exited = {...deadWorker,state:'succeeded'}
+    const failure = nested('failed')
+    for (const show of [{...exited,...failure},{...failure,result:{...exited,...nested('succeeded')}}]) {
+      f.mock['worker-show'] = () => show
+      assert.throws(()=>f.run('accept','dev'),/failed.*resume/)
+      assert.equal(settlement(show).status,'failed')
+      assert.equal(retryConfirmed(show),false)
+      assert.equal(f.state().locks[f.cwd],'dev')
+    }
+    assert.equal(settlement({...exited,previousDispatch:failure}).status,'succeeded')
+  })
+
+  test(name + ' worker success blocks retry after failure or exit',t => {
+    const f = setup(t)
+    f.dev()
+    const success = nested('succeeded')
+    for (const show of [
+      {...deadWorker,...success},
+      {state:'exited',terminalState:'released',...success},
+      {...success,result:{...deadWorker,...nested('failed')}}
+    ]) {
+      f.mock['worker-show'] = () => show
+      assert.throws(()=>f.run('resume','dev'),/successful|unverifiable/)
+      assert.equal(retryConfirmed(show),false)
+      assert.equal(f.state().locks[f.cwd],'dev')
+      assert.equal(f.state().tasks.dev.operation,undefined)
+    }
+    assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+    assert.equal(retryConfirmed({...deadWorker,previousDispatch:success}),true)
+  })
+}
+
+test('worker success flag vetoes resume without proving successful settlement',t => {
+  const f = setup(t)
+  f.dev()
+  const worker = {success:true}
+  for (const show of [
+    {...deadWorker,worker}, {result:{...deadWorker,projection:{worker}}},
+    {...deadWorker,dispatch:worker}, {state:'exited',terminalState:'released',worker},
+    {...deadWorker,release:{result:{worker}}}
+  ]) {
+    f.mock['worker-show'] = () => show
+    assert.equal(retryConfirmed(show),false)
+    assert.notEqual(settlement(show).status,'succeeded')
+    assert.throws(()=>f.run('resume','dev'),/successful|unverifiable/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().tasks.dev.operation,undefined)
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  assert.equal(retryConfirmed({...deadWorker,previousDispatch:{worker},release:{success:true}}),true)
+})
+
+test('native task success vetoes resume without turning a failed or exit-only dispatch into success',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  const task = {id:dev.orcaTaskId,outcome:'succeeded'}
+  for (const report of [
+    {...deadWorker,task},
+    {result:{...deadWorker,worker:{dispatch:{task}}}},
+    {task,result:{...deadWorker,task:{id:dev.orcaTaskId,status:'failed'}}},
+    {...deadWorker,projection:{task:{taskId:dev.orcaTaskId,state:'SUCCEEDED'}}},
+    {state:'exited',terminalState:'released',task},
+    {...deadWorker,worker:{task:{id:dev.orcaTaskId,succeeded:true}}}
+  ]) {
+    f.mock['worker-show'] = () => report
+    assert.notEqual(settlement(report).status,'succeeded')
+    assert.throws(()=>f.run('resume','dev'),/successful|unverifiable/)
+    assert.equal(f.state().tasks.dev.operation,undefined)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  f.mock['worker-show'] = () => ({...deadWorker,previousDispatch:{task:{outcome:'succeeded'}}})
+  assert.notEqual(f.run('resume','dev').dispatchId,dev.dispatchId)
+})
+
+test('unrelated success cannot settle an exit-only worker or authorize a pass',t => {
+  const f = setup(t)
+  f.dev()
+  const exit = {state:'exited',terminalState:'released'}
+  for (const unrelated of [
+    {setup:{status:'succeeded'}}, {previousDispatch:{state:'succeeded'}},
+    {setup:{worker:{dispatch:{outcome:'succeeded'}}}}, {previousDispatch:{result:{status:'succeeded'}}}
+  ]) {
+    const report = {...exit,...unrelated}
+    assert.equal(settlement(report).status,'exit-only')
+    f.mock['worker-show'] = () => report
+    assert.throws(()=>f.step(),/exit-only.*resume/)
+  }
+  f.review()
+  assert.throws(()=>f.run('finish','dev'),/exit-only.*stop/)
+  assert.ok(!f.calls.some(a=>a[0] === 'worker-read'))
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.equal(settlement({result:{worker:{dispatch:{state:'succeeded',terminalState:'released'}}}}).status,'succeeded')
+})
+
+test('previous dispatch failure and exit cannot authorize a new worker',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  for (const history of [
+    {previousDispatch:deadWorker}, {worker:{previousDispatch:{liveness:'exited',outcome:'failed'}}},
+    {history:[{observation:{status:'exited'},reason:'Worker exited without reporting'}]}
+  ]) {
+    const show = {state:'succeeded',...history}
+    f.mock['worker-show'] = () => show
+    assert.throws(()=>f.run('resume','dev'),/successful|unverifiable/)
+    assert.equal(settlement(show).status,'succeeded')
+    assert.equal(exitConfirmed({},show),false)
+    assert.equal(exitConfirmed({},{state:'failed',...history}),false)
+  }
+  assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+})
+
+for (const operation of ['release','stop']) {
+  test(operation + ' worker failure blocks a stale review pass before transcript access',t => {
+    const f = setup(t)
+    f.dev()
+    const review = f.review()
+    const ids = {dispatchId:review.dispatchId,taskId:review.orcaTaskId}
+    const worker = {...ids,state:'failed'}
+    for (const envelope of [{worker},{result:{worker}},{status:{worker:'failed'}},
+      {reason:unreported},{result:{details:{message:unreported}}}]) {
+      const show = {...deadWorker,...ids,state:'succeeded',[operation]:envelope}
+      f.mock['worker-show'] = () => flag(f.calls.at(-1)!,'--dispatch') === review.dispatchId ? show : idle
+      assert.throws(()=>f.run('finish','dev'),/failed.*stop.*dispatch review/)
+      assert.equal(settlement(show).status,'failed')
+      assert.equal(f.state().tasks[review.id].verdict,undefined)
+      assert.equal(f.state().locks[f.cwd],'dev')
+    }
+    assert.ok(!f.calls.some(c=>c[0]==='worker-read'))
+    assert.equal(settlement({...idle,previousDispatch:{[operation]:{reason:unreported}}}).status,'succeeded')
+  })
+
+  test(operation + ' worker success blocks resume of a failed dispatch',t => {
+    const f = setup(t)
+    const dev = f.dev()
+    const ids = {dispatchId:dev.dispatchId,taskId:dev.orcaTaskId}
+    const worker = {...ids,state:'succeeded'}
+    for (const envelope of [{worker},{result:{worker}},{status:{worker:'succeeded'}}]) {
+      const show = {...deadWorker,...ids,[operation]:envelope}
+      f.mock['worker-show'] = () => show
+      assert.throws(()=>f.run('resume','dev'),/successful|unverifiable/)
+      assert.equal(retryConfirmed(show),false)
+      assert.equal(f.state().locks[f.cwd],'dev')
+    }
+    assert.equal(f.calls.filter(c=>c[0]==='worker-start').length,1)
+    // The operation can succeed even when its worker failed.
+    assert.equal(retryConfirmed({...deadWorker,[operation]:{result:{status:'succeeded',worker:deadWorker}}}),true)
+    assert.equal(retryConfirmed({...deadWorker,previousDispatch:{[operation]:{worker}}}),true)
+    assert.equal(exitConfirmed({},{[operation]:{worker:deadWorker}}),false)
+  })
+}
+
+test('contradictory release evidence cannot prove exit or authorize a retry',() => {
+  const released = {state:'failed',stage:'settled',terminalState:'released'}
+  for (const show of [
+    {...released,released:false},
+    {released:false,result:{...released,released:true}},
+    {...released,worker:{release:{released:false}}},
+    {...released,release:{status:'denied'}},
+    {...released,release:{outcome:{kind:'denied'}}},
+    {...released,worker:{release:{result:{status:{kind:'refused'}}}}},
+    {...released,release:{result:{status:'denied'}}},
+    {...released,worker:{release:{outcome:'refused'}}},
+    {release:{state:'rejected'},result:{...released,release:{state:'released'}}},
+    {...released,release:{denied:true}},
+    {...released,release:{state:'failed'}},
+    {...released,release:{status:'error'}}
+  ]) {
+    assert.equal(retryConfirmed(show),false)
+    assert.equal(exitConfirmed({},show),false)
+    assert.equal(reviewSettled(show),false)
+  }
+  assert.equal(retryConfirmed({...released,released:true}),true)
+  assert.equal(exitConfirmed({release:{status:'denied'}},released),false)
+  assert.equal(retryConfirmed({state:'failed',liveness:'exited',release:{status:'denied'}}),false)
+  assert.equal(retryConfirmed({...released,release:{status:'released',worker:{state:'failed'}}}),true)
+  assert.equal(retryConfirmed({...released,release:{outcome:{kind:'released'},worker:{outcome:{kind:'failed'}}}}),true)
+  assert.equal(exitConfirmed({},{...released,status:'failed',exitCode:1}),true)
+})
+
+for (const refusal of [{released:false},{release:{status:'denied'}},{release:{outcome:{kind:'denied'}}}])
+test('denied release blocks resume and fresh rework and freezes an unverifiable stop ' + JSON.stringify(refusal),t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock['worker-show'] = () => ({state:'failed',stage:'settled',terminalState:'released',...refusal})
+  assert.throws(()=>f.run('resume','dev'),/unverifiable/)
+  assert.throws(()=>f.retry('--fresh'),/unverifiable/)
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  assert.equal(f.state().tasks.dev.operation,undefined)
+  assert.throws(()=>f.run('stop','dev'),/FROZEN/)
+  const {tasks,locks} = f.state()
+  assert.equal(tasks.dev.status,'FROZEN')
+  assert.equal(tasks.dev.dispatchId,dev.dispatchId)
+  assert.equal(locks[f.cwd],'dev')
+})
+
+test('released exited dev resumes with no liveness projection but conflicting signals block retry',t => {
+  const f = setup(t)
+  const original = f.dev()
+  const exited = {state:'exited',terminalState:'released'}
+  assert.equal(exitConfirmed({},exited),true)
+  for (const extra of [{liveness:'live'},{worker:{status:'running'}},{liveness:'unverifiable'}]) {
+    f.mock['worker-show'] = () => ({...exited,...extra})
+    assert.throws(()=>f.run('resume','dev'),/unverifiable/)
+  }
+  f.mock['worker-show'] = () => exited
+  assert.notEqual(f.run('resume','dev').dispatchId,original.dispatchId)
+  assert.deepEqual(f.calls.filter(a=>a[0]==='worker-start').length,2)
+  assert.equal(flag(f.calls.at(-1)!,'--retry-of'),original.dispatchId)
+})
+
+for (const show of [deadWorker,{stage:'settled',terminalState:'released'}]) {
+  test('completed manual pass with an unsuccessful reviewer directs fresh review ' + JSON.stringify(show),t => {
+    const f = setup(t)
+    f.dev()
+    const review = f.review()
+    f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','pass','--summary','old')
+    f.mock['worker-show'] = () => f.calls.at(-1)?.[2] === review.dispatchId ? show : idle
+    const command = 'orca-wf dispatch review --dev-task dev'
+    for (const action of [()=>f.run('accept','dev'),()=>f.step()]) {
+      assert.throws(action,(error:Error) => {
+        assert.doesNotMatch(error.message,/orca-wf stop/)
+        assert.ok(error.message.endsWith(command))
+        return true
+      })
+      assert.equal(f.state().tasks[review.id].status,'completed')
+      assert.equal(f.state().locks[f.cwd],'dev')
+    }
+    const next = f.run(...command.split(' ').slice(1))
+    assert.notEqual(next.dispatchId,review.dispatchId)
+    assert.equal(f.state().tasks.dev.latestReview,next.id)
+    assert.throws(()=>f.run('accept','dev'),/must pass/)
+    assert.equal(f.step().action,'accepted')
+    assert.ok(!f.calls.some(a=>a[0]==='worker-stop'))
+  })
+}
+
+test('manual accept confirms both native workers and disallows bypass',t => {
+  const f = setup(t)
+  const dev = f.dev(), r = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',r.id,'--verdict','pass','--summary','ok')
+  assert.throws(()=>f.run('accept','dev','--manual-override','--reason','offline'),/offline/)
+  let n = 0
+  f.mock['worker-show'] = () => ++n === 1 ? idle : {state:'running'}
+  assert.throws(()=>f.run('accept','dev'),/not settled/)
+  assert.deepEqual(f.calls.slice(-2).map(a=>a[2]),[dev.dispatchId,r.dispatchId])
+  assert.equal(f.state().locks[f.cwd],'dev')
+  f.mock['worker-show'] = () => idle
+  assert.equal(f.run('accept','dev').status,'accepted')
+})
+
+test('duo acceptance still checks a linked team reviewer after switching back to duo',t => {
+  const f = setup(t)
+  f.mode('duo')
+  const dev = f.dev()
+  f.mode('team')
+  const review = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','pass','--summary','ok')
+  f.mode('duo')
+  f.mock['worker-show'] = () => f.calls.at(-1)?.[2] === review.dispatchId ? deadWorker : idle
+  assert.throws(()=>f.run('accept','dev'),/failed.*team mode.*dispatch review --dev-task dev/)
+  assert.deepEqual(f.calls.slice(-2).map(a=>a[2]),[dev.dispatchId,review.dispatchId])
+  assert.equal(f.state().locks[f.cwd],'dev')
+  f.mock['worker-show'] = () => idle
+  assert.equal(f.run('accept','dev').status,'accepted')
+})
+
+test('offline manual override requires an audited reason',t => {
+  const f = setup(t)
+  f.mode('duo')
+  f.dev()
+  f.edit(s=>{s.tasks.dev.orcaTaskId='';s.tasks.dev.dispatchId=''})
+  assert.throws(()=>f.run('accept','dev','--manual-override'),/reason/)
+  assert.equal(f.run('accept','dev','--manual-override','--reason','offline review').status,'accepted')
+  assert.equal(f.state().audit.at(-1)?.reason,'offline review')
+})
+
+test('structured outcome kind vetoes retry of a failed, released worker',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  for (const kind of ['live','running','outcome_unknown']) {
+    const show = {state:'failed',terminalState:'released',worker:{outcome:{kind}}}
+    f.mock['worker-show'] = () => show
+    assert.equal(retryConfirmed(show),false)
+    assert.equal(exitConfirmed({},show),false)
+    assert.throws(()=>f.run('resume','dev'),/live.*unverifiable/)
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+test('resume refuses boolean live evidence for a failed, released worker',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  const released = {state:'failed',terminalState:'released'}
+  for (const show of [{...released,live:true},{result:{...released,worker:{live:true}}}]) {
+    f.mock['worker-show'] = () => show
+    assert.throws(()=>f.run('resume','dev'),/live/)
+    assert.equal(exitConfirmed({},show),false)
+    const {tasks,locks} = f.state()
+    assert.equal(tasks.dev.operation,undefined)
+    assert.equal(tasks.dev.dispatchId,dev.dispatchId)
+    assert.equal(locks[f.cwd],'dev')
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  f.mock['worker-show'] = () => ({...released,live:false})
+  assert.notEqual(f.run('resume','dev').dispatchId,dev.dispatchId)
+})
+
+test('resume verifies the original workspace after an uncertain current launch and explicit unfreeze',t => {
+  const f = setup(t)
+  const prior = {dispatchId:'candidate',taskId:'native'}
+  f.mock['worker-start'] = () => {throw Object.assign(Error('EPIPE'),prior)}
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(flag(f.calls[0],'--worktree'),'current')
+  assert.throws(()=>f.run('resume','dev'),/FROZEN/)
+  f.run('unfreeze','dev','--reason','worker-list confirmed candidate')
+  assert.equal(f.state().tasks.dev.worktree,'path:' + f.cwd)
+  f.mock['worker-show'] = () => ({...deadWorker,...prior,worktree:{path:f.cwd,id:'tree-A'}})
+  f.mock['worker-start'] = () => ({dispatchId:'retry',taskId:'native',worktreeId:'tree-A'})
+  const resumed = f.run('resume','dev')
+  assert.deepEqual(f.calls[1],['worker-show','--dispatch','candidate'])
+  assert.deepEqual(f.calls[2],['worker-start','--task','native','--retry-of','candidate','--agent',resumed.agent])
+  assert.deepEqual([resumed.dispatchId,resumed.orcaTaskId,resumed.worktree],['retry','native','id:tree-A'])
+  assert.equal(resumed.needsWorktreeConfirmation,undefined)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+for (const legacy of [false,true]) test('recovered current selector needs a verified path before retry, legacy=' + legacy,t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => ({ok:false,code:'EPIPE',dispatchId:'candidate',taskId:'native'})
+  assert.throws(()=>f.dev(),/FROZEN/)
+  if (legacy) f.edit(({tasks:{dev}})=>{
+    dev.worktree = 'current'
+    delete dev.needsWorktreeConfirmation
+  })
+  f.run('unfreeze','dev','--reason','checked worker-list')
+  for (const evidence of [{},{worktreeId:'opaque'},{worktreePath:f.root}]) {
+    f.mock['worker-show'] = () => ({...deadWorker,...evidence})
+    assert.throws(()=>f.run('resume','dev'),/worktree/)
+    assert.equal(f.state().tasks.dev.operation,undefined)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+  assert.equal(f.calls.filter(args=>args[0]==='worker-start').length,1)
+  f.mock['worker-show'] = () => ({...deadWorker,worktreePath:f.cwd})
+  f.mock['worker-start'] = () => ({dispatchId:'retry',taskId:'native',worktreePath:f.cwd})
+  assert.equal(f.run('resume','dev').worktree,'path:' + f.cwd)
+})
+
+test('resume freezes a path-based retry when the opaque worktree ID changes after worker-show',t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => ({dispatchId:'original',taskId:'native',worktreePath:f.cwd})
+  const dev = f.dev()
+  assert.equal(dev.worktree,'path:' + f.cwd)
+  f.mock['worker-show'] = () => ({...deadWorker,worker:{worktree:{path:f.cwd,id:'tree-A'}}})
+  f.mock['worker-start'] = () => ({dispatchId:'misplaced',taskId:'other-task',worktreeId:'tree-B'})
+  assert.throws(()=>f.run('resume','dev'),/FROZEN.*worktree.*misplaced/)
+  const {tasks,locks,audit} = f.state()
+  assert.equal(tasks.dev.status,'FROZEN')
+  assert.equal(locks[f.cwd],'dev')
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId],[dev.dispatchId,dev.orcaTaskId])
+  assert.equal(tasks.dev.previousDispatchIds,undefined)
+  assert.match(audit.at(-1)!.reason,/tree-A.*tree-B/)
+  assert.equal(audit.some(entry=>entry.action==='resume'),false)
+})
+
+test('resume rejects conflicting nested worktree evidence before retry',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  const tree = {id:dev.worktree,path:dev.cwd}
+  for (const conflict of [
+    {worker:{dispatch:{worktreeId:'other'}}},
+    {result:{worker:{dispatch:{worktree:tree,worktreeId:'other'}}}},
+    {result:{projection:{worktree:tree,worktreePath:f.root}}},
+    {worker:{dispatch:{workspace:'another-repo::' + f.root}}}
+  ]) {
+    f.mock['worker-show'] = () => ({...deadWorker,worktree:tree,...conflict})
+    assert.throws(()=>f.run('resume','dev'),/worktree mismatch/)
+    assert.equal(f.state().tasks.dev.status,'active')
+    assert.equal(f.state().tasks.dev.operation,undefined)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  f.mock['worker-show'] = () => ({...deadWorker,worker:{dispatch:{worktree:tree}},previousDispatch:{worktreeId:'old'}})
+  assert.notEqual(f.run('resume','dev').dispatchId,dev.dispatchId)
+})
+
+for (const conflict of ['dispatch','worker','result','id','selector']) test('resume freezes conflicting launch worktree ' + conflict,t => {
+  const f = setup(t)
+  const dev = f.dev()
+  const ids = {dispatchId:'candidate',taskId:'next-task'}
+  const tree = {path:dev.cwd,id:dev.worktree}
+  const other = join(f.root,'other')
+  mkdirSync(other)
+  const replies = {
+    dispatch:{...ids,worktree:tree,dispatch:{worktree:{path:other}}},
+    worker:{...ids,worktree:tree,worker:{dispatch:{workspacePath:other}}},
+    result:{workspacePath:other,result:{...ids,worktree:tree}},
+    id:{...ids,worktree:tree,worker:{worktreeId:'other'}},
+    selector:{...ids,worktree:tree,worktreePath:other}
+  }
+  const reply = replies[conflict as keyof typeof replies]
+  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-start'] = () => reply
+  assert.throws(()=>f.run('resume','dev'),/FROZEN.*candidate/)
+  assert.throws(()=>receipt(reply),/worktree/i)
+  const {tasks,locks} = f.state()
+  assert.equal(tasks.dev.status,'FROZEN')
+  assert.equal(locks[f.cwd],'dev')
+  assert.deepEqual(tasks.dev.previousDispatchIds,[dev.dispatchId])
+  if (conflict !== 'id') assert.deepEqual(f.state().frozen[workspaceKey(other)],['dev'])
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,2)
+})
+
+test('resume reserves once, retries exact native worker and invalidates stale pass',t => {
+  const f = setup(t)
+  const dev = f.dev(), r = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',r.id,'--verdict','pass','--summary','old')
+  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-start'] = () => {
+    assert.throws(()=>f.run('resume','dev'),/busy/)
+    return {dispatchId:'next',taskId:'next-task'}
+  }
+  const updated = f.run('resume','dev')
+  assert.deepEqual(f.calls.at(-1),['worker-start','--task',dev.orcaTaskId,'--retry-of',dev.dispatchId,'--agent',dev.agent])
+  assert.deepEqual([updated.dispatchId,updated.orcaTaskId,updated.reworkUsed],['next','next-task',0])
+  assert.equal(f.state().tasks[r.id].status,'stale')
+  assert.equal(f.state().tasks[r.id].verdict,undefined)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+test('resume never rotates to the RPC request ID on an uncertain retry',t => {
+  const f = setup(t)
+  const prior = f.dev()
+  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-start'] = () => ({id:'rpc-request',ok:false,error:{code:'EPIPE'},result:{taskId:prior.orcaTaskId}})
+  assert.throws(()=>f.run('resume','dev'),/FROZEN.*worker-list/)
+  const {tasks:{dev},locks} = f.state()
+  assert.deepEqual([dev.dispatchId,dev.orcaTaskId],[prior.dispatchId,prior.orcaTaskId])
+  assert.equal(dev.previousDispatchIds,undefined)
+  assert.equal(locks[f.cwd],'dev')
+})
+
+test('resume refuses live, gated, non-dev or unidentifiable workers and freezes transport loss',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  const retry = () => f.run('resume','dev')
+  assert.throws(retry,/live/)
+  f.edit(s=>{s.tasks.dev.pendingGateId='gate'})
+  assert.throws(retry,/gate/)
+  f.edit(s=>{delete s.tasks.dev.pendingGateId;s.tasks.dev.orcaTaskId=''})
+  assert.throws(retry,/orcaTaskId/)
+  f.edit(s=>{s.tasks.dev.orcaTaskId=dev.orcaTaskId;s.tasks.dev.role='research'})
+  assert.throws(retry,/active dev/)
+  f.edit(s=>{s.tasks.dev.role='dev'})
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-start'] = () => {throw Error('socket hang up')}
+  assert.throws(retry,/FROZEN/)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+test('retraction followed by an unrelated fence cannot restore a pass',t => {
+  const f = setup(t)
+  f.dev()
+  f.review()
+  const retracted = fence('pass') + '\nRetracted\n\x60\x60\x60text\nnotes\n\x60\x60\x60'
+  f.mock['worker-read'] = () => ({messages:[{role:'assistant',text:retracted}]})
+  assert.throws(()=>f.run('finish','dev'),/superseded|retracted/i)
+  const report = join(f.root,'report')
+  writeFileSync(report,retracted)
+  assert.throws(()=>f.run('finish','dev','--report-file',report),/superseded|retracted/i)
+  assert.equal(f.state().locks[f.cwd],'dev')
+  writeFileSync(report,retracted + '\n' + fence('fail') + '\n  ')
+  assert.equal(f.run('finish','dev','--report-file',report).verdict,'fail')
+})
+
+for (const field of ['blocks','content']) test('malformed trailing assistant text invalidates a pass in ' + field,t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const pass = {type:'text',text:fence('pass')}
+  for (const tail of [{type:'text'},{type:'text',text:null},{type:'text',text:42},{type:'text',text:{}},null,{},'Retracted']) {
+    f.mock['worker-read'] = () => ({messages:[{role:'assistant',text:pass.text,[field]:[pass,tail]}]})
+    assert.throws(()=>f.run('finish','dev'),/--report-file/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().tasks[review.id].verdict,undefined)
+  }
+  const report = join(f.root,'trusted')
+  writeFileSync(report,fence('pass'))
+  assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
+})
+
+test('tool blocks cannot hide assistant retractions or conflicting text representations',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const prior = {role:'assistant',text:fence('pass')}
+  const tools = [{type:'tool-call'},{type:'tool-result'}]
+  const pass = [{type:'text',text:prior.text}]
+  const retract = [{type:'text',text:'Retracted'}]
+  for (const turn of [
+    {blocks:tools,text:'Retracted'}, {blocks:tools,content:'Retracted'},
+    {content:tools,text:'Retracted'}, {blocks:tools,content:retract},
+    {blocks:pass,text:'Retracted'}, {content:pass,blocks:retract},
+    {text:prior.text,content:'Retracted'}, {blocks:tools,content:[{type:'text',truncated:true}]}
+  ]) {
+    f.mock['worker-read'] = () => ({messages:[prior,{role:'assistant',...turn}]})
+    assert.throws(()=>f.run('finish','dev'),/retracted|--report-file/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().tasks[review.id].verdict,undefined)
+  }
+  const final = {role:'assistant',blocks:tools,text:fence('fail')}
+  assert.equal(extractReviewVerdict([{messages:[prior,final]}]).verdict,'fail')
+  assert.throws(()=>extractReviewVerdict([{messages:[{...prior,blocks:pass},{role:'assistant',blocks:tools}]}]),/superseded.*--report-file/)
+})
+
+for (const type of ['tool-call','tool-result']) test('assistant ' + type + ' text vetoes a prior pass but cannot grant approval',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const prior = {role:'assistant',text:fence('pass')}
+  const tool = {role:'assistant',type}
+  for (const payload of [
+    {text:'Retracted'}, {content:'Retracted'}, {blocks:[{type:'text',text:'Retracted'}]},
+    {content:[{type:'text',text:'Retracted'}]}, {text:fence('fail')}, {text:fence('pass')}
+  ]) {
+    f.mock['worker-read'] = () => ({messages:[prior,{...tool,...payload}]})
+    assert.throws(()=>f.run('finish','dev'),/retracted|--report-file/)
+    assert.equal(f.state().tasks[review.id].verdict,undefined)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+  assert.throws(()=>extractReviewVerdict([{messages:[{...tool,text:prior.text}]}]),/Missing/)
+  assert.throws(()=>extractReviewVerdict([{messages:[{...prior,text:fence('fail')},{...tool,text:'Retracted'}]}]),/retracted/)
+  assert.throws(()=>extractReviewVerdict([{messages:[prior,tool]}]),/superseded.*--report-file/)
+  assert.equal(extractReviewVerdict([{messages:[{...tool,text:'Retracted'},prior]}]).verdict,'pass')
+  const report = join(f.root,'complete')
+  writeFileSync(report,prior.text)
+  assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
+})
+
+for (const verdict of ['pass','fail']) test('tool-only final assistant turn supersedes a paged ' + verdict,t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const prior = {role:'assistant',id:'first',text:fence(verdict)}
+  const request = {role:'user',text:'Please check again'}
+  for (const event of [
+    {type:'tool-call'}, {type:'tool-result'},
+    {blocks:[{type:'tool-call'}]}, {content:[{type:'tool-result',text:fence('pass')}]}
+  ]) {
+    const last = {role:'assistant',id:'second',...event}
+    const pages = [{messages:[prior,request],limited:true,nextCursor:'more'},{messages:[last],limited:false}]
+    f.mock['worker-read'] = () => pages.shift()!
+    assert.throws(()=>f.step('--auto-rework'),/superseded.*--report-file/)
+    assert.equal(pages.length,0)
+    const state = f.state()
+    assert.equal(state.locks[f.cwd],'dev')
+    assert.equal(state.tasks[review.id].verdict,undefined)
+    assert.equal(state.tasks.dev.reworkUsed,0)
+    assert.equal(f.calls.some(args=>args[0] === 'send'),false)
+    const fresh = {role:'assistant',id:'third',text:fence('blocked')}
+    assert.equal(extractReviewVerdict([{messages:[prior,request,last,fresh]}]).verdict,'blocked')
+  }
+  const report = join(f.root,'complete')
+  writeFileSync(report,fence('pass'))
+  assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
+})
+
+test('clipped tool-only assistant turns invalidate an earlier pass',t => {
+  const f = setup(t)
+  f.dev()
+  f.review()
+  for (const turn of [
+    {clipped:true,blocks:[{type:'tool-call'}]},
+    {content:[{type:'tool-result',truncated:true}]},
+    {type:'tool-call',truncated:true},
+    {type:'tool-result',blocks:[{type:'tool-result',clipped:true}]}
+  ]) {
+    f.mock['worker-read'] = () => ({messages:[{role:'assistant',text:fence('pass')},{role:'assistant',...turn}]})
+    assert.throws(()=>f.run('finish','dev'),/--report-file/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+  const report = join(f.root,'complete')
+  writeFileSync(report,fence('pass'))
+  assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
+})
+
+test('structured clipping warnings invalidate a complete-looking pass until a trusted report is supplied',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const messages = [{role:'assistant',text:fence('pass')}]
+  const warnings = [{message:'Oversized transcript text was clipped.'}]
+  for (const page of [
+    {messages,warnings},
+    {warnings,result:{messages,warnings:[]}},
+    {result:{transcript:{messages,warnings:[{details:{code:'TEXT_TRUNCATED'}}]}}},
+    {messages,warnings:[{clipped:true}]},
+    {messages:[{...messages[0],warnings}]}
+  ]) {
+    f.mock['worker-read'] = () => page
+    assert.throws(()=>f.run('finish','dev'),/clipping.*--report-file/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().tasks[review.id].verdict,undefined)
+  }
+  assert.equal(extractReviewVerdict([{messages,warnings:[{message:'Tool unavailable',clipped:false}]}]).verdict,'pass')
+  const report = join(f.root,'complete')
+  writeFileSync(report,fence('pass'))
+  assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
+})
+
+test('padded assistant roles cannot hide a retraction after a pass',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const prior = {role:'assistant',text:fence('pass')}
+  for (const role of ['assistant ','\tassistant','Assistant']) {
+    f.mock['worker-read'] = () => ({messages:[prior,{role,text:'Retracted'}]})
+    assert.throws(()=>f.run('finish','dev'),/--report-file/)
+    assert.equal(f.state().tasks[review.id].verdict,undefined)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  }
+})
+
+test('final assistant turn supersedes older passes and trusted complete files recover clipping',t => {
+  const f = setup(t)
+  f.dev()
+  f.review()
+  const prior = {role:'assistant',text:fence('pass')}
+  f.mock['worker-read'] = () => ({messages:[prior,{role:'assistant',text:'Retracted'}]})
+  assert.throws(()=>f.run('finish','dev'),/superseded/)
+  f.mock['worker-read'] = () => ({messages:[prior,{role:'assistant',text:fence('pass').slice(0,-3)}]})
+  assert.throws(()=>f.run('finish','dev'),/--report-file/)
+  const report = join(f.root,'complete')
+  writeFileSync(report,fence('pass'))
+  assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
+})
+
+for (const send of [
+  {},{status:'refused'},{status:'denied',messageId:'msg'},
+  {ok:true,result:{release:{dispatchId:'ctx_new',taskId:'task_new'}}},
+  {delivery:{stop:{worker:{dispatchId:'ctx_new',taskId:'task_new'}}}},
+  {messageId:'msg',release:{dispatchId:'ctx_new',taskId:'task_new'}},
+  {dispatchId:'ctx_new',result:{stop:{taskId:'task_new'}}},
+  {messageId:'msg',status:'unsent'}, {messageId:'msg',status:'undeliverable'},
+  {messageId:'msg',delivery:{outcome:'undeliverable'}},
+  {sendStatus:'UNSENT',result:{messageId:'msg',sendStatus:'sent'}},
+  {messageId:'msg',deliveryStatus:'unrecognized_future_status'},
+  {messageId:'msg',delivery:{kind:'dropped'}}, {messageId:'msg',delivery:{stage:'dropped'}},
+  ...['delivery','send','message'].flatMap(branch => ['phase','type'].map(field =>
+    ({messageId:'msg',[branch]:{[field]:'refused'}}))),
+  {deliveryPhase:[['dropped']],result:{messageId:'msg',deliveryPhase:'sent'}},
+  {result:{messageId:'msg',send:{type:'follow_up'}}},
+  {messageId:'msg',sendKind:'unrecognized_future_kind'},
+  {deliveryStage:[['dropped']],result:{deliveryStage:'delivered',dispatchId:'next',taskId:'new'}},
+  {dispatchId:'next',taskId:'new',delivery:{state:'dropped'}},
+  {messageId:'msg',delivery:false}, {messageId:'msg',undeliverable:true},
+  {messageId:'msg',result:{projection:{deliveryOutcome:[['unsent']]}}},
+  {messageId:'msg',sendStatus:'denied'},
+  {messageId:'msg',cause:'EPIPE'},
+  {messageId:'m',delivery:{causes:['EPIPE']}},
+  {messageId:'msg',result:{vendor:[[{unexpected:'ECONNRESET'}]]}},
+  {messageId:'msg',summary:'socket hang up'},
+  {dispatchId:'next',taskId:'new',delivery:{trace:['ERR_IPC_CHANNEL_CLOSED']}},
+  {messageId:'msg',delivery:{cause:[['Transport channel closed']]}},
+  {messageId:'msg',outcome:'ECONNRESET'},
+  {messageId:'msg',delivery:{reason:'Transport channel closed'}},
+  {sendStatus:'refused',result:{messageId:'msg',sendStatus:'delivered'}},
+  {result:{messageId:'msg',delivery:{sendOutcome:[['socket hang up']]}}},
+  {messageId:'msg',delivery:{status:'EPIPE',dispatchId:'ctx_new',taskId:'task_new'}},
+  {messageId:'msg',delivery:'refused'},{messageId:'msg',deliveryStatus:'refused'},
+  {messageId:'msg',delivery:'follow_up'},{messageId:'msg',denied:true},
+  {messageId:'msg',followUp:'ctx_new'},
+  {messageId:'msg',followUp:'failed'},
+  {messageId:'msg',followUp:'refused'},
+  {messageId:'msg',delivery:{follow_up:'ctx_new'}},
+  {followUp:'refused',result:{messageId:'msg',dispatchId:'ctx_new',taskId:'task_new'}},
+  {messageId:'msg',follow_up:'ctx_other',dispatchId:'ctx_new',taskId:'task_new'},
+  {messageId:'msg',messageStatus:'follow_up'},
+  {messageId:'msg',message_state:'reopened',taskId:'new'},
+  {messageId:'msg',delivery:{messageOutcome:'started_fresh',dispatchId:'new'}},
+  {messageLifecycle:'follow-up',result:{messageId:'msg',messageLifecycle:'delivered'}},
+  {messageId:'msg',sendLifecycle:[['FOLLOW_UP']]},
+  {messageId:'msg',deliveryLifecycle:'followup'},
+  {messageId:'msg',deliveryStatus:'follow_up',dispatchId:'new'},
+  {result:{messageId:'msg',delivery:{status:'follow_up'}}},
+  {denied:true,result:{messageId:'msg',dispatchId:'new',taskId:'newtask'}},
+  {deliveryState:'DENIED',result:{messageId:'msg'}},
+  {dispatchId:'new',taskId:'task',result:{dispatchId:'different'}}
+]) {
+  test('no budget or review changes without positive send ' + JSON.stringify(send),t => {
+    const f = setup(t)
+    const dev = f.dev()
+    const r = f.review()
+    f.run('review-result','--dev-task','dev','--review-task',r.id,'--verdict','fail','--summary','fix')
+    f.mock.send = () => send
+    assert.throws(()=>f.retry(),/FROZEN/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+    assert.equal(f.state().tasks.dev.orcaTaskId,dev.orcaTaskId)
+    assert.equal(f.state().tasks.dev.reworkUsed,0)
+    assert.equal(f.state().tasks[r.id].status,'completed')
+    assert.equal(f.state().tasks[r.id].verdict,'fail')
+    assert.throws(()=>delivery(send))
+  })
+}
+
+for (const kind of ['task','dispatch','both','nested']) test('echoed send IDs alone cannot prove delivery ' + kind,t => {
+  const f = setup(t)
+  const dev = f.dev()
+  const r = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',r.id,'--verdict','fail','--summary','fix')
+  const echo = {dispatchId:dev.dispatchId,taskId:dev.orcaTaskId}
+  f.mock.send = () => kind === 'task' ? {taskId:dev.orcaTaskId} : kind === 'dispatch' ? {dispatchId:dev.dispatchId} :
+    kind === 'nested' ? {ok:true,result:echo} : echo
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const {tasks,locks} = f.state()
+  assert.equal(tasks.dev.reworkUsed,0)
+  assert.equal(tasks.dev.dispatchId,dev.dispatchId)
+  assert.equal(tasks[r.id].verdict,'fail')
+  assert.equal(locks[f.cwd],'dev')
+})
+
+test('host adapter rejects echoed identifiers without a delivery acknowledgment',t => {
+  const f = setup(t,{status:0,stdout:JSON.stringify({ok:true,result:{dispatchId:'ctx_old',taskId:'task_old'}})})
+  process.env.ORCA_CLI_COMMAND = 'fixture-orca'
+  assert.throws(()=>orca(['send','--to','dispatch:ctx_old'],f.cwd),/positive send delivery/)
+})
+
+for (const key of ['recipient','to','target']) test('send rejects a conflicting dispatch ' + key,t => {
+  const f = setup(t)
+  const dev = f.dev(), review = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','fail','--summary','fix')
+  const result = {messageId:'msg',[key]:'dispatch:ctx_other'}
+  const send = {ok:true,result}
+  f.mock.send = () => send
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const {tasks,locks} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId,tasks.dev.reworkUsed],[dev.dispatchId,dev.orcaTaskId,0])
+  assert.equal(tasks[review.id].verdict,'fail')
+  assert.equal(locks[f.cwd],'dev')
+  const echo = {dispatchId:dev.dispatchId,taskId:dev.orcaTaskId,[key]:'dispatch:' + dev.dispatchId}
+  assert.throws(()=>delivery({...echo,delivery:{message:result}},dev.dispatchId),/recipient/)
+  assert.throws(()=>delivery({...result,result:{...echo,messageId:'msg'}},dev.dispatchId),/recipient/)
+})
+
+test('message ID confirms reuse even when the receipt also echoes the worker',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock.send = () => ({messageId:'msg_ok',dispatchId:dev.dispatchId,taskId:dev.orcaTaskId,
+    recipient:'dispatch:' + dev.dispatchId,to:dev.dispatchId,request:{target:'dispatch:ignored'}})
+  assert.equal(f.retry().reworkUsed,1)
+  assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+})
+
+for (const echo of ['task','dispatch']) test('explicit follow-up cannot echo the prior ' + echo,t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock.send = () => ({messageId:'msg',delivery:'follow_up',
+    taskId:echo === 'task' ? dev.orcaTaskId : 'task_new',dispatchId:echo === 'dispatch' ? dev.dispatchId : 'ctx_new'})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const current = f.state().tasks.dev
+  assert.equal(current.reworkUsed,0)
+  assert.deepEqual([current.dispatchId,current.orcaTaskId],[dev.dispatchId,dev.orcaTaskId])
+})
+
+for (const worker of [
+  {dispatch:{id:'ctx_next',taskId:'task_next'}},
+  {dispatch:{dispatchId:'ctx_next'},task:{id:'task_next'}},
+  {dispatch:{id:'ctx_next',task:{id:'task_next'}}}
+]) test('nested follow-up identity is authoritative with a message receipt ' + JSON.stringify(worker),t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock.send = () => ({result:{messageId:'msg',worker}})
+  f.retry()
+  const current = f.state().tasks.dev
+  assert.deepEqual([current.dispatchId,current.orcaTaskId],['ctx_next','task_next'])
+  assert.deepEqual(current.previousDispatchIds,[dev.dispatchId])
+  f.mock['worker-show'] = () => deadWorker
+  f.run('stop','dev')
+  assert.deepEqual(f.calls.slice(-2).map(a=>a[2]),['ctx_next','ctx_next'])
+})
+
+for (const alias of ['followUp','follow_up']) test('delivery.' + alias + ' identity conflicts freeze before rework commits',t => {
+  const f = setup(t)
+  const dev = f.dev(), review = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','fail','--summary','fix')
+  const nested = {dispatchId:'ctx_nested',taskId:'task_nested'}
+  const result = {messageId:'msg',delivery:{[alias]:nested}}
+  f.mock.send = () => ({result:{...result,dispatchId:'ctx_outer',taskId:'task_outer'}})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const {tasks,locks} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId],[dev.dispatchId,dev.orcaTaskId])
+  assert.equal(tasks.dev.reworkUsed,0)
+  assert.equal(tasks[review.id].status,'completed')
+  assert.equal(tasks[review.id].verdict,'fail')
+  assert.equal(locks[f.cwd],'dev')
+  assert.deepEqual(delivery({result}),{...nested,followUp:true})
+})
+
+for (const field of ['dispatchId','taskId']) test('send rejects conflicting message.' + field + ' before rotating IDs',t => {
+  const f = setup(t)
+  const dev = f.dev(), review = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','fail','--summary','fix')
+  const ids = {dispatchId:'ctx_next',taskId:'task_next'}
+  const message = {id:'msg',...ids}
+  f.mock.send = () => ({...ids,result:{message:{...message,[field]:'other'}}})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const {tasks,locks} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId],[dev.dispatchId,dev.orcaTaskId])
+  assert.equal(tasks.dev.reworkUsed,0)
+  assert.equal(tasks[review.id].verdict,'fail')
+  assert.equal(locks[f.cwd],'dev')
+  assert.deepEqual(delivery({result:{message}}),{...ids,followUp:false})
+})
+
+for (const field of ['dispatchId','taskId']) test('follow-up checks every projected ' + field + ' before rework commits',t => {
+  const f = setup(t)
+  const dev = f.dev(), review = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','fail','--summary','fix')
+  const ids = {dispatchId:'ctx_next',taskId:'task_next'}
+  const send = {...ids,delivery:'follow_up',messageId:'msg'}
+  const projection = {...ids,[field]:'other'}
+  const shared = {id:'other'}
+  for (const nested of [
+    {projection},
+    {[field === 'dispatchId' ? 'projection' : 'task']:shared,observation:shared},
+    {worker:{dispatch:{projection}}},
+    {delivery:{follow_up:{result:{projection}}}},
+    {message:{worker:{projection:{observation:{projection}}}}}
+  ]) assert.throws(()=>delivery({...send,...nested}),/identity mismatch/)
+  assert.deepEqual(delivery({...send,projection:ids,history:[projection],request:projection}),{...ids,followUp:true})
+  f.mock.send = () => ({projection,result:{...send,projection:ids}})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const {tasks,locks} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId],[dev.dispatchId,dev.orcaTaskId])
+  assert.equal(tasks.dev.reworkUsed,0)
+  assert.equal(tasks[review.id].verdict,'fail')
+  assert.equal(locks[f.cwd],'dev')
+})
+
+test('string worker identity cannot silently reuse a different dispatch',t => {
+  const f = setup(t)
+  const dev = f.dev(), review = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','fail','--summary','fix')
+  const send = {messageId:'msg',worker:'ctx_new'}
+  f.mock.send = () => send
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const {tasks,locks} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId,tasks.dev.reworkUsed],[dev.dispatchId,dev.orcaTaskId,0])
+  assert.equal(tasks[review.id].verdict,'fail')
+  assert.equal(locks[f.cwd],'dev')
+  assert.throws(()=>delivery(send,dev.dispatchId),/Ambiguous/)
+  assert.deepEqual(delivery({...send,task:'task_new'},dev.dispatchId),
+    {dispatchId:'ctx_new',taskId:'task_new',followUp:false})
+})
+
+test('string worker conflicts veto launch and follow-up receipts',() => {
+  const ids = {dispatchId:'ctx_new',taskId:'task_new'}
+  const worker = 'ctx_other'
+  assert.throws(()=>receipt({...ids,worker}),/identity mismatch/)
+  assert.throws(()=>delivery({...ids,worker,messageId:'msg',delivery:'follow_up'},'ctx_old'),/identity mismatch/)
+  assert.throws(()=>delivery({...ids,result:{worker}},'ctx_old'),/identity mismatch/)
+  assert.equal(receipt({...ids,worker:ids.dispatchId}).dispatchId,ids.dispatchId)
+})
+
+test('resume rejects a failed projection with a conflicting string worker',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  const show = {...deadWorker,dispatchId:dev.dispatchId,taskId:dev.orcaTaskId}
+  f.mock['worker-show'] = () => ({...show,worker:'ctx_other'})
+  assert.throws(()=>f.run('resume','dev'),/identity mismatch/)
+  assert.equal(f.calls.filter(c=>c[0]==='worker-start').length,1)
+  assert.equal(f.state().locks[f.cwd],'dev')
+  f.mock['worker-show'] = () => ({...show,worker:dev.dispatchId,status:{worker:'failed'}})
+  assert.notEqual(f.run('resume','dev').dispatchId,dev.dispatchId)
+})
+
+test('conflicting nested follow-up identity freezes without spending budget',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock.send = () => ({messageId:'msg',dispatchId:'new',taskId:'task',worker:{dispatch:{id:'other',taskId:'task'}}})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const current = f.state().tasks.dev
+  assert.equal(current.reworkUsed,0)
+  assert.equal(current.dispatchId,dev.dispatchId)
+})
+
+test('every accepted follow-up status alias requires both replacement IDs',() => {
+  const ids = {dispatchId:'next',taskId:'new'}
+  for (const alias of ['followUp','follow_up']) {
+    assert.equal(delivery({messageId:'msg',[alias]:false}).followUp,false)
+    for (const marker of [true,'follow_up','reopened','started_fresh']) {
+      const row = {messageId:'msg',[alias]:marker}
+      assert.throws(()=>delivery(row),/Ambiguous/)
+      assert.deepEqual(delivery({...row,...ids},'prior'),{...ids,followUp:true})
+    }
+  }
+  for (const prefix of ['','message','send','delivery']) {
+    for (const suffix of ['Status','State','Outcome','Lifecycle','Kind','Stage','Phase','Type']) {
+      const row = {messageId:'msg',[prefix + suffix]:'follow_up'}
+      assert.equal(delivery({messageId:'msg',[prefix + suffix]:'delivered'}).followUp,false)
+      assert.throws(()=>delivery({messageId:'msg',[prefix + suffix]:'dropped'}))
+      assert.throws(()=>delivery(row),/Ambiguous/)
+      assert.throws(()=>delivery({...row,...ids},'next'),/Ambiguous/)
+      assert.deepEqual(delivery({...row,...ids},'prior'),{...ids,followUp:true})
+    }
+  }
+})
+
+test('send phase and type validate delivery without treating metadata as an outcome',() => {
+  const ids = {dispatchId:'next',taskId:'new'}
+  for (const branch of ['delivery','send','message']) {
+    for (const field of ['phase','type']) {
+      const row = (value:unknown) => ({messageId:'msg',[branch]:{[field]:value}})
+      for (const value of ['refused','dropped','failed','denied','unknown_future_value',null,false,[],[['DENIED']]]) {
+        assert.throws(()=>delivery(row(value)))
+      }
+      for (const value of ['reuse','reused','message','direct','inline','in_place','sent','delivered','queued','accepted','completed','ok','succeeded']) {
+        assert.equal(delivery(row(value)).followUp,false)
+      }
+      assert.throws(()=>delivery(row('follow_up')),/Ambiguous/)
+      assert.deepEqual(delivery({...row('follow_up'),...ids},'prior'),{...ids,followUp:true})
+    }
+  }
+  const metadata = {type:'text',phase:'draft'}
+  assert.equal(delivery({messageId:'msg',request:metadata}).followUp,false)
+  assert.throws(()=>delivery({messageId:'msg',delivery:metadata,request:metadata}))
+})
+
+for (const action of ['send','fresh','resume','dispatch']) {
+  for (const field of ['dispatchId','taskId'] as const) test(action + ' rejects cross-task ownership of ' + field,t => {
+    const f = setup(t)
+    const dev = f.dev(), review = f.review()
+    f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','fail','--summary','fix')
+    const candidate = {dispatchId:'new-dispatch',taskId:'new-task'}
+    candidate[field] = field === 'dispatchId' ? review.dispatchId : review.orcaTaskId
+    f.mock['worker-show'] = () => deadWorker
+    f.mock['worker-start'] = () => candidate
+    f.mock.send = () => ({result:{delivery:{follow_up:candidate}}})
+    const run = () => action === 'dispatch' ? f.review() : action === 'resume' ? f.run('resume','dev') :
+      action === 'fresh' ? f.retry('--fresh') : f.retry()
+    assert.throws(run,/FROZEN/)
+    const {tasks,audit,locks} = f.state()
+    const frozen = Object.values(tasks).find(task=>task.status === 'FROZEN')!
+    assert.equal(frozen.role,action === 'dispatch' ? 'review' : 'dev')
+    if (action === 'dispatch') assert.deepEqual([frozen.dispatchId,frozen.orcaTaskId],['',''])
+    assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId],[dev.dispatchId,dev.orcaTaskId])
+    assert.equal(tasks.dev.reworkUsed,0)
+    assert.equal(tasks.dev.latestReview,review.id)
+    assert.equal(tasks[review.id].verdict,'fail')
+    assert.equal(locks[f.cwd],'dev')
+    assert.ok(audit.at(-1)!.reason.includes(candidate[field]))
+    assert.ok(!audit.some(entry=>entry.action === 'rotate-worker'))
+  })
+}
+
+for (const field of ['dispatchId','taskId']) test('review cannot claim a retired developer ' + field,t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock.send = () => ({dispatchId:'next',taskId:'next-task',worktree:{id:dev.worktree,path:dev.cwd},
+    previousDispatch:{workspacePath:f.root}})
+  f.retry()
+  f.mock['worker-start'] = () => field === 'dispatchId' ? {dispatchId:dev.dispatchId,taskId:'new-task'} :
+    {dispatchId:'new-dispatch',taskId:dev.orcaTaskId}
+  assert.throws(()=>f.review(),/FROZEN/)
+  const {tasks} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId],['next','next-task'])
+  assert.equal(tasks.dev.latestReview,undefined)
+})
+
+test('resume can retry its own native task with a new dispatch',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-start'] = () => ({dispatchId:'new-dispatch',taskId:dev.orcaTaskId})
+  const updated = f.run('resume','dev')
+  assert.deepEqual([updated.dispatchId,updated.orcaTaskId],['new-dispatch',dev.orcaTaskId])
+})
+
+test('implicit follow-up with only a new dispatch cannot reuse the old native task',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock.send = () => ({dispatchId:'new-dispatch',taskId:dev.orcaTaskId})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const current = f.state().tasks.dev
+  assert.deepEqual([current.dispatchId,current.orcaTaskId,current.reworkUsed],[dev.dispatchId,dev.orcaTaskId,0])
+})
+
+test('delayed recovery cannot adopt a dispatch claimed while the lock was unavailable',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  process.env.ORCA_WF_LOCK_RETRIES = '0'
+  f.mock.send = () => {
+    writeFileSync(f.file + '.lock','busy')
+    return {dispatchId:'claimed',taskId:'candidate'}
+  }
+  assert.throws(()=>f.retry(),/Recovery receipt saved/)
+  f.edit(state=>{state.tasks.other = {...dev,id:'other',role:'review',dispatchId:'claimed',orcaTaskId:'owned'}})
+  rmSync(f.file + '.lock')
+  f.run('status')
+  const {tasks,audit} = f.state()
+  assert.equal(tasks.dev.status,'FROZEN')
+  assert.equal(tasks.dev.dispatchId,dev.dispatchId)
+  assert.equal(tasks.dev.orcaTaskId,dev.orcaTaskId)
+  assert.match(audit.at(-1)!.reason,/other/)
+})
+
+for (const reason of ['EPIPE','conflicting IDs','thrown error']) test('failed send freezes reported follow-up workspace on ' + reason,t => {
+  const send = {stdout:'',status:0}
+  const f = setup(t,send)
+  const dev = f.dev()
+  const other = workspaceKey(join(f.root,'other'))
+  mkdirSync(other)
+  const followUp = {dispatchId:'candidate',taskId:'next',worker:{workspacePath:other}}
+  const result = {delivery:{followUp},previousDispatch:{workspacePath:f.root}}
+  if (reason === 'thrown error') {
+    f.mock.send = () => { throw Object.assign(new Error('EPIPE'),{payload:{result}}) }
+    assert.throws(()=>f.retry(),/FROZEN/)
+  } else {
+    process.env.ORCA_CLI_COMMAND = 'fixture-orca'
+    send.stdout = JSON.stringify({result,...(reason === 'EPIPE' ? {code:'EPIPE'} : {dispatchId:'conflict'})})
+    assert.throws(()=>execute(['rework','dev','--feedback','fix it'],orca),/FROZEN/)
+  }
+  const {tasks,frozen} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId,tasks.dev.reworkUsed],[dev.dispatchId,dev.orcaTaskId,0])
+  assert.deepEqual(frozen[f.cwd],['dev'])
+  assert.deepEqual(frozen[other],['dev'])
+  assert.equal(frozen[workspaceKey(f.root)],undefined)
+  assert.throws(()=>f.run('dispatch','dev','--cwd',other,'--task','second','--goal','other','--writable','src'),/FROZEN/)
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+})
+
+for (const field of ['worktreeId','path','selector','cwd','malformed']) test('follow-up workspace conflict freezes before rotation ' + field,t => {
+  const f = setup(t)
+  const dev = f.dev(), review = f.review()
+  f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','fail','--summary','fix')
+  const other = join(f.root,'other')
+  mkdirSync(other)
+  const conflict = field === 'worktreeId' ? {worktreeId:'foreign'} : field === 'cwd' ? {cwd:other} :
+    field === 'path' ? {workspace:{path:other}} : field === 'selector' ? {worktree:'id:repo::' + other} :
+    {workspacePath:'invalid',worker:{worktreePath:other}}
+  f.mock.send = () => ({worktree:{path:dev.cwd,id:dev.worktree},result:{messageId:'msg',
+    delivery:{followUp:{dispatchId:'candidate',taskId:'next',worker:{projection:conflict}}}}})
+  assert.throws(()=>f.retry(),/FROZEN/)
+  const {tasks,locks,frozen,audit} = f.state()
+  assert.deepEqual([tasks.dev.dispatchId,tasks.dev.orcaTaskId],[dev.dispatchId,dev.orcaTaskId])
+  assert.equal(tasks.dev.reworkUsed,0)
+  assert.equal(tasks[review.id].verdict,'fail')
+  assert.equal(locks[f.cwd],'dev')
+  assert.match(audit.at(-1)!.reason,/candidate/)
+  if (field !== 'worktreeId') assert.deepEqual(frozen[workspaceKey(other)],['dev'])
+})
+
+test('follow-up delivery rotates both IDs and all later operations target it',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.mock.send = () => ({result:{status:'follow_up',dispatchId:'ctx_next',taskId:'task_next'}})
+  f.retry()
+  const current = f.state().tasks.dev
+  assert.deepEqual([current.dispatchId,current.orcaTaskId],['ctx_next','task_next'])
+  assert.deepEqual(current.previousDispatchIds,[dev.dispatchId])
+  assert.ok(f.state().audit.some(a=>a.reason.includes(dev.orcaTaskId)))
+  f.mock['worker-show'] = () => ({state:'running'})
+  assert.equal(f.step().action,'waiting')
+  f.mock['worker-show'] = () => deadWorker
+  f.run('stop','dev')
+  assert.deepEqual(f.calls.slice(-3).map(a=>a[2]),['ctx_next','ctx_next','ctx_next'])
+})
+
+test('abandoned lease can only become frozen and live owners cannot be reconciled',t => {
+  const f = setup(t)
+  const recover = () => f.run('reconcile','dev','--reason','owner gone')
+  f.mock['worker-start'] = () => {
+    const {lease} = f.state().tasks.dev
+    assert.equal(lease?.pid,process.pid)
+    assert.equal(lease?.operation,'worker-start')
+    assert.throws(recover,/still running/)
+    return {taskId:'t',dispatchId:'d'}
+  }
+  f.dev()
+  const pid = spawnSync(process.execPath,['-e','']).pid
+  f.edit(s=>Object.assign(s.tasks.dev,{dispatchId:'',orcaTaskId:'',operation:'worker-start',operationId:'abandoned',
+    lease:{owner:hostname(),pid,taskId:'dev',operation:'worker-start',startedAt:new Date().toISOString()}}))
+  assert.equal(recover().status,'FROZEN')
+  assert.equal(f.state().locks[f.cwd],'dev')
+  f.run('unfreeze','dev','--reason','verified worker-list')
+  assert.deepEqual(f.state().locks,{})
+})
+
+test('invalid options fail before any state write or host call',t => {
+  const f = setup(t)
+  for (const args of [['stop','dev'],['rework','dev'],['dispatch','dev'],['resume','dev'],['advance','dev']]) {
+    assert.throws(()=>f.run(...args,'--dry-run'),/Unsupported option/)
+  }
+  assert.equal(f.calls.length,0)
+  assert.equal(existsSync(f.file),false)
+})
+
+test('stop audits failed native gate cancellation and permits archival',t => {
+  const f = setup(t)
+  f.dev()
+  f.edit(s=>Object.assign(s.tasks.dev,{pendingGateId:'gate',gateId:'native'}))
+  f.mock['worker-show'] = () => deadWorker
+  f.mock['gate-resolve'] = () => {throw Error('offline')}
+  const result = f.run('stop','dev')
+  assert.equal(result.pendingGateId,undefined)
+  assert.equal(result.gateId,undefined)
+  assert.match(f.state().audit.at(-1)?.orcaGateError ?? '',/offline/)
+  assert.deepEqual(f.run('prune','--all').prunedTaskIds,['dev'])
+})
+
+test('fresh probe timeout clears reservation before mutation',t => {
+  const f = setup(t)
+  f.dev()
+  f.mock['worker-show'] = () => {throw Error('ETIMEDOUT')}
+  assert.throws(()=>f.retry('--fresh'),/ETIMEDOUT/)
+  assert.equal(f.state().tasks.dev.status,'active')
+  assert.equal(f.state().tasks.dev.operation,undefined)
+  assert.deepEqual(f.state().frozen,{})
+})
+
+test('advance isolates reviewer model and effort from rework overrides',t => {
+  const f = setup(t)
+  f.dev()
+  f.write()
+  f.step('--model','dev-model','--effort','medium','--review-model','review-model','--review-effort','high')
+  const args = f.calls.at(-1)!
+  assert.equal(flag(args,'--model'),'review-model')
+  assert.equal(flag(args,'--effort'),'high')
 })

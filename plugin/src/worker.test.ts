@@ -2168,6 +2168,22 @@ test('failed preview invalidates stale drift, retried preview and single-shot ap
   })
 })
 
+test('sync confirmation refuses a changed leader model or effort without changing agents', async () => {
+  const expected = { ...leadChange, model:'first', effort:'high' }
+  let current = expected, writes = 0
+  await fixture(async worker => {
+    await worker.request('triad.action.run',syncPreview)
+    for (const change of [{model:'other'},{effort:'low'}]) {
+      current = {...expected,...change}
+      await assert.rejects(worker.request('triad.action.run',{...syncApply,expectedChanges:[expected]}),/预览已过期/)
+    }
+    assert.equal(writes,0)
+  }, {}, undefined, async request => {
+    if (request.action === 'sync-orca' && request.apply) writes++
+    return syncReport([current])
+  })
+})
+
 test('global leader save erases preview and stale confirmation publishes new drift without writes', async () => {
   const calls: ActionRequest[] = []
   const after = syncReport([{ ...leadChange, desired: 'dsh' }, scholarChange])

@@ -39,11 +39,11 @@ function setBotAgent(runCli: typeof orcaCli, bot: Bot, desired: string, selectio
   if (listedAgent(rows,bot,failure) !== desired) throw failure
 }
 
-type SyncOptions = { bot?: Bot; apply?: boolean; expectedCurrent?: string; expectedDesired?: string }
+type SyncOptions = { bot?: Bot; apply?: boolean; expectedCurrent?: string; expectedDesired?: string; expectedModel?: string; expectedEffort?: string }
 
-export function syncOrca(config: RuntimeConfig, options: SyncOptions, runCli = orcaCli) {
+export function syncOrca(config: RuntimeConfig, options: SyncOptions, runCli = orcaCli, reload = () => config) {
   const {expectedCurrent,expectedDesired} = options
-  const guarded = expectedCurrent !== undefined || expectedDesired !== undefined
+  const guarded = options.expectedModel !== undefined || options.expectedEffort !== undefined || expectedCurrent !== undefined || expectedDesired !== undefined
   if (guarded && (!options.apply || !options.bot || !exactToken(expectedCurrent) || !exactToken(expectedDesired))) {
     throw new Error('Expected both agent IDs for a guarded single-bot apply')
   }
@@ -53,6 +53,7 @@ export function syncOrca(config: RuntimeConfig, options: SyncOptions, runCli = o
   const checkedAgents = guarded ? installedAgents() : undefined
   const live = hostRows(runCli(['bot','list']), 'bots',targets)
   const installed = checkedAgents ?? installedAgents()
+  if (guarded) config = reload()
   const selections = new Map<Bot, RoleModelSelection>()
   const bots = targets.map(bot => {
     const { profile, source } = resolveRuntimeCollaboration(config, {
@@ -62,12 +63,13 @@ export function syncOrca(config: RuntimeConfig, options: SyncOptions, runCli = o
     const desired = desiredLeader(profile)
     const current = listedAgent(live,bot)
     const status = !desired ? 'skipped' : !current ? 'missing' : current === desired ? 'in_sync' : 'drift'
-    return { bot, source, current, desired, status, applied: false }
+    return { bot, source, current, desired, status, applied: false, ...selections.get(bot) }
   })
   if (guarded) {
     const row = bots[0]
-    if (row.status !== 'drift' || row.current !== expectedCurrent || row.desired !== expectedDesired) {
-      throw new Error('Stale sync-orca preview for ' + row.bot + '. Check the current and desired agents again before applying.')
+    if (row.status !== 'drift' || row.current !== expectedCurrent || row.desired !== expectedDesired ||
+        row.model !== options.expectedModel || row.effort !== options.expectedEffort) {
+      throw new Error('Stale sync-orca preview for ' + row.bot + '. Check the agent, model and effort again before applying.')
     }
   }
   const changes = bots.filter(bot => bot.status === 'drift')

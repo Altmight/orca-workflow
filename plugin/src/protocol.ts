@@ -47,12 +47,12 @@ type Comparison = {
   desired: string | null
   status: 'in_sync' | 'drift' | 'missing' | 'skipped' | 'synced'
 }
-export type SyncOrcaExpectedChange = { bot: Bot; current: string; desired: CollaboratorId }
+export type SyncOrcaExpectedChange = { bot: Bot; current: string; desired: CollaboratorId; model?: string; effort?: string }
 export type SyncOrcaChanges = [SyncOrcaExpectedChange, ...SyncOrcaExpectedChange[]]
 export type SyncOrcaPreview = {
   text?: string
   dryRun: boolean
-  bots: (Comparison & { bot: Bot; applied: boolean })[]
+  bots: (Comparison & { bot: Bot; applied: boolean; model?: string; effort?: string })[]
   globalDefaultAgent: Comparison & { writable: false }
 }
 export type ActionRequest =

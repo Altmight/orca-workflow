@@ -69,6 +69,12 @@ test('blind code reads respect line limits, ranges, extension and existence', t 
   assert.match(read().reason,/tokless skeleton.*tokless slice/)
   assert.deepEqual(read({StartLine:2}),{})
   assert.deepEqual(read({EndLine:3}),{})
+  for (const opts of [{StartLine:1},{StartLine:1,EndLine:201},{EndLine:99999},{StartLine:5,EndLine:206}]) {
+    assert.equal(read(opts).decision,'force_ask')
+  }
+  assert.deepEqual(read({StartLine:2,EndLine:201}),{})
+  writeFileSync(Path,'a\n'.repeat(202))
+  assert.equal(read({StartLine:2}).decision,'force_ask')
   writeFileSync(Path+'.md','a\n'.repeat(201))
   assert.deepEqual(read({Path:Path+'.md'}),{})
 })

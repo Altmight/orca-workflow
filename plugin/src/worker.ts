@@ -617,7 +617,8 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
         })
         const row = result.bots.find(b => b.bot === change.bot)
         if (!row || !row.applied || row.status !== 'synced' ||
-            row.current !== change.current || row.desired !== change.desired) {
+            row.current !== change.current || row.desired !== change.desired ||
+            row.model !== change.model || row.effort !== change.effort) {
           throw new Error('机器人同步结果与确认内容不符，请重新检查同步状态。')
         }
         merged[merged.findIndex(b => b.bot === change.bot)] = row

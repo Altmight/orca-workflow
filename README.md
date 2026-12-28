@@ -174,10 +174,46 @@ returns to the owner or authorizes a new revision with
 attempts Orca `gate-resolve` and reports any sync
 failure while keeping the local approval.
 
+Team requires an assigned reviewer at launch. `advance`, `finish` and
+`accept` require explicit worker success for acceptance, including after a
+manual pass. Switching back to Duo keeps a linked review in force.
+Each transcript page is checked for conflicting worker IDs and failure
+signals before the CLI records a verdict.
+A complete verdict must come from the final assistant turn, including
+text alongside tool events. A later retraction on a tool event invalidates
+an earlier pass. Conflicting text or a clipping warning invalidates the
+verdict even when its fence looks complete.
+Recover clipped output or failed transcript reads with a trusted `--report-file`. On `advance`,
+`--review-model` and `--review-effort` select the reviewer independently
+of rework settings. Unsupported options fail before dispatch or state changes.
+
+Run `orca-wf resume <dev-id>` to retry a confirmed dead developer using
+the original Orca Task and worktree. Success on that Task blocks retry
+even if the dispatch failed. A running terminal blocks retry and unlock
+even when Orca also reports it as released. For a failed reviewer, stop
+the review if it is still active locally, then dispatch a fresh review.
+If `review-result` already marked it completed,
+go straight to `orca-wf dispatch review --dev-task <dev-id>` in team mode.
+A lost launch receipt, a timeout, a failed launch stage or worker outcome
+(even with both IDs), or conflicting worktree paths freeze ownership
+until reconciliation. Only worker identifiers count toward a launch receipt.
+The outer JSON-RPC request ID cannot fill a missing dispatch ID.
+The CLI also freezes ownership on transport loss reported inside a
+validation error's nested `errors` array. A rejected send that names a
+different worker also freezes the task before any fresh launch.
+A follow-up receipt needs both a new task ID and
+a new dispatch ID. The CLI checks both IDs against other tasks and
+checks reported worktree details against the developer's workspace.
+The CLI freezes the task and preserves its retry budget and review if
+IDs are missing or conflict, a worktree differs, delivery fails or its
+status is unknown, or the connection drops. For a CLI crash with
+a pending reservation, use `orca-wf reconcile <id> --reason <reason>` to
+freeze it before [manual reconciliation](cli/README.md#recover-a-worker-or-reservation).
+
 Use `orca-wf stop <id>` to cancel. Unverifiable exit freezes the workspace.
 Check `orca orchestration worker-list` and worker-show before using
 `orca-wf unfreeze <id> --reason <reason>`. That resumes tracking and keeps
-the lease. Once work is settled, run
+the lease for identified workers. An untracked launch without a dispatch ID is retired. Once work is settled, run
 `orca-wf checkpoint --cwd "$PWD" --summary "…" --next "…"`.
 On resume verify HEAD, worktree status, worker exit and scope again.
 
@@ -252,7 +288,11 @@ template and bot instructions under `ORCA_WF_HOME/before-bootstrap`.
 Cutover includes those originals in the snapshot. Rollback replaces managed
 directories in full, restores pre-existing files and removes targets that
 were originally absent. Save later edits separately before applying.
-Only a tool added during migration is detached. Bot records, MEMORY.md and
+Cutover records the phase, owner, endpoint and available tool ID in the
+sealed manifest. If verification fails it rechecks ownership and compensates
+a verified addition. An unresolved attachment blocks retries until reconciled.
+Rollback refuses to remove a same-name replacement with a different endpoint
+or recorded ID. Only a tool added during migration is detached. Bot records, MEMORY.md and
 the Orca plugin installation remain. Reload clients and run doctor again.
 
 ## Paths and testing

@@ -64,13 +64,38 @@ function patchProvider(path: string) {
   return routes.get('acp') || routes.get('agent-default-model')
 }
 
-// Match only YAML mapping keys. No values enter the parsed data or diagnostics.
+// Check only whether the reference is populated. Keep credential bytes out of
+// decoded strings, returned data and diagnostics.
+function populatedRef(row: Buffer) {
+  const space = (byte: number) => byte === 32 || byte === 9 || byte === 13
+  let start = 0, end = row.length
+  while (start < end && space(row[start])) start++
+  const quote = row[start] === 34 || row[start] === 39 ? row[start] : undefined
+  if (quote) {
+    const close = row.indexOf(quote,start + 1)
+    if (close < 0) return false
+    let tail = close + 1
+    while (tail < end && space(row[tail])) tail++
+    if (tail < end && row[tail] !== 35) return false
+    end = close
+    start++
+    while (start < end && space(row[start])) start++
+  } else {
+    for (let i = start; i < end; i++) {
+      if (row[i] === 35 && (i === start || space(row[i-1]))) { end = i; break }
+    }
+  }
+  while (end > start && space(row[end-1])) end--
+  const ref = row.subarray(start,end)
+  return ref.length > 0 && !['~','null','Null','NULL','{}','[]','|','>'].some(token => ref.equals(Buffer.from(token)))
+}
+
 function hasKey(path: string, group: string, key: string) {
   if (!existsSync(path)) return false
   const bytes = readFileSync(path)
   let section = ''
   let depth: number | undefined
-  // Decode only the key prefix, skipping the rest of each line as bytes.
+  // Decode only the key prefix.
   for (let start = 0; start < bytes.length;) {
     const newline = bytes.indexOf(10,start)
     const end = newline < 0 ? bytes.length : newline
@@ -85,7 +110,9 @@ function hasKey(path: string, group: string, key: string) {
       depth = undefined
     } else if (section === group) {
       depth ??= match[1].length
-      if (depth === match[1].length && match[2] === key) return true
+      if (depth === match[1].length && match[2] === key) {
+        return group !== 'refs' || populatedRef(row.subarray(colon+1))
+      }
     }
   }
   return false
@@ -106,7 +133,7 @@ export function checkDshPreflight(env = process.env, requestedModel?: string): C
     patchProvider(join(home,'profiles','acp','cordis.patch.yml')) || 'deepseek-official'
   const credentials = join(home,'.credentials.yaml')
   let missing
-  if (provider === 'deepseek-official' && !Object.hasOwn(env,'DEEPSEEK_API_KEY') &&
+  if (provider === 'deepseek-official' && !env.DEEPSEEK_API_KEY?.trim() &&
       !hasKey(credentials,'refs','DEEPSEEK_API_KEY')) missing = 'DEEPSEEK_API_KEY (environment or refs)'
   if (provider === 'deepseek-account' && !hasKey(credentials,'records','deepseek-account-platform/default')) {
     missing = 'deepseek-account-platform/default (records)'

@@ -1,13 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { constants } from 'node:os'
-import { getSystemErrorMap } from 'node:util'
 import { preflight } from './dispatch.mjs'
-import { launchModel, ModelLookupError } from './models.mjs'
-import { checked, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isUncertainSendText, orca, orcaCli, requireRelease,
-  reviewSettled, scanOrcaValues, selectorPath, showWorker, startWorker, UNRESUMABLE_MESSAGE,
-  UncertainStart,              } from './orca-adapter.mjs'
-import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, reserve, task, transaction,                       } from './state.mjs'
+import { launchModel } from './models.mjs'
+import { checkWorkerWorktree, delivery, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isSystemErrorCode, isUncertainSendText, orca, orcaCli, requireRelease,
+  reviewSettled, scanOrcaValues, selectorPath, sendRecoveryPaths, showWorker, startWorker, UNRESUMABLE_MESSAGE,
+  UncertainStart, workerWorktree,              } from './orca-adapter.mjs'
+import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, reserve, rotateWorker, task, transaction,                       } from './state.mjs'
 import { changedPathsSinceDev, directory } from './workspace.mjs'
 import { excerpt } from './verification.mjs'
 
@@ -43,7 +41,7 @@ const gateOutcomes = new Set([
 const gateCodes = new Set(['ok','resolved','success','succeeded','0','200'])
 const rpcUuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 
-function confirmResolution(report                     , id        ) {
+export function confirmResolution(report                     , id        ) {
   if (!plainObject(report)) throw new Error('Invalid gate-resolve response')
   // checked() also serves worker reads where failure codes can describe the worker.
   // Enforce gate-specific semantics here. scanOrcaValues follows the merged
@@ -181,41 +179,6 @@ const HAZARDS = new Set([
   'working','starting','ready','retained','reclaimable','rejected','undelivered','eai'
 ])
 
-// A remote worker can report codes absent from the coordinator's OS and libuv tables.
-const ERROR_CODES = new Set([
-  // POSIX and Linux (including architecture-specific aliases)
-  'e2big','eacces','eaddrinuse','eaddrnotavail','eadv','eafnosupport','eagain','ealready','ebade','ebadf',
-  'ebadfd','ebadmsg','ebadr','ebadrqc','ebadslt','ebfont','ebusy','ecanceled','echild','echrng','ecomm',
-  'econnaborted','econnrefused','econnreset','edeadlk','edeadlock','edestaddrreq','edom','edotdot','edquot',
-  'eexist','efault','efbig','efsbadcrc','efscorrupted','eftype','ehostdown','ehostunreach','ehwpoison','eidrm',
-  'eilseq','einit','einprogress','eintr','einval','eio','eisconn','eisdir','eisnam','ekeyexpired',
-  'ekeyrejected','ekeyrevoked','el2hlt','el2nsync','el3hlt','el3rst','elibacc','elibbad','elibexec','elibmax',
-  'elibscn','elnrng','eloop','emediumtype','emfile','emlink','emsgsize','emultihop','enametoolong','enavail',
-  'enetdown','enetreset','enetunreach','enfile','enoano','enobufs','enocsi','enodata','enodev','enoent',
-  'enoexec','enokey','enolck','enolink','enomedium','enomem','enomsg','enonet','enopkg','enoprotoopt','enospc',
-  'enosr','enostr','enosys','enotblk','enotconn','enotdir','enotempty','enotnam','enotrecoverable','enotsock',
-  'enotsup','enotty','enotuniq','enxio','eopnotsupp','eoverflow','eownerdead','eperm','epfnosupport','epipe',
-  'eproto','eprotonosupport','eprototype','erange','erefused','eremchg','eremdev','eremote','eremoteio',
-  'erestart','erfkill','erofs','erremote','eshutdown','esocktnosupport','espipe','esrch','esrmnt','estale',
-  'estrpipe','etime','etimedout','etoomanyrefs','etxtbsy','euclean','eunatch','eusers','ewouldblock','exdev',
-  'exfull',
-  // Darwin and BSD
-  'easync','eauth','ebadarch','ebadexec','ebadmacho','ebadrpc','ecapmode','ecvcerorr','ecvperorr','edataless',
-  'edeverr','edirioctl','edoofus','edupfd','efailedinsmr','eintegrity','eipsec','ejustreturn','ekeeplooking',
-  'emountexit','emovefd','eneedauth','enoattr','enoioctl','enopolicy','enotcapable','epassthrough','eproclim',
-  'eprocunavail','eprogmismatch','eprogunavail','epwroff','eqcongested','eqfull','eqsuspended','erecycle',
-  'eredriveopen','erelookup','erpcmismatch','eshlibvers',
-  // Node, libuv and DNS resolvers
-  'eaddrgetnetworkparams','eai_addrfamily','eai_again','eai_alldone','eai_badflags','eai_badhints',
-  'eai_canceled','eai_fail','eai_family','eai_idn_encode','eai_inprogress','eai_intr','eai_memory',
-  'eai_nodata','eai_noname','eai_notcanceled','eai_overflow','eai_protocol','eai_service','eai_socktype',
-  'eai_system','ebadfamily','ebadflags','ebadhints','ebadname','ebadquery','ebadresp','ebadstr','ecancelled',
-  'echarset','edestruction','efile','eformerr','eloadiphlpapi','enoname','enoserver','enotfound','enotimp',
-  'enotinitialized','eof','eservfail','eservice','esockettimedout','etimeout',
-  ...Object.keys(constants.errno).map(name => name.toLowerCase()),
-  ...Array.from(getSystemErrorMap().values(),([name]) => name.toLowerCase())
-])
-
 function plainObject(value         )                                  {
   if (!value || typeof value !== 'object') return false
   const prototype = Object.getPrototypeOf(value)
@@ -224,7 +187,7 @@ function plainObject(value         )                                  {
 
 function hazardousToken(token        ) {
   const lower = token.toLowerCase()
-  return HAZARDS.has(lower) || ERROR_CODES.has(lower) || /^err_[a-z0-9_]+$/i.test(token) || /^E[A-Z]{2,}$/.test(token)
+  return HAZARDS.has(lower) || isSystemErrorCode(token) || /^E[A-Z]{2,}$/.test(token)
 }
 
 function hazardous(value        ) {
@@ -251,7 +214,11 @@ function validArgument(value         ) {
     (/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(value) && !hazardous(value)))
 }
 
-function validArgv(args         ) {
+function matchesDispatch(value         , dev      ) {
+  return typeof value === 'string' && value.replace(/^dispatch:/i,'') === dev.dispatchId
+}
+
+function validArgv(args         , dev      ) {
   if (!Array.isArray(args) || !args.length || args.length > 10000) return false
   // Orca may echo just the options. Only a subcommand can use the literal "send".
   let i = 0
@@ -264,9 +231,10 @@ function validArgv(args         ) {
     if (typeof flag !== 'string' || flag.length > 128) return false
     if (flag === '--json' || flag === '--full') continue
     const eq = flag.indexOf('=')
-    if (eq >= 0) {
-      if (!INLINE_FLAGS.has(flag.slice(0,eq)) || !validArgument(flag.slice(eq+1))) return false
-    } else if (!VALUE_FLAGS.has(flag) || !validArgument(args[i++])) return false
+    const key = eq >= 0 ? flag.slice(0,eq) : flag
+    const value = eq >= 0 ? flag.slice(eq+1) : args[i++]
+    if (!(eq >= 0 ? INLINE_FLAGS : VALUE_FLAGS).has(key) || !validArgument(value)) return false
+    if (key === '--to' && !matchesDispatch(value,dev)) return false
   }
   return true
 }
@@ -281,7 +249,7 @@ function validTimestamp(value         ) {
   catch { return false }
 }
 
-function unresumable(error         ) {
+function unresumable(error         , dev      ) {
   const failure = error instanceof Error ? error                                   : undefined
   const envelope = getOuterEnvelope(failure)
   let rejected = false
@@ -289,6 +257,8 @@ function unresumable(error         ) {
   function rejectionText(value        ) {
     const match = UNRESUMABLE_MESSAGE.exec(value.trim())
     if (!match || (match[1] && !cleanIdentifier(match[1]))) return false
+    if (match[1] && (/^dispatch:/i.test(match[1]) || /^(?:unknown[ _-]dispatch|dispatch[ _-])/i.test(match[0])) &&
+        !matchesDispatch(match[1],dev)) return false
     rejected = true
     return true
   }
@@ -306,6 +276,10 @@ function unresumable(error         ) {
     // Injected adapters may throw a plain Error without a subprocess envelope.
     if (owner === failure && key === 'name') return value === 'Error'
     if (key === 'ok') return value === false
+    // A rejection may echo the target. Different IDs could be a follow-up receipt.
+    if (key === 'dispatchId' && value !== dev.dispatchId) return false
+    if (key === 'taskId' && value !== dev.orcaTaskId) return false
+    if (['recipient','target','to'].includes(key) && !matchesDispatch(value,dev)) return false
     if (ID_FIELDS.has(key)) return cleanIdentifier(value)
     if (key === 'timestamp' || key === 'at') return validTimestamp(value)
     if (key === 'version') return typeof value === 'number' ? Number.isInteger(value) && value > 0 :
@@ -316,7 +290,7 @@ function unresumable(error         ) {
       COMMANDS.has(value.replace(/\.(exe|cmd)$/i,suffix => suffix.toLowerCase()))
     if (key === 'argv') {
       // Validate the whole vector before scanOrcaValues flattens its elements.
-      return Array.isArray(owner) ? typeof value === 'string' : validArgv(value)
+      return Array.isArray(owner) ? typeof value === 'string' : validArgv(value,dev)
     }
     if (key === '_meta') return plainObject(value) && Object.getOwnPropertyNames(value).every(k => META_FIELDS.has(k))
     if (key === 'warnings') return Array.isArray(value) && value.length === 0
@@ -372,24 +346,33 @@ export function rework(dev      , advice              , o         , call        
   const body = ['Inspect existing incremental changes. Fix all listed issues strictly within writable paths and rerun checks.',
     JSON.stringify(advice),fullFeedback && fullFeedback.length > 800 ? fullFeedback : '',
     o.criteria && 'Criteria: ' + o.criteria].filter(Boolean).join('\n')
-  let uncertain = false
+  let mutation = false
   let launchAttempted = false
+  let response
   let started
   try {
     if (!freshReason) {
-      uncertain = true
-      let response
+      mutation = true
       try {
         response = call(['send','--to','dispatch:' + dev.dispatchId,'--type','handoff','--subject',subject,'--body',body],dev.cwd)
       } catch (error) {
-        if (!unresumable(error)) throw error
+        if (!unresumable(error,dev)) throw error
         freshReason = 'session_unresumable'
       }
       // Injected adapters may return an explicit rejection. Validation of a
       // resolved send must never turn an uncertain outcome into a fresh start.
-      if (response?.ok === false && unresumable(response)) freshReason = 'session_unresumable'
-      if (!freshReason) checked(response,'send')
-      else uncertain = false
+      if (response?.ok === false && unresumable(response,dev)) freshReason = 'session_unresumable'
+      if (!freshReason) {
+        const tree = workerWorktree(response ?? {},true)
+        const sent = delivery(response,dev.dispatchId)
+        checkWorkerWorktree(tree,dev,'Send ' + JSON.stringify(sent))
+        const changedDispatch = sent.dispatchId && sent.dispatchId !== dev.dispatchId
+        const changedTask = sent.taskId && sent.taskId !== dev.orcaTaskId
+        if (sent.followUp || changedDispatch || changedTask) {
+          if (!changedDispatch || !changedTask) throw new Error('Ambiguous follow-up dispatch')
+          started = {dispatchId:sent.dispatchId,taskId:sent.taskId,path:undefined,worktreeId:undefined}
+        }
+      } else mutation = false
     }
     if (freshReason) {
       model = launchModel(freshAgent,model,effort,hostCall,dev.cwd)
@@ -398,7 +381,8 @@ export function rework(dev      , advice              , o         , call        
         const show = showWorker(call,dev)
         if (!reviewSettled(show)) throw new Error('Prior worker is still active or unverifiable: ' + dev.dispatchId)
         if (!exitConfirmed(show,show)) {
-          const released = requireRelease(call(['worker-release','--dispatch',dev.dispatchId],dev.cwd))
+          mutation = true
+          const released = requireRelease(call(['worker-release','--dispatch',dev.dispatchId],dev.cwd),dev)
           const after = showWorker(call,dev)
           if (!exitConfirmed(released,after) || !reviewSettled(after)) {
             throw new Error('Prior worker release not confirmed: ' + dev.dispatchId)
@@ -418,7 +402,7 @@ export function rework(dev      , advice              , o         , call        
       })
       launchAttempted = true
       started = startWorker(call,args,dev.cwd)
-      uncertain = true
+      mutation = true
       const path = started.path ?? selectorPath(started.worktreeId ?? '')
       if ((path && directory(path) !== dev.cwd) || started.dispatchId === dev.dispatchId ||
           (started.worktreeId && dev.worktree.startsWith('id:') && 'id:' + started.worktreeId !== dev.worktree)) {
@@ -433,9 +417,7 @@ export function rework(dev      , advice              , o         , call        
       noReview(state,t)
       const at = new Date().toISOString()
       if (started) {
-        if (t.dispatchId) (t.previousDispatchIds ??= []).push(t.dispatchId)
-        t.dispatchId = started.dispatchId
-        t.orcaTaskId = started.taskId
+        rotateWorker(state,t,started.dispatchId,started.taskId)
         Object.assign(t,{agent:freshAgent,model,effort})
       }
       clearReservation(t)
@@ -445,21 +427,16 @@ export function rework(dev      , advice              , o         , call        
       t.lastReworkPacket = advice
       t.reworkHistory = [...(t.reworkHistory ?? []),{at,rev:advice.rev,attempt:t.reworkUsed,mode:reworkMode,
         dispatchId:t.dispatchId,source:advice.source,summary:advice.summary.slice(0,200)}].slice(-10)
-      for (const r of Object.values(state.tasks)) {
-        if (r.role === 'review' && r.parent === id && r.status === 'completed') {
-          r.status = 'stale'
-          delete r.verdict
-        }
-      }
+      invalidateReviews(state,t)
       state.audit.push({at,task:id,action:advice.source === 'review' ? 'finish-rework' : 'rework',
         reason:subject + ' ' + (freshReason ?? reworkMode)})
       return t
     })
     return {...current,reworkMode,freshReason,reworkRemaining:current.maxRework - current.reworkUsed}
   } catch (error) {
-    const frozen = uncertain || error instanceof UncertainStart ||
-      (!(error instanceof ModelLookupError) && /outcome_unknown|time[ _-]?out|timed out|invalid orca response/i.test(String(error)))
+    const frozen = mutation || error instanceof UncertainStart
     const launch = started ?? (launchAttempted && error instanceof UncertainStart ? error : undefined)
-    failReservation(reserved,error,frozen,launch)
+    const recovery = launch ?? (freshReason ? undefined : {paths:sendRecoveryPaths(response,error)})
+    failReservation(reserved,error,frozen,recovery)
   }
 }

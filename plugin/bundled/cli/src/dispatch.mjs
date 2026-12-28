@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.mjs'
 import { reviewHeader,                    } from '../../plugin/src/policy.mjs'
-import { collaborators,                            } from '../../plugin/src/collaboration.mjs'
+import { collaborators, missingTeamReviewer,                            } from '../../plugin/src/collaboration.mjs'
 
 import { launchModel } from './models.mjs'
 import { resolveRecipe } from './recipes.mjs'
@@ -11,7 +11,7 @@ import {               AmbiguousRepo, currentWorktree, orca, orcaCli, resolveOrc
 import { reviewContract } from './finish.mjs'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.mjs'
 import { prepareVerification } from './verification.mjs'
-import { activeDev, assertUnchanged, checkFrozen, failReservation, isFrozen, reserve, task, transaction,                       } from './state.mjs'
+import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, task, transaction,                       } from './state.mjs'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.mjs'
 
 function resolveDeps(state       , id        , refs          ) {
@@ -106,6 +106,9 @@ export function dispatch(input                          , config               ,
   const writable = input.writable.length ? input.writable : recipe?.writable ?? []
   const { mode, profile: collaboration } = collaborationFor(workspace)
   if (mode === 'off' || (review && mode !== 'team')) throw new Error('Mode ' + mode + ' does not permit ' + role)
+  if (dev && collaboration.roles.dev !== 'none' && missingTeamReviewer(collaboration,mode)) {
+    throw new Error('Team mode requires an independent reviewer. Assign the disabled review role in Triad Collaboration.')
+  }
   if (dev && (!writable.length || writable.some(x => !x.trim()))) throw new Error('Missing --writable paths')
   const assignment = sub ? 'research' : role
   const agent = collaboration.roles[assignment]
@@ -268,6 +271,7 @@ export function dispatch(input                          , config               ,
     if (review && baseline(cwd).sha256 !== snapshot .sha256) throw new Error('Workspace drift during review launch')
     transaction(s => {
       assertUnchanged(task(s,id),reservation)
+      assertWorkerAvailable(s,reservation,record.dispatchId,record.orcaTaskId)
       checkFrozen(s,workspace,record.cwd,actualRoot ?? record.cwd)
       if (dev && !root && s.locks[cwd] !== id) throw new Error('Lost write lock during launch')
       if (dev && Object.values(s.tasks).some(t => t.id !== id && t.role === 'dev' && t.status === 'active' &&

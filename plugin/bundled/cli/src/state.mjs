@@ -1,5 +1,6 @@
 import { atomicWrite as writeOnce, locked, readJson, runtimePaths } from '../../plugin/src/runtime.mjs'
 import { createHash, randomUUID } from 'node:crypto'
+import { hostname } from 'node:os'
 import { unlinkSync } from 'node:fs'
 
 import { overlaps,               } from './workspace.mjs'
@@ -18,6 +19,9 @@ export function atomicWrite(file        , text        ) {
     }
   }
 }
+
+
+
 
 
 
@@ -129,9 +133,9 @@ export function assertUnchanged(current      , expected      ) {
   if (JSON.stringify(current) !== JSON.stringify(expected)) throw new Error('Task changed during operation: ' + expected.id)
 }
 
-export function freeze(state       , t      , reason        , actualPath = t.cwd) {
+export function freeze(state       , t      , reason        , actualPath = t.cwd, candidates           = []) {
   t.status = 'FROZEN'
-  for (const key of new Set([t.workspace,t.cwd,actualPath])) {
+  for (const key of new Set([t.workspace,t.cwd,actualPath,...candidates])) {
     const ids = state.frozen[key] ??= []
     if (!ids.includes(t.id)) ids.push(t.id)
   }
@@ -148,12 +152,75 @@ export function reserve(t      , operation        ) {
   available(t)
   t.operation = operation
   t.operationId = randomUUID()
+  t.lease = {owner:hostname(),pid:process.pid,startedAt:new Date().toISOString(),operation,taskId:t.id}
   return t
 }
 
 export function clearReservation(t      ) {
   delete t.operation
   delete t.operationId
+  delete t.lease
+}
+
+export function reconcile(id        , reason        ) {
+  return transaction(state => {
+    const t = task(state,id)
+    if (!t.operation || !t.operationId || t.status !== 'active') throw new Error('No pending reservation for ' + id)
+    const lease = t.lease
+    if (lease) {
+      if (lease.owner !== hostname() || lease.taskId !== id || lease.operation !== t.operation ||
+          !Number.isSafeInteger(lease.pid) || lease.pid < 1) throw new Error('Unverifiable reservation owner')
+      try {
+        process.kill(lease.pid,0)
+        throw new Error('Reservation owner is still running')
+      } catch (error) {
+        if ((error                         ).code !== 'ESRCH') throw error
+      }
+    }
+    const detail = 'Abandoned reservation ' + t.operationId + ' ' + JSON.stringify(lease ?? t.operation) + ': ' + reason
+    clearReservation(t)
+    freeze(state,t,detail)
+    return t
+  })
+}
+
+export function invalidateReviews(state       , dev      ) {
+  for (const review of Object.values(state.tasks)) {
+    if (review.role === 'review' && review.parent === dev.id && review.status === 'completed') {
+      review.status = 'stale'
+      delete review.verdict
+    }
+  }
+}
+
+// Native IDs are unique across local tasks, including completed reviewers.
+// A retry can retain its own native Task, but never reuse a retired dispatch.
+function workerConflict(state       , owner      , dispatchId         , taskId         ) {
+  for (const t of Object.values(state.tasks)) {
+    if (dispatchId && ((t.id !== owner.id && dispatchId === t.dispatchId) || t.previousDispatchIds?.includes(dispatchId))) {
+      return 'Dispatch ' + dispatchId + ' already belongs to task ' + t.id
+    }
+    if (taskId && ((t.id !== owner.id && taskId === t.orcaTaskId) || t.previousOrcaTaskIds?.includes(taskId))) {
+      return 'Native Task ' + taskId + ' already belongs to task ' + t.id
+    }
+  }
+}
+
+export class WorkerConflict extends Error {}
+
+export function assertWorkerAvailable(state       , owner      , dispatchId        , taskId        ) {
+  const conflict = workerConflict(state,owner,dispatchId,taskId)
+  if (conflict) throw new WorkerConflict(conflict)
+}
+
+export function rotateWorker(state       , dev      , dispatchId        , taskId        ) {
+  assertWorkerAvailable(state,dev,dispatchId,taskId)
+  if (dev.dispatchId) (dev.previousDispatchIds ??= []).push(dev.dispatchId)
+  if (dev.orcaTaskId && dev.orcaTaskId !== taskId) (dev.previousOrcaTaskIds ??= []).push(dev.orcaTaskId)
+  state.audit.push({task:dev.id,at:new Date().toISOString(),action:'rotate-worker',
+    reason:JSON.stringify({from:[dev.dispatchId,dev.orcaTaskId],to:[dispatchId,taskId]})})
+  dev.dispatchId = dispatchId
+  dev.orcaTaskId = taskId
 }
 
 
@@ -234,30 +301,50 @@ function applyRecovery(state       , t      , recovery          ) {
     return
   }
   const {reason,dispatchId,taskId,path} = recovery
+  const initialLaunch = t.operation === 'worker-start'
   clearReservation(t)
-  if (dispatchId && dispatchId !== t.dispatchId) {
-    if (t.dispatchId) (t.previousDispatchIds ??= []).push(t.dispatchId)
-    t.dispatchId = dispatchId
-    t.orcaTaskId = taskId ?? ''
+  // A delayed receipt can race another task's commit. Keep conflicting
+  // candidates in the audit only, even after a subsequent unfreeze.
+  const conflict = workerConflict(state,t,dispatchId,taskId)
+  if (!conflict && taskId && !t.orcaTaskId) t.orcaTaskId = taskId
+  if (!conflict && dispatchId && dispatchId !== t.dispatchId) {
+    if (t.dispatchId) {
+      rotateWorker(state,t,dispatchId,taskId ?? '')
+      invalidateReviews(state,t)
+      delete t.verifyResult
+    } else {
+      t.dispatchId = dispatchId
+      t.orcaTaskId = taskId ?? ''
+      // A lost receipt leaves the launch selector unresolved. Pin the
+      // reservation's directory, never a path from the uncertain reply.
+      if (initialLaunch && t.role === 'dev' && t.worktree === 'current' && t.workspace === t.cwd) {
+        t.worktree = 'path:' + t.cwd
+        t.needsWorktreeConfirmation = true
+      }
+    }
   }
   const parent = t.parent && state.tasks[t.parent]
   if (parent && !parent.children.includes(t.id)) parent.children.push(t.id)
-  freeze(state,t,reason,path)
+  freeze(state,t,conflict ? reason + '. ' + conflict : reason,path,recovery.paths)
 }
 
 // Never rewrite a competing writer's state. If contention outlasts the retry
 // budget, leave the receipt beside state.json for the next holder of this
 // exact reservation. A stale receipt cannot be applied to another operation.
 export function failReservation(reserved      , error         , uncertain         ,
-  started                                                     )        {
+  started                                                                      )        {
   // Only an initial dispatch reserves worker-start. A rework can send or
   // launch, so only its explicit launch receipt can supply replacement IDs.
   const launchError = reserved.operation === 'worker-start' ? error                   : undefined
   const dispatchId = started?.dispatchId || launchError?.dispatchId
   const dispatch = dispatchId || reserved.dispatchId
-  const reason = String(error) + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') + ')'
   const taskId = started?.taskId || launchError?.taskId
-  const recovery = {reason,dispatchId,taskId,path:started?.path}
+  const reason = String(error) + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') +
+    (taskId ? ' taskId ' + taskId : '') + ')' + (uncertain ? ' Check orca orchestration worker-list before orca-wf unfreeze ' + reserved.id : '')
+  // A conflicting owner could be pruned before recovery acquires the lock.
+  // Once rejected, these IDs are audit evidence only.
+  const candidate = error instanceof WorkerConflict ? {} : {dispatchId,taskId}
+  const recovery = {reason,...candidate,path:started?.path,paths:started?.paths ?? launchError?.paths}
   try {
     transaction(state => {
       const t = task(state,reserved.id)

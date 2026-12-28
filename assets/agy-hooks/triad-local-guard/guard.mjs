@@ -40,9 +40,14 @@ function guard(event) {
   if (tool === 'read_file') {
     const path = input.Path ?? input.FilePath ?? input.AbsolutePath ?? input.TargetFile ?? input.file_path ?? input.path
     if (!path || typeof path !== 'string') return deny
-    if ([input.StartLine, input.EndLine].some(n => Number.isInteger(n) && n > 0) || !code.test(path)) return {}
-    const limit = Number(process.env.TRIAD_GUARD_MAX_LINES)
-    if (large(resolve(event.cwd ?? '.', path), Number.isSafeInteger(limit) && limit > 0 ? limit : 200)) {
+    if (!code.test(path)) return {}
+    const configured = Number(process.env.TRIAD_GUARD_MAX_LINES)
+    const limit = Number.isSafeInteger(configured) && configured > 0 ? configured : 200
+    const start = input.StartLine ?? 1, end = input.EndLine
+    const valid = Number.isSafeInteger(start) && start > 0
+    if (valid && Number.isSafeInteger(end) && end >= start && end - start < limit) return {}
+    const skipped = valid && end == null ? start - 1 : 0
+    if (large(resolve(event.cwd ?? '.', path), limit + skipped)) {
       return {decision:'force_ask', reason:'Run tokless skeleton or tokless slice first, then read the relevant line range.'}
     }
   }

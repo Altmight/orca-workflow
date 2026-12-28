@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process'
+import { constants } from 'node:os'
 import { isAbsolute } from 'node:path'
+import { getSystemErrorMap } from 'node:util'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { transient } from '../../plugin/src/transient.ts'
 import { gitRoot } from './workspace.ts'
@@ -86,7 +88,7 @@ function orcaError(payload: Record<string,any>, output?: Record<string,any>) {
   return error
 }
 
-function unwrapResult(json: Record<string,any>) {
+function unwrapResult(json: Record<string,any>, operation: string) {
   const inner = json?.result
   if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return json
   const outer: Record<string,any> = {}
@@ -95,6 +97,9 @@ function unwrapResult(json: Record<string,any>) {
   }
   const merged: Record<string,any> = {...inner}
   for (const [key,value] of Object.entries(outer)) {
+    // A launch result can use id as a dispatch alias. Keep the request ID
+    // only in the retained envelope, even if the caller copies the result.
+    if (operation === 'worker-start' && key === 'id') continue
     if (!Object.hasOwn(merged,key)) merged[key] = value
   }
   // Keep every outer envelope field (including ones that conflict with inner
@@ -337,10 +342,12 @@ function runOnce(command: string[], args: string[], cwd: string, timeout: number
   const run = spawnSync(process.env.ORCA_CLI_COMMAND || 'orca',
     [...command, '--environment', 'local', '--json'],
     {cwd, input, timeout, encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024})
+  let json
   try {
     if (run.error) {
       const output = parsedOutput(run.stdout)
-      if (run.error.code === 'ETIMEDOUT') {
+      const code = (run.error as NodeJS.ErrnoException).code
+      if (code === 'ETIMEDOUT') {
         throw orcaError({
           ...output,
           code:'outcome_unknown',
@@ -352,7 +359,7 @@ function runOnce(command: string[], args: string[], cwd: string, timeout: number
       if (!output) throw run.error
       throw orcaError({
         ...output,
-        code:output.code ?? run.error.code ?? 'outcome_unknown',
+        code:output.code ?? code ?? 'outcome_unknown',
         outcome:output.outcome ?? 'outcome_unknown',
         message:'Orca failed: ' + args[0] + ': ' + run.error.message
       }, output)
@@ -363,7 +370,6 @@ function runOnce(command: string[], args: string[], cwd: string, timeout: number
     if (args[0] === 'send' && run.status !== 0 && !run.stdout.trim() && run.stderr.trim()) {
       throw orcaError({})
     }
-    let json
     try { json = JSON.parse(run.stdout) }
     catch {
       // A transport failure can report only on stderr. Keep parse diagnostics
@@ -375,14 +381,21 @@ function runOnce(command: string[], args: string[], cwd: string, timeout: number
       const object = json && typeof json === 'object' && !Array.isArray(json) ? json : undefined
       throw orcaError(object ?? {status:run.status},object)
     }
-    checked(json,args[0])
-    const result = unwrapResult(json)
-    if (result !== json) checked(result,args[0])
+    if ((args[0] === 'worker-start' || args[0] === 'send') && run.stderr && transportFailure(run.stderr)) {
+      throw orcaError(json ?? {})
+    }
+    const to = args.indexOf('--to')
+    const prior = args[0] === 'send' && to >= 0 ? /^dispatch:(.+)$/.exec(args[to+1])?.[1] : undefined
+    checked(json,args[0],prior)
+    const result = unwrapResult(json,args[0])
+    if (result !== json) checked(result,args[0],prior)
     return result
   } catch (error) {
     const failure = error as Error & Record<string,any>
+    // Plain identity errors from delivery() still carry the original receipt for recovery.
+    if (args[0] === 'send' && plainRecord(json) && !getOuterEnvelope(failure)) OUTER_ENVELOPES.set(failure,json)
     // Keep the process result separate from status/code fields in the payload.
-    if (args[0] === 'send') failure.exitCode = run.status
+    if (args[0] === 'send' || args[0] === 'worker-start') failure.exitCode = run.status
     if (run.error && run.error !== failure) failure.cause = run.error
     if (run.signal) failure.signal = run.signal
     if (run.stdout) failure.stdout = run.stdout
@@ -419,12 +432,12 @@ export function currentWorktree(call: Adapter): string[] {
 type Report = ReturnType<Adapter> | undefined
 
 const LIFECYCLE_FIELDS = new Set(['state','status','outcome','stage','activity','liveness','terminalState',
-  'worker','dispatch','detail','code','errno','signal','reason','verdict'])
+  'worker','dispatch','terminal','detail','code','errno','signal','reason','verdict'])
 const ACTIVE_SIGNALS = new Set([
   'live','active','running','ready','input accepted','starting','working','busy','pending','waiting','queued',
   'release pending','retained','in progress','dispatched','unsettled','unknown','outcome unknown','stop unknown','release unknown'
 ])
-const BLOCKED_SIGNALS = new Set([...ACTIVE_SIGNALS,'reclaimable','locked','conflict','timeout','timed out','aborted'])
+const BLOCKED_SIGNALS = new Set([...ACTIVE_SIGNALS,'reclaimable','locked','conflict','timeout','timed out','aborted','unverifiable'])
 
 function normalizeLifecycle(value: unknown) {
   return typeof value === 'string' ? value.toLowerCase().replace(/[_-]/g,' ').trim() : undefined
@@ -438,21 +451,22 @@ export function isAmbiguousLifecycle(field: string, value: string, isMessage = f
 // payloads cannot grow the stack without bound.
 export function scanOrcaValues(root: unknown,
   visit: (value: unknown, field: string, parent: string) => void,
-  allowKey?: (owner: object, key: string, value: unknown) => boolean): boolean {
+  allowKey?: (owner: object, key: string, value: unknown, parent: string) => boolean | 'skip',
+  byField = false): boolean {
   const pending = [{value:root,field:'',parent:''}]
   const seen = new Set<object>()
-  const arrays = new Map<string,Set<object>>()
+  const contexts = new Map<string,Set<object>>()
   let nodes = 1
   while (pending.length) {
     const {value,field,parent} = pending.pop()!
     if (value && typeof value === 'object') {
-      // The same array may supply values for different fields. A visit as
-      // attention metadata must not suppress a subsequent visit as an outcome.
+      // Arrays inherit their field. Worker records can also have distinct
+      // meanings under different keys (e.g. projection.id vs task.id).
       let visited = seen
-      if (Array.isArray(value)) {
+      if (Array.isArray(value) || byField) {
         const context = JSON.stringify([field,parent])
-        visited = arrays.get(context) ?? new Set<object>()
-        arrays.set(context,visited)
+        visited = contexts.get(context) ?? new Set<object>()
+        contexts.set(context,visited)
       }
       if (visited.has(value)) continue
       visited.add(value)
@@ -477,9 +491,12 @@ export function scanOrcaValues(root: unknown,
         // Validate each edge before deduplication, even when two fields
         // reference the same object or an array has no elements.
         const child = record[key]
-        if (allowKey && !allowKey(value,Array.isArray(value) ? field : key,child)) return false
         // Arrays are transparent to field context, including nested arrays.
-        pending.push(Array.isArray(value) ? {value:child,field,parent} : {value:child,field:key,parent:field})
+        const edge = Array.isArray(value) ? {value:child,field,parent} : {value:child,field:key,parent:field}
+        const decision = allowKey?.(value,edge.field,child,edge.parent)
+        if (decision === false) return false
+        if (decision === 'skip') continue
+        pending.push(edge)
       }
     }
     visit(value,field,parent)
@@ -487,19 +504,132 @@ export function scanOrcaValues(root: unknown,
   return true
 }
 
+// Positive completion evidence must belong to the current worker. Scan the
+// entire envelope separately for contradictions, including shadowed fields.
+function workerRows(report: Report) {
+  if (!report) return []
+  const row = getRawResult(report) ?? report.result ?? report
+  return [row,row?.worker,row?.dispatch,row?.worker?.dispatch,row?.projection].filter(plainRecord)
+}
+
+// Only these worker-show branches describe the current dispatch. Historical
+// records may veto an unsafe action but cannot prove failure, release or exit.
+const WORKER_BRANCHES = new Set(['result','worker','dispatch','projection','observation','terminal','liveness'])
+const OUTCOME_FIELDS = new Set(['state','status','outcome','stage'])
+const WORKER_METADATA = new Set([...WORKER_BRANCHES,...OUTCOME_FIELDS,'task'])
+const WORKER_ENVELOPES = new Set([...WORKER_METADATA,'stop','release'])
+const WORKER_DIAGNOSTIC = /(?:reasons?|messages?|summary|details?|failures?|errors?|diagnostics?|causes?|description|notice)$/i
+const UNREPORTED_EXIT = /worker[\s_-]+exited[\s_-]+without[\s_-]+reporting/i
+const FAILED_LIFECYCLE = /^(failed|refused|denied|rejected|error|errored|cancelled|canceled|aborted|stopped)$/
+
+function structuredOutcome(field: string, parent: string) {
+  return OUTCOME_FIELDS.has(parent) && ['worker','dispatch','detail','terminal','kind'].includes(field)
+}
+
+function negativeWorkerFlag(field: string, value: unknown) {
+  return (value === true && /^(failed|refused|denied|rejected)$/i.test(field)) ||
+    (value === false && /^(success|succeeded)$/i.test(field))
+}
+
+// Current task and structured lifecycle metadata can veto success or retry.
+// Neither diagnostic records nor these extra branches can establish exit.
+function workerVetoes(report: Report) {
+  const diagnostics: unknown[] = []
+  let failure: string | undefined
+  let unreported = false, retryBlocked = false
+  // A stop or release can succeed independently of the worker. Include its
+  // embedded worker records (also under result), never the operation's own
+  // outcome. These records can veto a verdict or retry, not establish exit.
+  const sources: unknown[] = [report]
+  const wrapped = scanOrcaValues(report,(value,field,parent) => {
+    if (field === 'result' || !WORKER_METADATA.has(field) || OUTCOME_FIELDS.has(field)) return
+    if (OUTCOME_FIELDS.has(parent)) sources.push({[parent]:{[field]:value}})
+    else if (parent === 'release' || parent === 'stop' || parent === 'result') sources.push({[field]:value})
+  },(_owner,key,value) => {
+    // Stop and release diagnostics can report an unreported worker exit.
+    if (WORKER_DIAGNOSTIC.test(key)) diagnostics.push(value)
+    return WORKER_ENVELOPES.has(key) ? true : 'skip'
+  },true)
+  const complete = wrapped && scanOrcaValues(sources,(value,field,parent) => {
+    if (negativeWorkerFlag(field,value)) failure ??= 'failed'
+    if (value === true && /^(?:success|succeeded)$/i.test(field)) retryBlocked = true
+    if (typeof value !== 'string' || !(LIFECYCLE_FIELDS.has(field) || structuredOutcome(field,parent))) return
+    if (UNREPORTED_EXIT.test(value)) unreported = true
+    if (!OUTCOME_FIELDS.has(field) && !structuredOutcome(field,parent)) return
+    const signal = normalizeLifecycle(value)!
+    if (signal === 'succeeded') retryBlocked = true
+    if (FAILED_LIFECYCLE.test(signal)) failure ??= signal
+  },(_owner,key,value) => {
+    // Apply the same startup-failure veto as worker-start and worker-read,
+    // including structured details before we skip diagnostic subtrees.
+    if (hasFailureDetail(key,value)) failure ??= 'failed'
+    if (key === 'task' && value != null && typeof value !== 'string' && !plainRecord(value)) retryBlocked = true
+    return key && value && typeof value === 'object' && !Array.isArray(value) && !WORKER_METADATA.has(key) ? 'skip' : true
+  },true)
+  const inspected = scanOrcaValues(diagnostics,value => {
+    if (typeof value === 'string' && UNREPORTED_EXIT.test(value)) unreported = true
+  })
+  return {failure:unreported ? 'Worker exited without reporting' : failure,retryBlocked,complete:complete && inspected}
+}
+
+// A follow-up can wrap the same worker projection as worker-show. Traverse
+// both kinds of envelope at any depth, excluding history and request echoes.
+const DELIVERY_BRANCHES = new Set(['result','delivery','message','followUp','follow_up'])
+const DELIVERY_WORKERS = new Set(['worker','dispatch','task','projection'])
+function visitWorkerRows(report: Record<string,any>, send: boolean,
+  visit: (row: Record<string,any>, field: string) => void, branches = WORKER_ENVELOPES) {
+  const complete = scanOrcaValues(report,(value,field) => {
+    if (plainRecord(value)) visit(value,field)
+  },(_owner,key,value) => {
+    if (send && DELIVERY_BRANCHES.has(key)) return !Array.isArray(value)
+    return branches.has(key) ? true : 'skip'
+  },true)
+  if (!complete) throw new Error('Incomplete worker identity evidence')
+}
+
+export function workerReportRows(report: Record<string,any>, send = false) {
+  const rows: Record<string,any>[] = []
+  visitWorkerRows(report,send,row => rows.push(row))
+  return rows
+}
+
+// A release can fail independently of the worker. Inspect its own result
+// envelopes without mistaking an embedded failed worker for a failed release.
+function releaseRefused(releases: unknown[]) {
+  return releases.length > 0 && !scanOrcaValues(releases,()=>{},(_owner,key,value) => {
+    if (negativeWorkerFlag(key,value) || hasFailureDetail(key,value)) return false
+    if (key === 'exitCode' && value != null && value !== 0) return false
+    if (key && key !== 'result' && key !== 'kind' && !OUTCOME_FIELDS.has(key)) return 'skip'
+    return value !== false && !FAILED_LIFECYCLE.test(normalizeLifecycle(value) ?? '')
+  })
+}
+
 function evidence(report: Report) {
   const terminals = new Set<string>()
   const live = new Set<string>()
-  let state: string | undefined, failure: string | undefined
-  let hasRecord = false, invalid = false, releaseFailed = false
+  const releases: unknown[] = []
+  const rows = workerRows(report)
+  const succeeded = rows.some(row => [row.state,row.status,row.outcome].some(value => normalizeLifecycle(value) === 'succeeded'))
+  const exitedState = rows.some(row => normalizeLifecycle(row.state) === 'exited')
+  let currentReleased = false, currentExit = false, currentReclaimable = false
+  let state: string | undefined = succeeded ? 'succeeded' : undefined
+  const veto = workerVetoes(report)
+  let hasRecord = false, invalid = false, releaseFailed = false, releaseDenied = false
+  let exitOnly = false
   let settledStage = false, observedExit = false, active = false
   const complete = scanOrcaValues(report,(value,field,parent) => {
-    if ((field === 'settled' && value === false) ||
+    if (field === 'live' && value === true) live.add('live')
+    // Boolean contradictions veto exit even if a different projection reports release.
+    if ((value === true && (field === 'running' || field === 'active')) ||
+        (value === false && (field === 'settled' || field === 'exited')) ||
         (['unsettled','stop_unknown','release_unknown'].includes(field) && value !== false && value != null)) active = true
     if ((field === 'ok' && value === false) || (field === 'error' && value) ||
         value === 'stop_unknown' || value === 'release_unknown') invalid = true
-    if ((field === 'released' && value === false) ||
-        (field === 'exitCode' && value != null && value !== 0)) releaseFailed = true
+    // A worker can fail with a nonzero exit code and still be released.
+    // Only explicit release failures contradict a released terminal on worker-show.
+    if (field === 'released' && value === false) releaseDenied = true
+    if (field === 'release' && !Array.isArray(value)) releases.push(value)
+    if (field === 'exitCode' && value != null && value !== 0) releaseFailed = true
     if (Array.isArray(value)) {
       if ((field === 'liveness' || (field === 'verdict' && parent === 'liveness')) && !value.length) active = true
       return
@@ -510,7 +640,7 @@ function evidence(report: Report) {
       if (field === 'verdict' && parent === 'liveness') active = true
       return
     }
-    if (!LIFECYCLE_FIELDS.has(field)) return
+    if (!LIFECYCLE_FIELDS.has(field) && !structuredOutcome(field,parent)) return
     const signal = normalizeLifecycle(value)
     if (field === 'liveness' || (field === 'verdict' && parent === 'liveness')) {
       if (signal === 'exited' || signal === 'live') live.add(signal)
@@ -519,34 +649,41 @@ function evidence(report: Report) {
     }
     if (!signal) return
     if (field === 'terminalState') terminals.add(signal)
+    if (field === 'status' && FAILED_LIFECYCLE.test(signal)) releaseFailed = true
+    if (BLOCKED_SIGNALS.has(signal) && !(field === 'terminalState' && signal === 'reclaimable')) active = true
+  },undefined,true)
+  const scoped = scanOrcaValues(report,(value,field,parent) => {
+    if (typeof value !== 'string') return
+    const signal = normalizeLifecycle(value)!
+    if (field === 'terminalState' && signal === 'released') currentReleased = true
+    if (field === 'terminalState' && signal === 'reclaimable') currentReclaimable = true
+    if ((field === 'liveness' || (field === 'verdict' && parent === 'liveness')) && signal === 'exited') currentExit = true
+    if (['state','status','stage'].includes(field) && signal === 'exited') exitOnly = true
     if (field === 'stage' && signal === 'settled') settledStage = true
     if (field === 'status' && parent === 'observation' && signal === 'exited') observedExit = true
-    if (field === 'state' && ['succeeded','released'].includes(signal)) state ??= signal
-    if (['state','outcome','status','stage'].includes(field) &&
-        ['stopped','failed','errored','cancelled','canceled','error'].includes(signal)) failure ??= signal
-    // A failed task can still be released. Only release.state describes the release.
-    if ((field === 'status' || (field === 'state' && parent === 'release')) &&
-        ['failed','error'].includes(signal)) releaseFailed = true
-    if (BLOCKED_SIGNALS.has(signal) && !(field === 'terminalState' && signal === 'reclaimable')) active = true
-  })
-  invalid ||= !complete || !hasRecord
-  state = failure ?? state
+    if (field === 'state' && signal === 'released') state ??= signal
+  },(_owner,key,value) => value && typeof value === 'object' && !Array.isArray(value) && !WORKER_BRANCHES.has(key) ? 'skip' : true)
+  invalid ||= !complete || !scoped || !veto.complete || !hasRecord
+  exitOnly ||= currentReleased
+  if (veto.failure) state = 'failed'
   const settled = Boolean(state) || settledStage
   const released = terminals.has('released')
   const reclaimable = terminals.has('reclaimable')
   const contradictory = (live.has('live') && (live.has('exited') || released)) ||
-    (released && reclaimable)
-  const unsafe = invalid || contradictory || active
+    (released && (reclaimable || releaseDenied))
+  const refused = releaseRefused(releases)
+  const unsafe = invalid || contradictory || active || refused
   const conflict = unsafe || live.has('live') || reclaimable
-  const exited = (settled && released) || live.has('exited') || observedExit
+  const exited = ((settled || exitedState) && currentReleased) || currentExit || observedExit
   const canRelease = (reclaimable || live.has('live')) && (settledStage || (state && state !== 'released'))
-  return {invalid, releaseFailed, conflict, unsafe, exited, settled, state, canRelease:Boolean(canRelease),
-    grace:settledStage && reclaimable}
+  return {invalid, releaseFailed:releaseFailed || releaseDenied || refused, conflict, unsafe, exited, exitOnly, settled, succeeded, state, canRelease:Boolean(canRelease),
+    failure:veto.failure,retryBlocked:veto.retryBlocked,grace:settledStage && currentReclaimable}
 }
 
-export function requireRelease(report: Report) {
+export function requireRelease(report: Report, worker: {dispatchId:string; orcaTaskId?:string}) {
   const {invalid,releaseFailed} = evidence(report)
-  if (invalid || releaseFailed) throw new Error('worker-release failed or returned release_unknown')
+  if (!report || invalid || releaseFailed) throw new Error('worker-release failed or returned release_unknown')
+  checkWorkerIdentity(report,worker.dispatchId,worker.orcaTaskId)
   return report
 }
 
@@ -556,32 +693,96 @@ export function exitConfirmed(stop: Report, show: Report) {
   return !evidence(stop).conflict && !current.conflict && current.exited
 }
 
+export function retryConfirmed(show: Report) {
+  const current = evidence(show)
+  return !current.succeeded && !current.retryBlocked && !current.conflict && current.exited
+}
+
 export function isSettledReclaimable(stop: Report, show: Report) {
   const current = evidence(show)
   return !current.unsafe && !evidence(stop).unsafe && (stop?.alreadySettled === true || current.canRelease)
 }
 
-export function settledState(show: Report): string | undefined {
+export function researchSettlement(show: Report) {
   const current = evidence(show)
-  if (!current.unsafe &&
-      (current.settled || exitConfirmed(show,show))) return current.state ?? 'settled'
+  if (current.unsafe || (!current.settled && (current.conflict || !current.exited))) return
+  if (current.failure) return {status:'stopped',reason:current.failure} as const
+  return {status:'completed',reason:current.state ?? 'settled'} as const
+}
+
+// A remote worker can report codes absent from the coordinator's OS and libuv tables.
+const ERROR_CODES = new Set([
+  // POSIX and Linux (including architecture-specific aliases)
+  'e2big','eacces','eaddrinuse','eaddrnotavail','eadv','eafnosupport','eagain','ealready','ebade','ebadf',
+  'ebadfd','ebadmsg','ebadr','ebadrqc','ebadslt','ebfont','ebusy','ecanceled','echild','echrng','ecomm',
+  'econnaborted','econnrefused','econnreset','edeadlk','edeadlock','edestaddrreq','edom','edotdot','edquot',
+  'eexist','efault','efbig','efsbadcrc','efscorrupted','eftype','ehostdown','ehostunreach','ehwpoison','eidrm',
+  'eilseq','einit','einprogress','eintr','einval','eio','eisconn','eisdir','eisnam','ekeyexpired',
+  'ekeyrejected','ekeyrevoked','el2hlt','el2nsync','el3hlt','el3rst','elibacc','elibbad','elibexec','elibmax',
+  'elibscn','elnrng','eloop','emediumtype','emfile','emlink','emsgsize','emultihop','enametoolong','enavail',
+  'enetdown','enetreset','enetunreach','enfile','enoano','enobufs','enocsi','enodata','enodev','enoent',
+  'enoexec','enokey','enolck','enolink','enomedium','enomem','enomsg','enonet','enopkg','enoprotoopt','enospc',
+  'enosr','enostr','enosys','enotblk','enotconn','enotdir','enotempty','enotnam','enotrecoverable','enotsock',
+  'enotsup','enotty','enotuniq','enxio','eopnotsupp','eoverflow','eownerdead','eperm','epfnosupport','epipe',
+  'eproto','eprotonosupport','eprototype','erange','erefused','eremchg','eremdev','eremote','eremoteio',
+  'erestart','erfkill','erofs','erremote','eshutdown','esocktnosupport','espipe','esrch','esrmnt','estale',
+  'estrpipe','etime','etimedout','etoomanyrefs','etxtbsy','euclean','eunatch','eusers','ewouldblock','exdev',
+  'exfull',
+  // Darwin and BSD
+  'easync','eauth','ebadarch','ebadexec','ebadmacho','ebadrpc','ecapmode','ecvcerorr','ecvperorr','edataless',
+  'edeverr','edirioctl','edoofus','edupfd','efailedinsmr','eintegrity','eipsec','ejustreturn','ekeeplooking',
+  'emountexit','emovefd','eneedauth','enoattr','enoioctl','enopolicy','enotcapable','epassthrough','eproclim',
+  'eprocunavail','eprogmismatch','eprogunavail','epwroff','eqcongested','eqfull','eqsuspended','erecycle',
+  'eredriveopen','erelookup','erpcmismatch','eshlibvers',
+  // Node, libuv and DNS resolvers
+  'eaddrgetnetworkparams','eai_addrfamily','eai_again','eai_alldone','eai_badflags','eai_badhints',
+  'eai_canceled','eai_fail','eai_family','eai_idn_encode','eai_inprogress','eai_intr','eai_memory',
+  'eai_nodata','eai_noname','eai_notcanceled','eai_overflow','eai_protocol','eai_service','eai_socktype',
+  'eai_system','ebadfamily','ebadflags','ebadhints','ebadname','ebadquery','ebadresp','ebadstr','ecancelled',
+  'echarset','edestruction','efile','eformerr','eloadiphlpapi','enoname','enoserver','enotfound','enotimp',
+  'enotinitialized','eof','eservfail','eservice','esockettimedout','etimeout',
+  ...Object.keys(constants.errno).map(name => name.toLowerCase()),
+  ...Array.from(getSystemErrorMap().values(),([name]) => name.toLowerCase())
+])
+
+export function isSystemErrorCode(token: string) {
+  return ERROR_CODES.has(token.toLowerCase()) || /^err_[a-z0-9_]+$/i.test(token)
 }
 
 const SEND_METADATA = new Set(['waitingOnHuman','humanWaiting','attention','prompt','body','subject','text',
   'goal','summary','title','notes','conversationName','lastAssistantMessage','preview','command','argv'])
-const SEND_OUTCOME_FIELD = /(?:state|status|outcome|stage|lifecycle|delivery|reason|details?|activity|liveness)$/i
+const SEND_OUTCOME_FIELD = /(?:state|status|outcome|stage|lifecycle|delivery|reason|details?|activity|liveness|kind|errno|message|stderr|cause)$/i
 const SEND_SUCCESS_CODES = new Set(['ok','success','succeeded','delivered','sent','accepted','recorded','queued','completed','0'])
+const SEND_STATUS_FIELD = /^(?:delivery|(?:(?:send|delivery|message)[_-]?)?(?:status|state|outcome|lifecycle|kind|stage|phase|type))$/i
+const FOLLOW_UP_STATES = new Set(['follow up','followup','reopened','started fresh'])
+const SEND_SUCCESS_STATES = new Set([...SEND_SUCCESS_CODES,...FOLLOW_UP_STATES,'journaled','handed to terminal'])
+const SEND_MODES = new Set(['reuse','reused','message','direct','inline','in place'])
 const SEND_ERROR_FIELD = /(?:^(?:err|exception)|errors?|failures?|fault)$/i
 const SEND_SUCCESS_FLAG = /^(?:ok|delivered|sent|accepted|recorded|succeeded|success)$/i
-const SEND_FAILURE_FLAG = /(?:unknown|uncertain|unsettled|ambiguous|timeout|timed_?out|fail|error|cancel|abort|retry|busy|conflict)/i
+const SEND_FAILURE_FLAG = /(?:unknown|uncertain|unsettled|ambiguous|timeout|timed_?out|fail|error|cancel|abort|retry|busy|conflict|refused|denied|rejected|unsent|undeliver|not[_-]?(?:sent|delivered))/i
 const FAILURE_CODE = /(?<![a-z0-9])(?:err|fail(?:ure)?|fault|exception|not[_ -]?found|unresumable)(?![a-z0-9])/i
 
 // A deterministic rejection on failure is contradictory on a successful send.
 export const UNRESUMABLE_MESSAGE = /^(?:(?:session|dispatch|worker)[ _-]not[ _-]found|unknown[ _-](?:dispatch|recipient|session|worker)|session[ _-](?:closed|archived|deleted|terminated|unresumable)|dispatch[ _-](?:closed|deleted)|unresumable)(?::[ \t]*([\w.:-]+))?$/i
 export const SYSTEM_ERROR = /(?<![a-z0-9])e[a-z0-9_]+(?![a-z0-9])/i
 
+function sendStatusField(key: string, parent: string) {
+  // Bare phase/type also occur in request content and unrelated metadata.
+  if (/^(?:phase|type)$/i.test(key)) return !parent || /^(?:result|send|delivery|message|follow_?up)$/i.test(parent)
+  return SEND_STATUS_FIELD.test(key)
+}
+
 // Check the field itself before the walker flattens arrays or skips shared objects.
-function allowSendField(_owner: object, key: string, value: unknown) {
+function allowSendField(_owner: object, key: string, value: unknown, parent: string) {
+  // IDs cannot prove delivery against a contradictory or unrecognized
+  // outcome. Validate each declared status, including outer envelopes.
+  if (sendStatusField(key,parent)) {
+    if (/^delivery$/i.test(key) && (plainRecord(value) || value === true)) return true
+    if (Array.isArray(value)) return value.length > 0
+    const signal = normalizeLifecycle(value)
+    return signal !== undefined && (SEND_SUCCESS_STATES.has(signal) ||
+      (/(?:kind|stage|phase|type)$/i.test(key) && SEND_MODES.has(signal)))
+  }
   // Array elements inherit the field name, so even a shared object inside a
   // nested code array must pass this check before the walker deduplicates it.
   if (/code$/i.test(key)) {
@@ -595,7 +796,7 @@ function allowSendField(_owner: object, key: string, value: unknown) {
 }
 
 export function isUncertainSendText(text: string) {
-  return /(?<![a-z0-9])(?:(?:outcome|send|stop|release)?unknown|uncertain|ambiguous|unsettled|e?timed?[_ -]?out|failed|error(?:ed)?|cancelled|canceled|aborted|rejected|undelivered|not[_ -]?(?:delivered|sent)|busy|conflict)(?![a-z0-9])/i.test(text)
+  return /(?<![a-z0-9])(?:(?:outcome|send|stop|release)?unknown|uncertain|ambiguous|unsettled|e?timed?[_ -]?out|failed|error(?:ed)?|cancelled|canceled|aborted|rejected|unsent|undeliver(?:ed|able)|not[_ -]?(?:delivered|sent)|busy|conflict)(?![a-z0-9])/i.test(text)
 }
 
 function uncertainOutcome(report: Record<string,any>, send: boolean) {
@@ -608,29 +809,207 @@ function uncertainOutcome(report: Record<string,any>, send: boolean) {
       if (!field && typeof value === 'string' && /^(?:(?:outcome[_ -]?)?unknown|e?timed?[_ -]?out)$/i.test(value)) found = true
       return
     }
-    if (found || SEND_METADATA.has(field)) return
+    if (found) return
+    if (transportEvidence(value,field)) { found = true; return }
+    if (SEND_METADATA.has(field)) return
     if (value === false && SEND_SUCCESS_FLAG.test(field)) found = true
     if (value === true && SEND_FAILURE_FLAG.test(field)) found = true
     if (typeof value !== 'string' || !SEND_OUTCOME_FIELD.test(field)) return
     const text = value.trim()
-    if (isUncertainSendText(text) || (/(?:reason|details?)$/i.test(field) &&
-        (UNRESUMABLE_MESSAGE.test(text) || SYSTEM_ERROR.test(text) || FAILURE_CODE.test(text)))) found = true
-  },send ? allowSendField : undefined)
+    // A message ID cannot overrule a conflicting sendStatus, nested delivery
+    // diagnostic or transport failure, even when a result shadows the field.
+    if (isUncertainSendText(text) || /(?<![a-z0-9])(?:denied|refused)(?![a-z0-9])/i.test(text) ||
+        UNRESUMABLE_MESSAGE.test(text) || FAILURE_CODE.test(text) ||
+        (/(?:reason|details?)$/i.test(field) && SYSTEM_ERROR.test(text))) found = true
+  },send ? allowSendField : undefined,send)
   return !complete || found
 }
 
-export function checked(report: Report, operation?: string) {
+function hasFailureDetail(key: string, value: unknown) {
+  if (!/^(?:failed[_-]?stage$|failure)/i.test(key) || !value) return false
+  if (typeof value === 'string') return Boolean(value.trim())
+  if (Array.isArray(value)) return value.length > 0
+  return !plainRecord(value) || Object.keys(value).length > 0
+}
+
+function receiptSignals(report: Record<string,any>) {
+  let rejected = false, followUp = false
+  const complete = scanOrcaValues(report,(value,key,parent) => {
+    if ((/^(?:delivery[_-]?)?(?:refused|denied|rejected|failed)$/i.test(key) && value === true) ||
+        (/^(?:ok|accepted|success|succeeded)$/i.test(key) && value === false)) rejected = true
+    if (/code$/i.test(key) && typeof value === 'string' &&
+        (prelaunchCode(value.trim()) || FAILED_LIFECYCLE.test(normalizeLifecycle(value)!))) rejected = true
+    if (structuredOutcome(key,parent) &&
+        FAILED_LIFECYCLE.test(normalizeLifecycle(value) ?? '')) rejected = true
+    if (/^follow_?up$/i.test(key) && value != null && value !== false) {
+      // A bare string cannot establish a replacement identity or prove reuse.
+      if (value === true || plainRecord(value) || FOLLOW_UP_STATES.has(normalizeLifecycle(value) ?? '')) followUp = true
+      else rejected = true
+    }
+    // Every field that accepts a follow-up status must also require its IDs.
+    if (!sendStatusField(key,parent)) return
+    const signal = normalizeLifecycle(value) ?? ''
+    if (FAILED_LIFECYCLE.test(signal)) rejected = true
+    if (FOLLOW_UP_STATES.has(signal)) followUp = true
+  },(_owner,key,value) => !hasFailureDetail(key,value),true)
+  return {rejected:!complete || rejected,followUp}
+}
+
+export function nativeId(value: unknown): value is string {
+  return exactToken(value) && /^[a-zA-Z0-9_][\w.:-]*$/.test(value)
+}
+
+// Collect every alias on the current worker. Never infer identity from history or echoed request data.
+function workerIdentity(report: Record<string,any>, send = false, branches = WORKER_ENVELOPES) {
+  const dispatches = new Set<string>(), tasks = new Set<string>()
+  function add(set: Set<string>, value: unknown) {
+    if (value === undefined) return
+    if (!nativeId(value)) throw new Error('Invalid worker identity')
+    set.add(value)
+  }
+  visitWorkerRows(report,send,(row,field) => {
+    add(dispatches,row.dispatchId)
+    add(tasks,row.taskId)
+    add(tasks,row.orcaTaskId)
+    if (field === 'dispatch' || field === 'projection' || (field === 'worker' && row.dispatch === undefined)) add(dispatches,row.id)
+    if (field === 'task') add(tasks,row.id)
+    // In a structured stage, worker, dispatch and task strings describe lifecycle
+    // (e.g. dispatch: "completed"). Explicit ID fields still bind there.
+    if (!OUTCOME_FIELDS.has(field)) {
+      if (typeof row.worker === 'string') add(dispatches,row.worker)
+      if (typeof row.dispatch === 'string') add(dispatches,row.dispatch)
+      if (typeof row.task === 'string') add(tasks,row.task)
+    }
+  },branches)
+  if (dispatches.size > 1 || tasks.size > 1) throw new Error('Worker identity mismatch')
+  const [dispatchId] = dispatches, [taskId] = tasks
+  return {dispatchId,taskId}
+}
+
+export function checkWorkerIdentity(report: Record<string,any>, dispatchId: string, taskId?: string) {
+  const current = workerIdentity(report)
+  if ((current.dispatchId && current.dispatchId !== dispatchId) || (taskId && current.taskId && current.taskId !== taskId)) {
+    throw new Error('Worker identity mismatch')
+  }
+}
+
+// worker-read can contradict an earlier successful worker-show. Only inspect
+// current worker metadata. Transcript messages can contain arbitrary examples
+// and the terminal may still be live after a successful worker_done.
+export function validReadMetadata(page: Record<string,any>) {
+  return scanOrcaValues(page,()=>{},(_owner,key,value,parent) => {
+    if (key === 'messages') return 'skip'
+    const structured = structuredOutcome(key,parent)
+    if (hasFailureDetail(key,value) ||
+        (value && /^(failed|refused|denied|rejected|timeout|timedOut)$/.test(key)) ||
+        (value === false && /^(ok|success|succeeded)$/.test(key)) ||
+        ((key === 'error' || key === 'errors') && (Array.isArray(value) ? value.length : value))) return false
+    if (typeof value === 'string') {
+      const lifecycle = LIFECYCLE_FIELDS.has(key) || structured
+      if ((lifecycle || WORKER_DIAGNOSTIC.test(key)) && UNREPORTED_EXIT.test(value)) return false
+      const signal = normalizeLifecycle(value)!
+      if (lifecycle && (FAILED_LIFECYCLE.test(signal) || /^timed? ?out$/.test(signal))) return false
+      // A released reviewer's projection can have activity:unknown even
+      // though both its worker stage and its outcome are succeeded.
+      if (signal === 'unknown' && (OUTCOME_FIELDS.has(key) || key === 'dispatch' || (structured && key === 'kind'))) return false
+      if (key === 'worker' && (ACTIVE_SIGNALS.has(signal) || signal === 'exited')) return false
+    }
+    return WORKER_ENVELOPES.has(key) || key === 'transcript' || (structured && Array.isArray(value)) ||
+      WORKER_DIAGNOSTIC.test(key) ? true : 'skip'
+  },true)
+}
+
+export function delivery(report: Report, priorDispatch?: string) {
+  if (!report || uncertainOutcome(report,true)) throw orcaError(report ?? {message:'Empty response'})
+  const {rejected,followUp} = receiptSignals(report)
+  if (rejected) throw orcaError(report)
+  // Only delivery envelopes acknowledge a message. Worker metadata can
+  // contradict its identity but cannot acknowledge a message on its own.
+  let delivered = false
+  const complete = scanOrcaValues(report,row => {
+    if (!plainRecord(row)) return
+    if (priorDispatch) {
+      for (const key of ['recipient','to','target']) {
+        if (!Object.hasOwn(row,key)) continue
+        const address = row[key]
+        if (typeof address !== 'string' || address.replace(/^dispatch:/i,'') !== priorDispatch) {
+          throw new Error('Send recipient does not match the requested dispatch')
+        }
+      }
+    }
+    if (nativeId(row.messageId) || nativeId(row.message?.id)) delivered = true
+  },(_owner,key,value) => DELIVERY_BRANCHES.has(key) ? !Array.isArray(value) : 'skip')
+  if (!complete) throw new Error('Ambiguous send receipt identity')
+  // Stop, release and other lifecycle metadata can contradict a receipt,
+  // but cannot supply either half of a replacement worker's identity.
+  const all = workerIdentity(report,true)
+  const {dispatchId,taskId} = workerIdentity(report,true,DELIVERY_WORKERS)
+  if (all.dispatchId !== dispatchId || all.taskId !== taskId) throw new Error('Ambiguous send receipt identity')
+  const newDispatch = dispatchId && dispatchId !== priorDispatch
+  if ((followUp || (priorDispatch && newDispatch)) && !(newDispatch && taskId)) {
+    throw new Error('Ambiguous send receipt identity')
+  }
+  // Without a message ID, require a new follow-up worker and its native Task.
+  // An echoed target alone only identifies the request.
+  if (!delivered && !(newDispatch && taskId)) {
+    throw new Error('Missing positive send delivery receipt')
+  }
+  return {dispatchId,taskId,followUp}
+}
+
+const transportLoss = /outcome[_ -]?unknown|timed?[_ -]?out|invalid orca response|econnreset|connection[_ -]?(?:reset|lost|closed)|epipe|broken pipe|socket hang up|transport channel closed|enobufs|unexpected eof/i
+
+function transportFailure(text: string, launch = false) {
+  return transportLoss.test(normalizeLifecycle(text)!) || text.split(/[^a-z0-9_]+/i).some(token =>
+    // libuv lists UNKNOWN as an errno. Only outcome fields give it meaning.
+    !/^unknown$/i.test(token) && isSystemErrorCode(token) &&
+    // Missing or inaccessible executables can establish a definite non-launch.
+    !(launch && /^(?:enoent|eacces)$/i.test(token)))
+}
+
+// Ignore literal request echoes and recognized worktree paths only. Objects
+// under these keys can still contain independent transport diagnostics.
+const REQUEST_TEXT = new Set(['argv','command','spec','taskTitle','goal','prompt','body','subject'])
+const PATH_FIELDS = new Set(['cwd','path','worktreePath','workspacePath','worktree','workspace','worktreeSelector',
+  'id','worktreeId','workspaceId'])
+function transportEvidence(value: unknown, field: string, launch = false) {
+  if (value === true) return transportLoss.test(normalizeLifecycle(field)!)
+  if (typeof value !== 'string' || REQUEST_TEXT.has(field)) return false
+  if (PATH_FIELDS.has(field) && selectorPath(value)) return false
+  return transportFailure(value,launch)
+}
+
+function uncertainStart(value: unknown) {
+  let uncertain = false
+  const complete = scanOrcaValues(value,(v,key) => {
+    if ((key === 'signal' && v) || transportEvidence(v,key,true)) uncertain = true
+    if (/(?:status|state|outcome|code|stage)$/i.test(key) && normalizeLifecycle(v) === 'unknown') uncertain = true
+  },(owner,key) => {
+    // Adapter-generated message and raw stdout duplicate the structured
+    // payload, including request echoes. Still inspect stderr and real causes.
+    if ((key === 'message' || key === 'stdout') && owner instanceof Error && getOuterEnvelope(owner)) return 'skip'
+    return true
+  })
+  return uncertain || !complete
+}
+
+export function checked(report: Report, operation?: string, priorDispatch?: string) {
   const send = operation === 'send'
   const emptyGateError = operation === 'gate-resolve' && Array.isArray(report?.error) && !report.error.length
-  if (!report || report.ok === false || (!send && report.error && !emptyGateError) || uncertainOutcome(report,send)) {
+  if (!report || report.ok === false || (!send && ((report.error && !emptyGateError) || uncertainOutcome(report,false)))) {
     throw orcaError(report ?? {message:'Empty response'})
   }
+  if ((operation === 'worker-start' || (!operation && (report.dispatchId || report.dispatch))) &&
+      receiptSignals(report).rejected) throw orcaError(report)
+  if (operation === 'worker-start' && uncertainStart(report)) throw orcaError(report)
+  if (send) delivery(report,priorDispatch)
   return report
 }
 
-export function showWorker(call: Adapter, worker: {dispatchId:string; cwd:string}, timing?: RetryTiming) {
+export function showWorker(call: Adapter, worker: {dispatchId:string; cwd:string; orcaTaskId?:string}, timing?: RetryTiming) {
   try {
-    const report = checked(call(['worker-show','--dispatch',worker.dispatchId],worker.cwd,timing))
+    const report = checked(call(['worker-show','--dispatch',worker.dispatchId],worker.cwd,timing),'worker-show')
+    checkWorkerIdentity(report,worker.dispatchId,worker.orcaTaskId)
     if (evidence(report).invalid) throw new Error(errorMessage(report))
     return report
   } catch (error) {
@@ -648,64 +1027,202 @@ export function reviewSettled(show: Report): boolean {
   return current.grace
 }
 
+// Physical exit authorizes cleanup. Only an explicit success authorizes review or acceptance.
+export function settlement(show: Report) {
+  const current = evidence(show)
+  if (!reviewSettled(show)) {
+    if (current.exitOnly && !current.conflict) return {status:'exit-only',reason:'no confirmed succeeded outcome'} as const
+    return {status:'pending',reason:'live or unverifiable'} as const
+  }
+  if (current.state === 'succeeded') return {status:'succeeded',reason:'worker reported success'} as const
+  if (current.failure) return {status:'failed',reason:current.failure} as const
+  return {status:'exit-only',reason:'no confirmed succeeded outcome'} as const
+}
+
+export function successful(show: Report, worker: {id:string; role:string; parent?:string; status?:string}) {
+  const result = settlement(show)
+  if (result.status === 'pending') return false
+  if (result.status === 'succeeded') return true
+  let recovery = 'Run orca-wf resume ' + worker.id
+  if (worker.role === 'review') {
+    const dispatch = 'orca-wf dispatch review --dev-task ' + worker.parent
+    recovery = worker.status === 'completed'
+      ? 'Review already completed locally. In team mode, run ' + dispatch
+      : 'Run orca-wf stop ' + worker.id + ' then ' + dispatch
+  }
+  throw new Error(worker.role + ' worker ' + worker.id + ' ' + result.status + ': ' + result.reason + '. ' + recovery)
+}
+
 export function selectorPath(selector: string) {
   if (isAbsolute(selector)) return selector
   const path = selector.startsWith('path:') ? selector.slice(5) : /^(?:id:)?[^:]+::(.+)$/.exec(selector)?.[1]
   return path && isAbsolute(path) ? path : undefined
 }
 
-export function receipt(result: ReturnType<Adapter>) {
+// Follow-up receipts can project a worker inside message or delivery envelopes.
+// Collect every current-worker claim before choosing a path or ID.
+export function workerWorktree(report: ReturnType<Adapter>, send = false) {
+  return collectWorktrees(workerReportRows(report,send))
+}
+
+const ERROR_WRAPPERS = new Set(['payload','error','errors','cause','causes','details','data'])
+
+// A rejected send may have launched a follow-up. Keep path claims even when
+// conflicting IDs prevent using the receipt to rotate worker ownership.
+export function sendRecoveryPaths(response: Report, error: unknown) {
+  const rows: Record<string,any>[] = []
+  scanOrcaValues([response,error],row => {
+    if (plainRecord(row) || row instanceof Error) rows.push(row)
+  },(_owner,key) => !key || WORKER_ENVELOPES.has(key) || DELIVERY_BRANCHES.has(key) || ERROR_WRAPPERS.has(key) ? true : 'skip')
+  return [...collectWorktrees(rows).paths.keys()]
+}
+
+export function checkWorkerWorktree(tree: ReturnType<typeof workerWorktree>, dev: {cwd:string; worktree:string}, context = 'Worker') {
+  const {paths,ids,invalid} = tree
+  const idMismatch = ids.size && (dev.worktree.startsWith('id:') ? !ids.has(dev.worktree.slice(3)) : !paths.size)
+  if (invalid || ids.size > 1 || idMismatch) throw new Error(context + ' worktree mismatch')
+  for (const path of paths.keys()) {
+    if (path !== dev.cwd && path !== gitRoot(dev.cwd)) throw new Error(context + ' worktree mismatch')
+  }
+}
+
+// Recovery must retain valid paths even if another selector is malformed.
+function collectWorktrees(rows: Record<string,any>[]) {
+  const paths = new Map<string,string>(), ids = new Set<string>()
+  let invalid = false
+  function addPath(value: unknown) {
+    if (value == null) return
+    if (typeof value !== 'string' || !isAbsolute(value)) { invalid = true; return }
+    // Normalize for comparison while retaining the reported path for recovery.
+    paths.set(workspaceKey(value),value)
+  }
+  function addId(value: unknown) {
+    if (value == null) return
+    if (!exactToken(value) || value === 'id:') { invalid = true; return }
+    ids.add(value.replace(/^id:/,''))
+    addPath(selectorPath(value))
+  }
+  for (const row of rows) {
+    for (const tree of [row.worktree,row.workspace,row.worktreeSelector]) {
+      if (tree == null) continue
+      if (typeof tree === 'string') {
+        if (tree.startsWith('path:') || isAbsolute(tree)) addPath(tree.replace(/^path:/,''))
+        else addId(tree)
+      } else if (plainRecord(tree)) {
+        addId(tree.id)
+        addId(tree.worktreeId)
+        addId(tree.workspaceId)
+        addPath(tree.path)
+        addPath(tree.cwd)
+        addPath(tree.worktreePath)
+        addPath(tree.workspacePath)
+      } else invalid = true
+    }
+    addId(row.worktreeId)
+    addId(row.workspaceId)
+    addPath(row.cwd)
+    addPath(row.worktreePath)
+    addPath(row.workspacePath)
+  }
+  return {paths,ids,invalid}
+}
+
+// Legacy adapters can return a worker directly. On an RPC envelope, id
+// correlates the request, even when an error or partial reply omits result.
+function flatLaunch(row: Record<string,any>) {
+  return !['result','ok','error','jsonrpc','_meta','code'].some(key => Object.hasOwn(row,key))
+}
+
+function launchIds(result: Record<string,any>, allowBareId: boolean) {
   const dispatch = result.dispatch ?? result.worker?.dispatch ?? result.worker ?? result
-  const tree = result.worktree ?? dispatch.worktree ?? result.workspace ?? result.worker?.worktree
   const taskId = result.taskId ?? result.task?.id ?? result.task?.taskId ?? dispatch.taskId ??
     (typeof result.task === 'string' ? result.task : undefined)
-  const dispatchId = result.dispatchId ?? dispatch.dispatchId ?? dispatch.id ??
+  const dispatchId = result.dispatchId ?? dispatch.dispatchId ?? (allowBareId || dispatch !== result ? dispatch.id : undefined) ??
     (typeof dispatch === 'string' ? dispatch : undefined)
-  const treeId = tree?.id ?? tree?.worktreeId ?? result.worktreeId ?? dispatch.worktreeId
-    ?? (typeof tree === 'string' && !tree.startsWith('path:') && !isAbsolute(tree) ? tree : undefined)
-  if (!taskId || !dispatchId) {
+  return {dispatchId,taskId}
+}
+
+export function receipt(result: ReturnType<Adapter>) {
+  const report = checked(result,'worker-start')
+  // unwrapResult preserves RPC metadata for callers. Only the original
+  // result can establish launch identity when an envelope is present.
+  const inner = getRawResult(report) ?? report.result
+  const {dispatchId,taskId} = launchIds(inner ?? report,inner != null || flatLaunch(report))
+  if (!nativeId(taskId) || !nativeId(dispatchId)) {
     const error = new Error('Orca did not return task and dispatch IDs')
     throw Object.assign(error,{dispatchId:dispatchId ? String(dispatchId) : undefined})
   }
-  return {
-    taskId: String(taskId), dispatchId: String(dispatchId),
-    path: tree?.path ?? result.worktreePath ?? dispatch.worktreePath ?? result.workspacePath ??
-      (typeof tree === 'string' ? selectorPath(tree) : undefined),
-    worktreeId: treeId ? String(treeId).replace(/^id:/,'') : undefined
+  checkWorkerIdentity(report,dispatchId,taskId)
+  const {paths,ids,invalid} = workerWorktree(report)
+  if (invalid || paths.size > 1 || ids.size > 1) {
+    throw Object.assign(new UncertainStart('Conflicting worker-start worktree evidence'),{dispatchId,taskId,paths:[...paths.keys()]})
   }
+  return {taskId,dispatchId,path:paths.values().next().value,worktreeId:ids.values().next().value}
 }
 
 export class UncertainStart extends Error {
   dispatchId?: string
   taskId?: string
+  paths?: string[]
+}
+
+const PRELAUNCH_DIAGNOSTIC = /^(?:(?:invalid (?:argument|option|flag)|unknown (?:option|flag))\b|usage:|(?:validation|preflight) failed\b)/i
+function prelaunchCode(code: string) {
+  return /^(?:invalid[_ -]?(?:arg(?:ument)?|option|flag|request|input)|unknown[_ -](?:option|flag))$/i.test(code) ||
+    /^(?:(?:validation|preflight)(?:[_ -](?:failed|error))?|refused|rejected|denied|unauthorized|forbidden|enoent|eacces)$/i.test(code)
+}
+
+function prelaunchRefusal(error: unknown) {
+  if (!error || typeof error !== 'object') return false
+  const failure = error as Record<string,any>
+  const response = failure.payload ?? failure
+  // Never match serialized errors, argv, or other echoed request data.
+  const code = failure.code ?? response.error?.code ?? response.code
+  if (code != null) return typeof code === 'string' && prelaunchCode(code)
+  if ([response,response.error,response.result].some(row => row?.refused === true ||
+      ['validation','preflight'].includes(row?.failedStage) || ['refused','denied','rejected'].includes(row?.status))) return true
+  if (!(error instanceof Error)) return false
+  if (!failure.payload) return PRELAUNCH_DIAGNOSTIC.test(error.message)
+  // A nonzero CLI exit with only stderr has an empty adapter envelope.
+  // Never let stderr override a structured reply or malformed stdout.
+  return failure.exitCode > 0 && !failure.stdout?.trim() && !Object.keys(failure.payload).length &&
+    typeof failure.stderr === 'string' && PRELAUNCH_DIAGNOSTIC.test(failure.stderr.trim())
 }
 
 // A transport error can carry a real launch receipt. Keep the candidate
 // identity even if Orca reports ok:true alongside an unknown outcome.
 export function startWorker(call: Adapter, args: string[], cwd: string) {
-  let reply
+  let reply: Report
   try {
-    reply = checked(call(args,cwd))
+    reply = checked(call(args,cwd),'worker-start')
     return receipt(reply)
   } catch (error) {
-    const records = new Set<Record<string,any>>()
-    if (error && typeof error === 'object') records.add(error)
-    if (reply) records.add(reply)
-    let dispatchId, taskId
-    const ambiguous = /unknown|timed?[_ -]?out|invalid orca response|econnreset|connection reset/i
-    let uncertain = Boolean(reply) || ambiguous.test(String(error))
-    for (const r of records) {
-      for (const key of ['payload','error','cause','details','data','result','worker','dispatch']) {
-        if (r[key] && typeof r[key] === 'object') records.add(r[key])
-      }
-      dispatchId ||= r.dispatchId || r.dispatch?.id || (typeof r.dispatch === 'string' && r.dispatch)
-      taskId ||= r.taskId || r.task?.id || r.orcaTaskId
-      if ([r.code,r.outcome,r.message,r.error].some(v => typeof v === 'string' && ambiguous.test(v))) uncertain = true
-    }
-    if (!uncertain && !dispatchId) throw error
+    if (error instanceof UncertainStart) throw error
+    const records: Record<string,any>[] = []
+    let dispatchId: string | undefined, taskId: string | undefined
+    // Use the same worker aliases as a positive receipt. Visit error wrappers
+    // as well as current worker metadata, never argv or historical dispatches.
+    const complete = scanOrcaValues([reply,error],(row,field) => {
+      if (!plainRecord(row) && !(row instanceof Error)) return
+      records.push(row)
+      const record: Record<string,any> = row
+      // A bare error.id or task.id is not a dispatch. In structured status
+      // fields, worker and dispatch strings describe outcomes, not IDs.
+      const inner = getRawResult(record)
+      // The scanner also visits retained outer metadata as a separate root.
+      // Its bare id must never override a candidate from the worker itself.
+      const flat = record === reply || ((field === 'payload' || field === 'data') && (record.taskId || record.task))
+      const bare = !!inner || ['result','worker','dispatch','projection'].includes(field) || (!!flat && flatLaunch(record))
+      const ids = OUTCOME_FIELDS.has(field) ? record : launchIds(inner ?? record,bare)
+      if (nativeId(ids.dispatchId)) dispatchId ??= ids.dispatchId
+      const task = ids.taskId ?? record.orcaTaskId
+      if (nativeId(task)) taskId ??= task
+    },(_owner,key) => !key || WORKER_METADATA.has(key) || ERROR_WRAPPERS.has(key) ? true : 'skip',true)
+    if (complete && !reply && !dispatchId && !uncertainStart(error) && prelaunchRefusal(error)) throw error
     const failure = new UncertainStart('Uncertain worker-start outcome: ' + String(error),{cause:error})
-    if (dispatchId) failure.dispatchId = String(dispatchId)
-    if (taskId) failure.taskId = String(taskId)
+    failure.dispatchId = dispatchId
+    failure.taskId = taskId
+    failure.paths = [...collectWorktrees(records).paths.keys()]
     throw failure
   }
 }

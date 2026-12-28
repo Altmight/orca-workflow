@@ -1,7 +1,7 @@
 import type { RuntimeConfig } from '../../plugin/src/policy.ts'
 import type { parse } from './arguments.ts'
 import { dispatch, type CollaborationFor } from './dispatch.ts'
-import { orcaCli, reviewSettled, showWorker, type Adapter } from './orca-adapter.ts'
+import { orcaCli, successful, showWorker, type Adapter } from './orca-adapter.ts'
 import { finish, latestReview, reworkInfo } from './review.ts'
 import { packet, rework, unlockCommand } from './rework.ts'
 import { activeDev, available, isFrozen, task, transaction, type Task } from './state.ts'
@@ -23,7 +23,7 @@ function settled(worker: Task, wait: boolean, timeout: number, call: Adapter, ti
       throw error
     }
     if (wait && now() >= deadline) break
-    if (reviewSettled(shown)) return true
+    if (successful(shown,worker)) return true
     if (!wait) return false
     const remaining = deadline - now()
     if (remaining <= 0) break
@@ -61,7 +61,7 @@ export function advance(input: ReturnType<typeof parse>, config: RuntimeConfig,
   }
   if (review) return finish(id,o,call,{dev,review},hostCall)
   // Review launch owns the complete scope + verification sequence. Never run it twice.
-  const options = Object.assign({},o,{'dev-task':id})
+  const options = Object.assign({},o,{'dev-task':id,model:o['review-model'],effort:o['review-effort']})
   const reviewInput = {...input,positionals:['dispatch','review'],options,
     required:(key:string) => key === 'dev-task' ? id : input.required(key)}
   try {

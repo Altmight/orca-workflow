@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, rmSync, statSync } from 'node:fs'
 import { bot, guard, legacy, targets, zotero } from './lib/paths.mjs'
-import { disableTable, hasTool, json, main, orca, read, serialize, tools, write } from './lib/io.mjs'
-import { snapshot, writeManifest } from './lib/backup.mjs'
+import { disableTable, json, main, orca, read, serialize, tools, write } from './lib/io.mjs'
+import { detachTool, phase, reconcileAddition, restoreStagedGlobals, scholarTool, snapshot, stageGlobals, verifyTool } from './lib/backup.mjs'
 
 function configure(config) {
   const disabled = legacy.filter(id => id.startsWith('plugins/')).map(id => id.slice(8))
@@ -41,6 +41,8 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
   const keep = flags['keep-global-zotero']
   const required = flags['require-zotero-migration']
   if (keep && required) throw Error('Cannot both keep and require migration of Zotero')
+  // Recover globals before reading configuration or creating a new snapshot.
+  if (apply) reconcileAddition()
   const scholar = statSync(bot('scholar'),{throwIfNoEntry:false})?.isDirectory()
   const migrate = !keep && scholar
   function unavailable(reason, backup) {
@@ -77,7 +79,12 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
   const archive = legacy.filter(id => existsSync(targets[id]))
   let attach = migrate
   if (apply && migrate) {
-    try { attach = !hasTool(tools()) }
+    try {
+      const current = scholarTool(tools())
+      if (current && !current.available) throw Error('Existing scholar Zotero tool is disabled or unhealthy')
+      if (current && current.url !== url) throw Error('Cannot verify existing scholar Zotero endpoint')
+      attach = !current
+    }
     catch (error) { return unavailable(error.message) }
   }
   const report = {archive,update:[...changes.keys()].map(id => targets[id]),
@@ -88,14 +95,19 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
 
   const {dir,manifest} = snapshot([...changes.keys(),...archive,'guard','lead'])
   if (attach) {
-    const staged = []
-    const stage = (id) => {
-      if (!changes.has(id)) return
-      const original = existsSync(targets[id]) ? readFileSync(targets[id]) : undefined
-      write(targets[id], changes.get(id))
-      staged.push([id, original])
+    manifest.zotero = {bot:'scholar',name:'zotero-mcp',url}
+    const addZotero = () => {
+      phase(dir,manifest,'adding')
+      let result
+      try { result = orca('bot','tools','add',url,'--name','zotero-mcp','--bot','scholar') }
+      catch (error) {
+        // A definite duplicate rejection never grants removal authority.
+        if (/already has a tool named/i.test(error.message)) phase(dir,manifest,'refused')
+        throw error
+      }
+      manifest.zotero.toolId = result.toolId ?? result.tool?.id
+      phase(dir,manifest,'added')
     }
-    const addZotero = () => orca('bot','tools','add',url,'--name','zotero-mcp','--bot','scholar')
     try {
       if (!/^https?:\/\//i.test(url)) throw Error('Set ZOTERO_MCP_URL to the scholar endpoint')
       try {
@@ -104,19 +116,25 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
         // Orca refuses adding a bot-owned tool whose name collides with an inherited global MCP.
         // Transactionally remove global zotero-mcp first and immediately restore on any failure.
         if (/already has a tool named/i.test(String(error?.message ?? error)) && (changes.has('mcp') || changes.has('toml'))) {
-          stage('mcp')
-          stage('toml')
+          if (scholarTool(tools())) throw Error('Cannot verify absence after inherited tool collision')
+          stageGlobals(dir,manifest,changes)
           addZotero()
         } else {
           throw error
         }
       }
-      manifest.addedZotero = true
-      writeManifest(dir,manifest)
-      if (!hasTool(tools())) throw Error('Cannot verify scholar Zotero attachment')
+      const verified = scholarTool(tools())
+      verifyTool(manifest.zotero,verified)
+      manifest.zotero.toolId ??= verified.toolId
+      if (!verified.available) throw Error('Cannot verify scholar Zotero availability')
+      phase(dir,manifest,'verified')
     } catch (error) {
-      for (const [id, original] of staged) {
-        if (original !== undefined) write(targets[id], original)
+      try {
+        restoreStagedGlobals(dir,manifest)
+        detachTool(dir,manifest)
+      }
+      catch (recovery) {
+        throw Error('Scholar Zotero change unresolved. Reconcile before retry or rollback: ' + dir + '. ' + recovery.message)
       }
       return unavailable(error.message,dir)
     }
@@ -124,5 +142,6 @@ await main({apply:{type:'boolean'},'keep-global-zotero':{type:'boolean'},
   }
   for (const [id,data] of changes) write(targets[id],data)
   for (const id of archive) rmSync(targets[id],{recursive:true,force:true,maxRetries:5,retryDelay:100})
+  if (attach) phase(dir,manifest,'committed')
   return {...report,backup:dir}
 })

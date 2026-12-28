@@ -3,7 +3,7 @@ import {
   RadioGroup, Row, Select, Stack, Table, Text
 } from 'orca'
 import {
-  applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, retainAssignedModels, collaborators, eligible, names, presetProfile,
+  missingTeamReviewer, applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, retainAssignedModels, collaborators, eligible, names, presetProfile,
   type CollaborationProfile, type DelegationPolicy, type Role, type RoleAgent
 } from './collaboration'
 import type { PanelStateSnapshot, Scope, SyncOrcaPreview, AgentModelsState } from './protocol'
@@ -142,6 +142,7 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
             description={descriptions[id]} checked={profile.collaborators.includes(id)} disabled={busy}
             onChange={checked => edit(applyCollaboratorToggle(profile, id, checked))} />)}
         </Stack>
+        {missingTeamReviewer(profile) && <Callout tone="warning">Team 模式必须独立审阅。请先分配审阅协作者，否则无法启动开发任务。</Callout>}
         {probeHeader(snapshot.agentModels)}
         {(['leader', 'dev', 'review', 'research'] as const).map(role => roleCard(role, profile, snapshot.agentModels, edit))}
         <Select label="调研委派策略 (Delegation)" value={profile.delegation} disabled={busy} options={[
@@ -215,8 +216,8 @@ function botSync(s: PanelStateSnapshot) {
       {expectedChanges && <Callout tone="warning">
         <Stack gap="sm">
           <Text>切换代理会清除原有模型与选项，并应用已保存的领袖模型与思考深度。</Text>
-          {expectedChanges.map(({ bot, current, desired }) =>
-            <Text key={bot}>{bot + ': ' + current + ' -> ' + desired}</Text>)}
+          {expectedChanges.map(({ bot, current, desired, model, effort }) =>
+            <Text key={bot}>{bot + ': ' + current + ' -> ' + [desired, model, effort].filter(Boolean).join(' / ')}</Text>)}
           <Row wrap>
             <Button disabled={busy} tone="warning" onPress={() => {
               set(confirmingSync, !confirm)

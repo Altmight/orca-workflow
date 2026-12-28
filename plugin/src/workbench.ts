@@ -26,15 +26,22 @@ function checkedChanges(input: unknown, scope?: Bot): SyncOrcaChanges {
     const row = record(item)
     const keys = Object.keys(row)
     const { bot, current } = row
+    const selection: { model?: string; effort?: string } = {}
+    for (const key of ['model','effort'] as const) {
+      if (!Object.hasOwn(row,key)) continue
+      const value = row[key]
+      if (typeof value !== 'string' || !value || value !== value.trim() || unsafeArgument.test(value)) throw new Error('Invalid expectedChanges')
+      selection[key] = value
+    }
     const desired = collaborators.find(id => id === row.desired)
     if ((bot !== 'lead' && bot !== 'scholar') || (scope && bot !== scope) || seen.has(bot) ||
         typeof current !== 'string' || !current || current.trim() !== current || unsafeArgument.test(current) ||
-        !desired || current === desired || keys.length !== 3 ||
-        keys.some(key => !['bot', 'current', 'desired'].includes(key))) {
+        !desired || current === desired || keys.length !== 3 + Object.keys(selection).length ||
+        keys.some(key => !['bot', 'current', 'desired', 'model', 'effort'].includes(key))) {
       throw new Error('Invalid expectedChanges')
     }
     seen.add(bot)
-    changes.push({ bot, current, desired })
+    changes.push({ bot, current, desired, ...selection })
   }
   const [first, ...rest] = changes.sort((a, b) => a.bot.localeCompare(b.bot))
   return [first, ...rest]
@@ -42,7 +49,8 @@ function checkedChanges(input: unknown, scope?: Bot): SyncOrcaChanges {
 
 export function driftChanges(report: SyncOrcaPreview): SyncOrcaChanges | null {
   const drift = report.bots.filter(row => row.status === 'drift')
-    .map(({ bot, current, desired }) => ({ bot, current, desired }))
+    .map(({ bot, current, desired, model, effort }) => ({ bot, current, desired,
+      ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) }))
   return drift.length ? checkedChanges(drift) : null
 }
 
@@ -318,7 +326,7 @@ export function buildWorkbenchData(stateJson: unknown, input: unknown,
         roleActivity[role] = (roleActivity[role] ?? 0) + 1
       }
     }
-    if (gate) {
+    if (gate && status !== 'stopped') {
       pendingGates++
       if (gates.length < 3) gates.push({ id: compact(id), reason: gateReason(task, id, tasks, audit) })
     }

@@ -62,33 +62,40 @@ export function syncTree(from, to) {
 }
 
 // Skip header-shaped lines and example settings inside TOML multiline strings.
-function multilineState(line, quote) {
+function multilineState(line, quote, depth) {
   for (let i = 0; i < line.length; i++) {
     if (quote) {
       if (quote[0] === '"' && line[i] === '\\') i++
       else if (line.startsWith(quote,i)) {
         i += quote.length - 1
+        // TOML permits one or two literal quotes immediately before the
+        // closing triple. Consume the whole run so none reopen a string.
+        while (quote.length === 3 && line[i+1] === quote[0]) i++
         quote = ''
       }
     } else if (line[i] === '#') break
+    else if (line[i] === '[') depth++
+    else if (line[i] === ']') depth--
     else if (line[i] === '"' || line[i] === "'") {
       quote = line.startsWith(line[i].repeat(3),i) ? line[i].repeat(3) : line[i]
       i += quote.length - 1
     }
   }
-  return quote
+  return {quote,depth}
 }
 
 // Edit just the boolean, preserving comments, quotes, neighboring tables and EOLs.
 export function disableTable(text, table, key) {
   const lines = text.split(/(?<=\n)/)
   const newline = text.includes('\r\n') ? '\r\n' : '\n'
-  let start = -1, quote = ''
+  let start = -1, quote = '', depth = 0
   for (let i = 0; i < lines.length; i++) {
-    const inside = !!quote
-    quote = multilineState(lines[i],quote)
+    const inside = !!quote || depth > 0
+    const next = multilineState(lines[i],quote,depth)
+    quote = next.quote
+    depth = next.depth
     if (inside) continue
-    if (!/^\s*\[/.test(lines[i])) {
+    if (!/^\s*\[.+\]\s*(?:#.*)?\s*$/.test(lines[i])) {
       const enabled = /^(\s*(?:enabled|"enabled"|'enabled')\s*=\s*)(true|false)\b/
       if (start >= 0 && enabled.test(lines[i])) {
         lines[i] = lines[i].replace(enabled, '$1false')

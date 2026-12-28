@@ -17,7 +17,10 @@ export const help = [
   '  review-result --dev-task id --review-task id --verdict pass|fail|blocked --summary text',
   '  finish id [--review-task id] [--auto-rework] [--note text] [--report-file path]',
   '  advance id [--wait] [--timeout seconds] [--allow-empty] [--criteria text] [--auto-rework] [--report-file path] [--note text]',
-  '  accept id [--note text] | rework id (--feedback text | --feedback-file path) [--criteria text]',
+  '    --review-model id and --review-effort level select only the independent reviewer.',
+  '  resume id (retry an exited failed dev worker in its original workspace)',
+  '  reconcile id --reason text (freeze an abandoned reservation before manual unfreeze)',
+  '  accept id [--note text] [--manual-override --reason text] | rework id (--feedback text | --feedback-file path) [--criteria text]',
   '  Rework, finish and advance accept [--fresh] [--escalate] [--model id] [--effort level].',
   '  authorize-rework id --gate id --reason text',
   '  stop id [--reason text] | unfreeze id --reason text',
@@ -25,13 +28,13 @@ export const help = [
   '  prune [--older-than 7d|24h|30m] [--all] [--dry-run] [--keep-audit n]',
   '  sync [--workspace path]',
   '  sync-orca [--bot lead|scholar] [--apply] [--json] (read-only unless --apply)',
-  '    With --apply --bot, guard a preview with --expected-current id --expected-desired id.',
+  '    With --apply --bot, guard a preview with --expected-current id --expected-desired id [--expected-model id] [--expected-effort level].',
   '  checkpoint --cwd abs --summary text [--next text]',
   '',
   'advance waits for one stage only (--timeout defaults to 1800 seconds).',
   'Rework reuses the session unless forced fresh, newly authorized, changed model/effort or unresumable.',
   'Orca calls, waits and verification run outside the state lock. Verification retains head and tail output.',
-  'Incomplete or cyclic review pagination blocks acceptance.'
+  'Unsupported command options are rejected. Acceptance requires successful workers and complete final review output.'
 ].join('\n')
 
 export function parse(args          ) {
@@ -39,29 +42,32 @@ export function parse(args          ) {
   const options                         = Object.create(null)
   const writable           = []
   const deps = new Set        ()
-  const booleans = ['isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply']
+  const booleans = ['manual-override','isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply']
   const expectations = ['expected-current','expected-desired']
-  const values = 'agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
+  const guards = [...expectations,'expected-model','expected-effort']
+  const values = 'review-model review-effort agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (!arg.startsWith('--')) { positionals.push(arg); continue }
     const key = arg.slice(2)
     if (booleans.includes(key)) options[key] = 'true'
     else {
+      if (!values.includes(key) && !guards.includes(key) && !['repo','recipe','writable','deps'].includes(key)) {
+        throw new Error('Unknown option ' + arg)
+      }
       if (!args[i+1]?.trim() || args[i+1].startsWith('--')) throw new Error('Missing value for ' + arg)
       if (key === 'deps') {
         for (const token of args[++i].split(',')) {
           if (!token.trim()) throw new Error('Empty dependency in --deps')
           deps.add(token.trim())
         }
-      } else if (expectations.includes(key) || key === 'repo' || key === 'recipe') {
+      } else if (guards.includes(key) || key === 'repo' || key === 'recipe') {
         const value = args[++i]
         if (value !== value.trim() || key in options) throw new Error('Invalid or duplicate ' + arg)
         options[key] = value
       } else if (key === 'writable') {
         while (args[i+1] && !args[i+1].startsWith('--')) writable.push(args[++i])
-      } else if (values.includes(key)) options[key] = args[++i]
-      else throw new Error('Unknown option ' + arg)
+      } else options[key] = args[++i]
     }
   }
   function required(key        ) {
@@ -85,14 +91,14 @@ export function parse(args          ) {
       Object.keys(options).some(key => !['workspace','agent','json'].includes(key)))) {
     throw new Error('Expected models [--agent antigravity|codex|dsh] [--workspace path] [--json]')
   }
-  if (expectations.some(key => key in options) &&
+  if (guards.some(key => key in options) &&
       (positionals[0] !== 'sync-orca' || !options.apply || !options.bot || !expectations.every(key => key in options))) {
     throw new Error('--expected-current and --expected-desired require each other and sync-orca --apply --bot')
   }
   if (positionals[0] === 'sync-orca') {
     if (positionals.length !== 1) throw new Error('Unexpected argument')
     if (options.bot && !['lead','scholar'].includes(options.bot)) throw new Error('Unknown bot')
-    if (writable.length || Object.keys(options).some(key => !['bot','apply','json',...expectations].includes(key))) {
+    if (writable.length || Object.keys(options).some(key => !['bot','apply','json',...guards].includes(key))) {
       throw new Error('Expected sync-orca [--bot lead|scholar] [--apply] [--json]')
     }
   } else if (options.apply) throw new Error('--apply requires sync-orca')
@@ -109,6 +115,32 @@ export function parse(args          ) {
   }
   if (options.timeout && (!(Number(options.timeout) > 0) || !Number.isFinite(Number(options.timeout) * 1000))) {
     throw new Error('--timeout must be a positive finite number of seconds')
+  }
+  const allowed                        = {
+    mode:'workspace bot', models:'agent workspace',recipes:'cwd',
+    'dispatch dev':'task cwd goal goal-file writable verify-cmd recipe max-rework criteria delegation escalate isolate high-risk from-bot item worktree name repo model effort deps bot workspace',
+    'dispatch research':'task cwd goal goal-file item worktree name repo model effort deps bot workspace',
+    'dispatch sub-research':'parent-task goal goal-file cwd model effort deps bot workspace',
+    'dispatch review':'dev-task criteria model effort deps bot workspace',
+    'review-result':'dev-task review-task verdict summary',
+    advance:'wait timeout allow-empty criteria auto-rework report-file note fresh escalate model effort review-model review-effort bot workspace',
+    finish:'review-task auto-rework note report-file fresh escalate model effort criteria',
+    accept:'note manual-override reason workspace bot',resume:'',reconcile:'reason',
+    rework:'feedback feedback-file criteria fresh escalate model effort',
+    'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason',status:'full workspace active limit',
+    prune:'older-than all dry-run keep-audit',sync:'workspace',
+    'sync-orca':'bot apply expected-current expected-desired expected-model expected-effort',checkpoint:'cwd summary next'
+  }
+  const command = positionals[0] === 'dispatch' ? positionals.slice(0,2).join(' ') : positionals[0]
+  if (command === 'dispatch review' && options['goal-file']) throw new Error('Unsupported option --goal-file for review. Use --criteria')
+  if (Object.hasOwn(allowed,command)) {
+    const keys = new Set(['json',...allowed[command].split(' ')])
+    for (const key of [...Object.keys(options),...(writable.length ? ['writable'] : []),...(deps.size ? ['deps'] : [])]) {
+      if (!keys.has(key)) throw new Error('Unsupported option --' + key + ' for ' + command)
+    }
+  }
+  if (command === 'accept' && Boolean(options.reason) !== Boolean(options['manual-override'])) {
+    throw new Error('--manual-override requires --reason and vice versa')
   }
   const lists                    = deps.size ? {deps:[...deps]} : {}
   const parsed = Object.assign(options,lists)
