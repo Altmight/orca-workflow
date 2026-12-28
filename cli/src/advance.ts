@@ -52,7 +52,7 @@ export function advance(input: ReturnType<typeof parse>, config: RuntimeConfig,
   if (dev.status !== 'active') return {...base,action:'noop',text:id + ' already ' + dev.status}
   if (dev.pendingGateId) return {...base,action:'gate_required',gateId:dev.pendingGateId,orcaGateId:dev.gateId,
     suggestedCommand:unlockCommand(dev),text:'Human gate required. ' + unlockCommand(dev)}
-  const {mode} = collaborationFor(dev.workspace)
+  const {mode} = collaborationFor(dev.workspace,dev)
   if (!review && mode !== 'team') throw new Error('Mode ' + mode + ' does not permit review')
   const worker = review ?? dev
   if (worker.status === 'active' && !settled(worker,Boolean(o.wait),Number(o.timeout ?? 1800),call,timing)) {

@@ -1,4 +1,4 @@
-import { collaborators } from '../../plugin/src/collaboration.mjs'
+import { collaborators, helperAgents } from '../../plugin/src/collaboration.mjs'
 
 export const help = [
   'orca-wf <command> [--json]',
@@ -10,9 +10,12 @@ export const help = [
   '    [--max-rework n] [--criteria text]',
   '    [--isolate] [--high-risk] [--from-bot] [--item n] [--worktree selector] [--name name]',
   '  dispatch sub-research --parent-task id --goal text [--cwd abs]',
-  '  dispatch review --dev-task id [--criteria text]',
+  '  dispatch review --dev-task id [--criteria text] [--delegation helper-readonly|forbidden]',
+  '  dispatch sub-helper --parent-task id [--readonly | --writable paths...] (--goal text | --goal-file path)',
+  '    [--wait] [--timeout ms] [--agent dsh|codex|antigravity|claude] [--model id] [--effort level]',
+  '  settle helperTaskId [--json]',
   '  Replace --goal text with --goal-file <path> (UTF-8). Dev accepts [--verify-cmd <cmd>].',
-  '  All dispatches accept [--model id] [--effort level] [--deps ref[,ref] ...] (repeatable).',
+  '  All dispatches accept [--model id] [--effort level]. Only non-helper dispatches accept repeatable [--deps ref[,ref] ...].',
   '  New child worktrees accept [--repo selector] (defaults to the registered Git root).',
   '  review-result --dev-task id --review-task id --verdict pass|fail|blocked --summary text',
   '  finish id [--review-task id] [--auto-rework] [--note text] [--report-file path]',
@@ -42,7 +45,7 @@ export function parse(args          ) {
   const options                         = Object.create(null)
   const writable           = []
   const deps = new Set        ()
-  const booleans = ['manual-override','isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply']
+  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply']
   const expectations = ['expected-current','expected-desired']
   const guards = [...expectations,'expected-model','expected-effort']
   const values = 'review-model review-effort agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
@@ -84,7 +87,9 @@ export function parse(args          ) {
       Object.keys(options).some(key => !['cwd','json'].includes(key)))) {
     throw new Error('Expected recipes [--cwd path] [--json]')
   }
-  if (options.agent && (positionals[0] !== 'models' || !collaborators.some(id => id === options.agent))) {
+  const helper = positionals[0] === 'dispatch' && positionals[1] === 'sub-helper'
+  if (helper && options.agent && !helperAgents.some(id => id === options.agent)) throw new Error('Invalid helper --agent')
+  if (!helper && options.agent && (positionals[0] !== 'models' || !collaborators.some(id => id === options.agent))) {
     throw new Error('Expected models --agent antigravity|codex|dsh')
   }
   if (positionals[0] === 'models' && (positionals.length !== 1 || writable.length ||
@@ -113,14 +118,16 @@ export function parse(args          ) {
     }
   }
   if (options.timeout && (!(Number(options.timeout) > 0) || !Number.isFinite(Number(options.timeout) * 1000))) {
-    throw new Error('--timeout must be a positive finite number of seconds')
+    throw new Error('--timeout must be a positive finite number of ' + (helper ? 'milliseconds' : 'seconds'))
   }
   const allowed                        = {
     mode:'workspace bot', models:'agent workspace',recipes:'cwd',
     'dispatch dev':'task cwd goal goal-file writable verify-cmd recipe max-rework criteria delegation escalate isolate high-risk from-bot item worktree name repo model effort deps bot workspace',
     'dispatch research':'task cwd goal goal-file item worktree name repo model effort deps bot workspace',
     'dispatch sub-research':'parent-task goal goal-file cwd model effort deps bot workspace',
-    'dispatch review':'dev-task criteria model effort deps bot workspace',
+    'dispatch sub-helper':'parent-task goal goal-file readonly writable wait timeout agent model effort workspace bot',
+    settle:'',
+    'dispatch review':'dev-task delegation criteria model effort deps bot workspace',
     'review-result':'dev-task review-task verdict summary',
     advance:'wait timeout allow-empty criteria auto-rework report-file note fresh escalate model effort review-model review-effort bot workspace',
     finish:'review-task auto-rework note report-file fresh escalate model effort criteria',

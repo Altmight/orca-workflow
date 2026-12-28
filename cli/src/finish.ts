@@ -142,6 +142,14 @@ function assistantText(message: Page): string {
   return views.values().next().value ?? ''
 }
 
+export function lastHelperReply(pages: Page[]) {
+  for (const page of pages.slice().reverse()) {
+    const message = reviewPage(page).rows?.findLast(row => row.role === 'assistant')
+    if (message) return assistantText(message)
+  }
+  return ''
+}
+
 export function extractReviewVerdict(pages: Page[]) {
   let text = ''
   const clipped = pages.some(page => pageSources(page).some(indicatesClipping))

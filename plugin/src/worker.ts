@@ -724,7 +724,9 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     // Orca reserves ORCA_* in hook env. Pass a portable alias and the opaque
     // workspace identity, avoiding injection of local paths into WSL/SSH.
     return next({ ...event, env: {
-      ...event.env, TRIAD_WF_MODE: mode, TRIAD_WF_WORKSPACE: target.id,
+      ...event.env,
+      ...(/\[(?:triad-wf|orca-wf) role=(?:sub-)?helper\b/i.test(event.command) ? { TRIAD_WF_ROLE: 'sub-helper' } : {}),
+      TRIAD_WF_MODE: mode, TRIAD_WF_WORKSPACE: target.id,
       TRIAD_WF_LEADER: profile.roles.leader, TRIAD_WF_COLLABORATORS: profile.collaborators.join(',')
     } })
   })
@@ -734,7 +736,8 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     const resolved = resolve(config, terminalTarget(config, event))
     const decision = promptPolicy(resolved.mode, event.prompt)
     if (decision?.deny) return { deny: decision.deny }
-    const addendum = formatPromptPolicyAddendum(resolved)
+    // A helper never needs the parent roster or its delegation policy.
+    const addendum = /^\[triad-wf role=sub-helper\b/.test(event.prompt) ? null : formatPromptPolicyAddendum(resolved)
     const prompt = decision?.prompt ?? event.prompt
     if (addendum || decision?.prompt) return next({ ...event, prompt: addendum ? prompt + '\n' + addendum : prompt })
   })

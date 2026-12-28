@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { actionArgs } from '../../plugin/src/actions.ts'
-import { promptPolicy, reviewHeader } from '../../plugin/src/policy.ts'
+import { promptPolicy, helperReviewHeader } from '../../plugin/src/policy.ts'
 import { applyRoleChange, normalizeProfile, presetProfile } from '../../plugin/src/collaboration.ts'
 import { dispatch } from '../src/dispatch.ts'
 import { parse } from '../src/arguments.ts'
@@ -104,7 +104,7 @@ for (const source of ['default', 'stored', 'explicit']) test('dispatch review cr
   const result = f.run('dispatch','review','--dev-task','dev',
     ...(source === 'explicit' ? ['--criteria', 'explicit'] : [])) as Task
   const spec = flag(f.calls.at(-1)!,'--spec')!
-  assert.ok(spec.startsWith(reviewHeader + '\nTask: '))
+  assert.ok(spec.startsWith(helperReviewHeader + '\nTask: '))
   assert.match(spec,/Scope to audit .*src.*tests/)
   assert.equal(promptPolicy('team',spec),undefined)
   if (source !== 'default') assert.equal(result.criteria,source)
@@ -165,7 +165,7 @@ for (const launch of ['dispatch review','advance']) {
     const args = calls.at(-1)!
     assert.equal(args[0],'worker-start')
     assert.equal(flag(args,'--agent'),'dsh')
-    assert.equal(flag(args,'--spec')?.split('\n')[0],'[triad-wf role=review delegation=forbidden READ-ONLY]')
+    assert.equal(flag(args,'--spec')?.split('\n')[0],'[triad-wf role=review delegation=helper-readonly READ-ONLY]')
     assert.equal(reviewer.agent,'dsh')
     assert.notEqual(reviewer.dispatchId,task.dispatchId)
     assert.notEqual(reviewer.orcaTaskId,task.orcaTaskId)
@@ -1050,7 +1050,7 @@ test('Git serial current, parallel child, exact independent review and parent au
   assert.equal(flag(calls[3],'--worktree'),second.worktree)
   assert.equal(flag(calls[3],'--agent'),'codex')
   assert.ok(!calls[3].includes('--terminal'))
-  assert.match(flag(calls[3],'--spec')!,/^\[triad-wf role=review delegation=forbidden READ-ONLY\]/)
+  assert.match(flag(calls[3],'--spec')!,/^\[triad-wf role=review delegation=helper-readonly READ-ONLY\]/)
   assert.throws(() => sub(r.id),/Only a dev/)
   assert.equal(bin('dispatch','sub-research','--parent-task',r.id,'--goal','read').status,1)
   assert.throws(() => sub('missing'), /Unknown/)

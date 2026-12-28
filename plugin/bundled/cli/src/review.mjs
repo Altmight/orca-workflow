@@ -1,6 +1,7 @@
 import { collaborators } from '../../plugin/src/collaboration.mjs'
 import { readSettledVerdict, readVerdict } from './finish.mjs'
 import {               orcaCli, showWorker, successful } from './orca-adapter.mjs'
+import { retireHelpers } from './sub-helper.mjs'
 import { packet, rework } from './rework.mjs'
 import { activeDev, assertUnchanged, available, release, task, transaction,                       } from './state.mjs'
 import { afterVerification, prepareVerification } from './verification.mjs'
@@ -17,7 +18,7 @@ export function latestReview(state       , dev      ) {
 
 function independent(state       , dev      , review      ) {
   if (review.role !== 'review' || review.parent !== dev.id || latestReview(state,dev)?.id !== review.id ||
-      !collaborators.includes(review.agent) ||
+      !collaborators.some(id => id === review.agent) ||
       (review.dispatchId && review.dispatchId === dev.dispatchId) || (review.orcaTaskId && review.orcaTaskId === dev.orcaTaskId) ||
       review.cwd !== dev.cwd || review.worktree !== dev.worktree ||
       review.status === 'stale' || review.status === 'stopped') throw new Error('Missing or stale independent review')
@@ -176,6 +177,9 @@ export function finish(id        , o         , call         , polled            
   if (!o['auto-rework']) return {...result(polled ? 'review_failed' : 'review-failed'),
     reworkAdvice:advice,suggestedCommand:'orca-wf advance ' + id + ' --auto-rework',
     reworkUsed:dev.reworkUsed,reworkRemaining:dev.maxRework - dev.reworkUsed}
+  // Rework may synchronously open a human gate or throw. End the review's
+  // binding before handing control to the next revision.
+  retireHelpers(call,review.id)
   const updated = rework(dev,advice,o,call,hostCall)
   return {...result(polled ? 'rework_dispatched' : 'rework-dispatched'),trigger:'review',...reworkInfo(updated)}
 }

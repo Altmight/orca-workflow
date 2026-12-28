@@ -210,7 +210,7 @@ test('workspace matrix resolves physical bot aliases, overrides, inherited focus
   assert.deepEqual(rows.map(r => r.mode), ['duo', 'team', 'duo', 'team'])
   assert.deepEqual(rows.map(r => r.source), ['workspace', 'global', 'workspace', 'global'])
   assert.equal(rows[3].isFocused, true)
-  assert.equal(rows[0].rolesSummary, 'AGY(领袖) → DSH(开发/调研)')
+  assert.equal(rows[0].rolesSummary, 'AGY(领袖) → DSH(开发/调研/轻量执行)')
   assert.equal(buildWorkbenchData({}, config, { ...focus, key: '/bots/lead', bot: 'lead' }).workspaceMatrix[0].isFocused, true)
 })
 
@@ -286,8 +286,8 @@ test('normalization preserves valid custom profiles, role models and bot default
 })
 
 test('groups roles by agent in pipeline order', () => {
-  assert.equal(formatRoleChain(team), 'AGY(领袖) → Codex(开发/审阅) · DSH(调研)')
-  assert.equal(formatRoleChain(applyRoleChange(team, 'research', 'codex')), 'AGY(领袖) → Codex(开发/审阅/调研)')
+  assert.equal(formatRoleChain(team), 'AGY(领袖) → Codex(开发/审阅) · DSH(调研/轻量执行)')
+  assert.equal(formatRoleChain(applyRoleChange(team, 'research', 'codex')), 'AGY(领袖) → Codex(开发/审阅/调研) · DSH(轻量执行)')
   assert.equal(formatRoleChain({ ...team, enabled: false }), 'Solo (关闭)')
 })
 
@@ -376,5 +376,24 @@ test('workspace filtering resolves parent traversals before testing path boundar
       fromSettings(), { displayName: 'focused', path: root })
     assert.equal(!!roleActivity.research, expected, root + ' vs ' + task)
     assert.equal(pathsOverlap(task, root), expected)
+  }
+})
+
+test('legacy global, workspace and bot profiles retain presets and gain a separate Flash helper', () => {
+  const legacy = (profile: typeof team) => {
+    const { helper, ...roles } = profile.roles
+    return {...profile,roles,roleModels:{research:{model:'pro',effort:'high'}}}
+  }
+  const {config,repaired} = normalizeRuntimeConfig({collaboration:{
+    version:1,global:legacy(team),workspaces:{'/work':legacy(duo),'bot:lead':legacy(team)}
+  }})
+  assert.equal(repaired,false)
+  const store = config.collaboration!
+  assert.equal(store.global.preset,'team')
+  assert.equal(store.workspaces['/work'].preset,'duo')
+  for (const p of [store.global,...Object.values(store.workspaces)]) {
+    assert.equal(p.roles.helper,'dsh')
+    assert.equal(p.roleModels?.helper?.model,'deepseek-flash')
+    assert.deepEqual(p.roleModels?.research,{model:'pro',effort:'high'})
   }
 })

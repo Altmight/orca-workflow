@@ -1,11 +1,16 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
-import { hostRows, orcaCli } from './orca-adapter.mjs'
+import {               hostRows, orcaCli } from './orca-adapter.mjs'
 
 
 const file = (path        ) => statSync(path,{throwIfNoEntry:false})?.isFile()
 const lines = (path        ) => existsSync(path) ? readFileSync(path,'utf8').replace(/^\uFEFF/,'').split(/\r?\n/) : []
+
+export function checkHelperInstalled(agent        , runCli         ) {
+  const agents = hostRows(runCli(['agent','installed'],process.cwd()), 'agents')
+  if (!agents.some(row => row.id === agent)) throw new Error(agent + ' not installed')
+}
 
 export function checkAntigravityPreflight(runCli = orcaCli)        {
   const agents = hostRows(runCli(['agent','installed']), 'agents')

@@ -29,6 +29,12 @@ const savedAgents = new Set<unknown>([...collaborators, ...legacyAgents])
 function matchesProfile(input: unknown, profile: CollaborationProfile) {
   if (matches(input, profile)) return true
   if (!isRecord(input) || !isRecord(input.roles) || !Array.isArray(input.collaborators)) return false
+  if (!Object.hasOwn(input.roles, 'helper') && Object.hasOwn(input.roles, 'leader')) {
+    // Only fill the new fields. Other malformed metadata must still trigger repair.
+    const models = input.roleModels === undefined || isRecord(input.roleModels)
+      ? { helper: profile.roleModels?.helper, ...map(input.roleModels) } : input.roleModels
+    return matchesProfile({ ...input, roles: { ...input.roles, helper: profile.roles.helper }, roleModels: models }, profile)
+  }
   const roles = Object.entries(input.roles)
   if (!input.collaborators.every(id => savedAgents.has(id))) return false
   for (const [role, id] of roles) {
@@ -75,6 +81,10 @@ export function normalizeRuntimeConfig(input: unknown) {
       const value = profile[field]
       if (typeof value === 'string' && value.trim()) config.profiles[role][field] = value.trim()
     }
+  }
+  for (const field of ['maxReadonlyPerParent', 'maxWritablePerParent'] as const) {
+    const limit = data[field]
+    if (typeof limit === 'number' && Number.isSafeInteger(limit) && limit >= 0) config[field] = limit
   }
   let repaired = !isRecord(input) || Object.entries(config).some(([key, value]) =>
     Object.hasOwn(data, key) && !matches(data[key], value))

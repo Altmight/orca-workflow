@@ -67,6 +67,7 @@ export type PanelStateSnapshot = {
   runtime: { activeAgents: number; activeTasks: number; pendingReviews: number; frozenLocks: number; pendingGates: number }
   agents: LiveAgent[]
   totalAgents: number
+  helperFallback?: string
   roleActivity: Partial<Record<Role, number>>
   gates: WorkflowNotice[]
   frozenItems: WorkflowNotice[]

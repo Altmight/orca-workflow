@@ -135,7 +135,7 @@ test('bundled dispatch review passes the real prompt hook with ' + (criteria ? '
     execute(['dispatch','dev','--task','build','--cwd',cwd,'--model','mock','--goal','Check writable paths are enforced',
       '--writable','src',...(criteria ? ['--criteria',criteria] : [])], call)
     atomicWrite(join(cwd,'src'), 'changed')
-    execute(['dispatch','review','--dev-task','build'], call)
+    execute(['dispatch','review','--dev-task','build','--delegation','forbidden'], call)
     const spec = specs[1]
     assert.ok(spec.startsWith(reviewHeader + '\nTask: '))
     assert.match(spec, /Scope to audit .*"src"/)
@@ -2760,3 +2760,32 @@ test('watch failures close the broken watcher, restart and cancel pending retrie
   assert.equal(attempts, 2)
   assert.equal(closes, 2)
 })
+
+test('review has one narrow read-only option and helper headers cannot delegate', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text:string) => worker.hooks.fire('agent.prompt.before',prompt(text))
+  const narrow = '[triad-wf role=review delegation=helper-readonly READ-ONLY]'
+  assert.equal((await fire(narrow)).kind,'continue')
+  for (const delegation of ['helper-readonly','forbidden']) {
+    const header = '[triad-wf role=review delegation=' + delegation + ' READ-ONLY]'
+    for (const key of ['allowWrites','allowEdits','allowWrite','allowEdit']) {
+      assert.equal((await fire(header + '\n' + key + ': true')).kind,'deny',key)
+      assert.equal((await fire(header.replace(']', ' ' + key + '=true]'))).kind,'deny',key)
+    }
+  }
+  for (const extra of ['access: write','edit: true','writable: [src]','delegation=forbidden','allowDelegation: true']) {
+    assert.equal((await fire(narrow + '\n' + extra)).kind,'deny',extra)
+  }
+  for (const role of ['helper','sub-helper','review']) {
+    for (const value of ['auto','required',...(role === 'review' ? [] : ['helper-readonly'])]) {
+      assert.equal((await fire('[triad-wf role=' + role + ' delegation=' + value + ' READ-ONLY]')).kind,'deny')
+    }
+    assert.equal((await fire('[triad-wf role=' + role + ' delegation=forbidden READ-ONLY]')).kind,'continue')
+  }
+  for (const role of ['sub-helper','sub-research']) {
+    assert.equal((await fire('[triad-wf role=' + role + ' parentRole=helper delegation=forbidden READ-ONLY]')).kind,'deny')
+  }
+  assert.equal((await fire('[triad-wf role=sub-helper]')).kind,'deny')
+  assert.equal((await fire('[triad-wf role=review delegation=helper-readonly]')).kind,'deny')
+  assert.equal((await fire('[triad-wf role=sub-helper delegation=forbidden]')).kind,'continue')
+}))

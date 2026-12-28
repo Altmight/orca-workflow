@@ -90,6 +90,18 @@ export function atomicWrite(file        , text        ) {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 export function task(state       , id        ) {
   if (!Object.hasOwn(state.tasks, id)) throw new Error('Unknown task: ' + id)
   return state.tasks[id]
@@ -116,6 +128,12 @@ export function available(t      ) {
   return t
 }
 
+export function assertNoHelperWriter(state       , id        ) {
+  const writer = Object.values(state.tasks).find(t => t.parent === id && t.role === 'sub-helper' && t.writable.length &&
+    (t.status === 'active' || isFrozen(state,t)))
+  if (writer) throw new Error('Writable helper still active. Settle or stop ' + writer.id + ' first.')
+}
+
 export function activeDev(state       , id        , expected       , completingReview         ) {
   const dev = task(state,id)
   if (isFrozen(state,dev)) {
@@ -126,6 +144,7 @@ export function activeDev(state       , id        , expected       , completingR
   if (dev.status !== 'active' || dev.role !== 'dev') throw new Error('Expected active dev task')
   if (Object.values(state.tasks).some(t => t.parent === id && t.role === 'review' &&
       t.operation === 'worker-start' && t.id !== completingReview)) throw new Error('Review launch in progress for ' + id)
+  assertNoHelperWriter(state,id)
   if (Object.entries(state.locks).some(([path,owner]) => owner !== id && overlaps(path,dev.cwd))) {
     throw new Error('Conflicting write lock for ' + id)
   }
@@ -140,7 +159,7 @@ export function assertUnchanged(current      , expected      ) {
 
 export function freeze(state       , t      , reason        , actualPath = t.cwd, candidates           = []) {
   t.status = 'FROZEN'
-  for (const key of new Set([t.workspace,t.cwd,actualPath,...candidates])) {
+  if (t.role !== 'sub-helper') for (const key of new Set([t.workspace,t.cwd,actualPath,...candidates])) {
     const ids = state.frozen[key] ??= []
     if (!ids.includes(t.id)) ids.push(t.id)
   }
@@ -329,7 +348,7 @@ function applyRecovery(state       , t      , recovery          ) {
     }
   }
   const parent = t.parent && state.tasks[t.parent]
-  if (parent && !parent.children.includes(t.id)) parent.children.push(t.id)
+  if (parent && t.role !== 'sub-helper' && !parent.children.includes(t.id)) parent.children.push(t.id)
   freeze(state,t,conflict ? reason + '. ' + conflict : reason,path,recovery.paths)
 }
 

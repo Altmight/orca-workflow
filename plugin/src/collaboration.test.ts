@@ -14,11 +14,11 @@ const resolve = (global: CollaborationProfile) => resolveCollaboration({
 test('presets enforce the canonical roster, roles and delegation and remember solo preferences', () => {
   assert.deepEqual(team, {
     enabled: true, preset: 'team', collaborators: ['antigravity', 'codex', 'dsh'],
-    roles: { leader: 'antigravity', dev: 'codex', review: 'codex', research: 'dsh' }, delegation: 'auto'
+    roles: { leader: 'antigravity', dev: 'codex', review: 'codex', research: 'dsh', helper: 'dsh' }, delegation: 'auto'
   })
   assert.deepEqual(duo, {
     enabled: true, preset: 'duo', collaborators: ['antigravity', 'dsh'],
-    roles: { leader: 'antigravity', dev: 'dsh', review: 'none', research: 'dsh' }, delegation: 'forbidden'
+    roles: { leader: 'antigravity', dev: 'dsh', review: 'none', research: 'dsh', helper: 'dsh' }, delegation: 'forbidden'
   })
   assert.deepEqual(normalizeProfile({ ...duo, preset: 'team' }), team)
   assert.deepEqual(normalizeProfile({ ...team, preset: 'duo' }), duo)
@@ -36,7 +36,7 @@ test('normalization filters malformed values, sorts collaborators and repairs in
   })
   assert.deepEqual(profile.collaborators, ['antigravity', 'dsh'])
   assert.equal(profile.delegation, 'auto')
-  assert.deepEqual(profile.roles, { leader: 'antigravity', dev: 'dsh', review: 'dsh', research: 'none' })
+  assert.deepEqual(profile.roles, { leader: 'antigravity', dev: 'dsh', review: 'dsh', research: 'none', helper: 'dsh' })
   const store = normalizeStore({ workspaces: { x: profile, y: null, z: 'broken' } }, 'duo')
   assert.deepEqual(store.global, duo)
   assert.deepEqual(Object.keys(store.workspaces), ['x'])
@@ -54,7 +54,7 @@ test('partial custom profiles inherit omitted roles while legacy leaders and rem
   const legacy = normalizeProfile({ preset: 'custom', roles: { dev: 'claude' } }, fallback)
   assert.deepEqual(legacy.roles, { ...fallback.roles, leader: 'antigravity', dev: 'codex' })
   const limited = normalizeProfile({ preset: 'custom', collaborators: ['codex'], roles: { leader: 'codex' } }, fallback)
-  assert.deepEqual(limited.roles, { leader: 'codex', dev: 'codex', review: 'none', research: 'codex' })
+  assert.deepEqual(limited.roles, { leader: 'codex', dev: 'codex', review: 'none', research: 'codex', helper: 'dsh' })
 })
 
 test('roster edits reassign absent agents and fill available roles without mutating presets', () => {
@@ -65,14 +65,14 @@ test('roster edits reassign absent agents and fill available roles without mutat
   assert.equal(deriveMode(withoutReview), 'duo')
   assert.deepEqual(withoutReview.roles, duo.roles)
   const soloDsh = applyCollaboratorToggle(duo, 'antigravity', false)
-  assert.deepEqual(soloDsh.roles, { leader: 'dsh', dev: 'dsh', review: 'none', research: 'dsh' })
+  assert.deepEqual(soloDsh.roles, { leader: 'dsh', dev: 'dsh', review: 'none', research: 'dsh', helper: 'dsh' })
   assert.deepEqual(soloDsh.collaborators, ['dsh'])
   assert.equal(deriveMode(soloDsh), 'duo')
   const empty = applyCollaboratorToggle(soloDsh, 'dsh', false)
   assert.equal(deriveMode(empty), 'team')
-  assert.deepEqual(empty.roles, { leader: 'none', dev: 'none', review: 'none', research: 'none' })
+  assert.deepEqual(empty.roles, { leader: 'none', dev: 'none', review: 'none', research: 'none', helper: 'none' })
   const added = applyCollaboratorToggle(empty, 'antigravity', true)
-  assert.deepEqual(added.roles, { leader: 'antigravity', dev: 'antigravity', review: 'antigravity', research: 'antigravity' })
+  assert.deepEqual(added.roles, { leader: 'antigravity', dev: 'antigravity', review: 'antigravity', research: 'antigravity', helper: 'antigravity' })
   assert.deepEqual(team, presetProfile('team'))
 })
 
@@ -105,7 +105,7 @@ test('role changes add the agent and disabling a sole role removes its agent', (
 })
 
 test('status tracks occupied roles, including custom rosters with a staged checkbox', () => {
-  const next = applyRoleChange(team, 'research', 'codex')
+  const next = applyRoleChange(applyRoleChange(team, 'research', 'codex'), 'helper', 'codex')
   assert.deepEqual(next.collaborators, ['antigravity', 'codex'])
   const staged = applyCollaboratorToggle(next, 'dsh', true)
   assert.deepEqual(staged.collaborators, [...collaborators])
@@ -114,7 +114,7 @@ test('status tracks occupied roles, including custom rosters with a staged check
   const shared = applyRoleChange(duo, 'research', 'codex')
   assert.ok(shared.collaborators.includes('dsh'))
   let empty = next
-  for (const role of ['research', 'leader', 'review', 'dev'] as const) empty = applyRoleChange(empty, role, 'none')
+  for (const role of ['helper', 'research', 'leader', 'review', 'dev'] as const) empty = applyRoleChange(empty, role, 'none')
   assert.deepEqual(empty.collaborators, [])
   assert.equal(formatStatusBar(resolve(empty)).text, 'Triad: CUSTOM · Solo')
   assert.equal(formatStatusBar(resolve({ ...empty, collaborators: ['dsh'] })).text, 'Triad: CUSTOM · DSH')
@@ -126,17 +126,17 @@ test('migration recognizes AGY aliases, keeps an explicit empty leader and repai
     roles: { leader: 'none', dev: 'agy', review: 'agy', research: 'claude' } }
   const profile = normalizeProfile(input)
   assert.deepEqual(profile.collaborators, ['antigravity', 'codex'])
-  assert.deepEqual(profile.roles, { leader: 'none', dev: 'antigravity', review: 'antigravity', research: 'codex' })
+  assert.deepEqual(profile.roles, { leader: 'none', dev: 'antigravity', review: 'antigravity', research: 'codex', helper: 'dsh' })
   assert.equal(normalizeProfile({ ...input, roles: { leader: 'agy' } }).roles.leader, 'antigravity')
   const repaired = normalizeProfile({ preset: 'custom', collaborators: ['claude', 'dsh'],
     roles: { leader: 'claude', dev: 'claude', review: 'claude', research: 'claude' } })
   assert.deepEqual(repaired.collaborators, ['dsh'])
-  assert.deepEqual(repaired.roles, { leader: 'dsh', dev: 'dsh', review: 'dsh', research: 'dsh' })
+  assert.deepEqual(repaired.roles, { leader: 'dsh', dev: 'dsh', review: 'dsh', research: 'dsh', helper: 'dsh' })
   assert.equal(deriveMode(applyRoleChange(duo, 'research', 'none')), 'duo')
   assert.equal(deriveMode(applyRoleChange(duo, 'research', 'antigravity')), 'team')
   assert.equal(deriveMode(applyRoleChange(duo, 'leader', 'codex')), 'team')
   assert.equal(formatPromptPolicyAddendum(resolve(applyRoleChange(team, 'leader', 'codex'))),
-    'Triad leader=codex collaborators=codex+dsh dev=codex review=codex research=dsh researchDelegation=auto')
+    'Triad leader=codex collaborators=codex+dsh dev=codex review=codex research=dsh helper=dsh researchDelegation=auto')
 })
 
 test('explicit structured overrides win over legacy overrides then global settings', () => {

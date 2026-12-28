@@ -3,10 +3,11 @@ import {
   RadioGroup, Row, Select, Stack, Table, Text
 } from 'orca'
 import {
-  missingTeamReviewer, applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, retainAssignedModels, collaborators, eligible, names, presetProfile,
+  helperModel, missingTeamReviewer, applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, retainAssignedModels, collaborators, eligible, names, presetProfile,
   type CollaborationProfile, type DelegationPolicy, type Role, type RoleAgent
 } from './collaboration'
 import type { PanelStateSnapshot, Scope, SyncOrcaPreview, AgentModelsState } from './protocol'
+import { flashModel } from './models'
 import { driftChanges } from './workbench'
 import { clearNotice, confirmingSync, runAction, saving, submit, receive, error } from './panel-state'
 
@@ -29,7 +30,7 @@ const descriptions = {
   codex: '代码实现、独立审阅或规划协作',
   dsh: '只读源码调研 / 轻量开发（亦可担任领袖或独立审阅）'
 }
-const roleLabels = { leader: '领袖 / 计划者', dev: '开发协作者', review: '独立审阅协作者', research: '只读调研协作者' }
+const roleLabels = { leader: '领袖 / 计划者', dev: '开发协作者', review: '独立审阅协作者', research: '只读调研协作者', helper: '轻量执行协作者' }
 
 async function reprobe() {
   try {
@@ -56,8 +57,10 @@ function roleCard(role: Role, profile: CollaborationProfile, catalog: AgentModel
   const title = roleLabels[role]
   const agent = profile.roles[role]
   const models = agent === 'none' ? [] : catalog.agents[agent]?.models ?? []
-  const saved = profile.roleModels?.[role]
-  const defaultModel = models.find(m => m.isDefault) ?? models[0]
+  const selection = profile.roleModels?.[role]
+  const flash = role === 'helper' && agent === 'dsh' ? flashModel(models) : undefined
+  const saved = flash && selection?.model === helperModel ? { ...selection, model: flash.id } : selection
+  const defaultModel = role === 'helper' && agent === 'dsh' ? flash : models.find(m => m.isDefault) ?? models[0]
   const selected = (value?: string) => value ? models.find(m => m.id === value) : defaultModel
   const efforts = selected(saved?.model)?.efforts ?? []
   // Orca rejects empty Select IDs. Keep the UI-only ID distinct from opaque saved values.
@@ -144,7 +147,7 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
         </Stack>
         {missingTeamReviewer(profile) && <Callout tone="warning">Team 模式必须独立审阅。请先分配审阅协作者，否则无法启动开发任务。</Callout>}
         {probeHeader(snapshot.agentModels)}
-        {(['leader', 'dev', 'review', 'research'] as const).map(role => roleCard(role, profile, snapshot.agentModels, edit))}
+        {(['leader', 'dev', 'review', 'research', 'helper'] as const).map(role => roleCard(role, profile, snapshot.agentModels, edit))}
         <Select label="调研委派策略 (Delegation)" value={profile.delegation} disabled={busy} options={[
           { value: 'auto', label: '自动 (auto)' }, { value: 'required', label: '必须 (required)' },
           { value: 'forbidden', label: '禁止 (forbidden)' }

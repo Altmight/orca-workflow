@@ -60,7 +60,20 @@ with `orca orchestration worker-list` before unfreezing. Once settled use
 Dev edits only assigned paths. In team, auto permits useful research and
 required mandates it. Run `orca-wf dispatch sub-research --parent-task <id> --goal <question>`
 using the active dev task ID. Verify returned evidence. Report blockers if
-required research fails. Never delegate in review, duo or forbidden mode.
+required research fails. Never delegate in duo or forbidden mode.
+
+The fifth role `helper` handles repetitive work. Run
+`orca-wf dispatch sub-helper --parent-task <id> --readonly --goal "..." --wait --json`.
+Reviews with `delegation=helper-readonly` may reuse one isolated read-only helper
+per review. Cite exit codes and file:line evidence and personally verify risky
+findings and core fail conclusions. Only a delegating dev can replace
+`--readonly` with `--writable <subpaths...>` inside its scope. Pause other edits
+while that single write lock is held. Inspect and revert out-of-scope changes
+reported by the snapshot check. Use `settle <helperTaskId>` after timeout.
+Defaults allow six reads including follow-ups and three writes per parent.
+DSH Flash may fall back to Codex (Luna, Sol, default) only before launch.
+Helpers never delegate. Return a compact `ORCA_WF_HELPER_JSON` brief as requested.
+
 A fresh review is READ-ONLY. Inspect the changes and report remaining risk.
 Return only this fenced block with one line of JSON. Keep the entire reply
 under 900 characters to avoid clipping. Choose one verdict, give concise

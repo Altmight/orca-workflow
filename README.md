@@ -26,7 +26,7 @@ prompt rules still require appropriate host permissions and sandboxing.
 ## Collaboration profiles
 
 Open **Triad Collaboration** in the right sidebar. The single view starts with
-**分工与状态**, showing the effective preset, four role assignments, models,
+**分工与状态**, showing the effective preset, five role assignments, models,
 effort, live Orca agents and workflow counts for the focused workspace.
 Gate and freeze notices are read-only. The Leader handles rework decisions
 and recovery in the main chat or CLI.
@@ -43,15 +43,15 @@ both `provider/model` and Orca's JSON pair IDs.
 The status bar and launch and prompt hooks reflect the saved profile. The CLI reads
 `~/.orca-workflow/runtime-config.json` when selecting each worker.
 
-| Preset | Leader / Planner | Dev | Independent review | Read-only research | Research delegation |
-| --- | --- | --- | --- | --- | --- |
-| Team | AGY | Codex | Codex | DSH | Auto |
-| Duo | AGY | DSH | None | DSH | Forbidden |
+| Preset | Leader / Planner | Dev | Independent review | Read-only research | Helper | Research delegation |
+| --- | --- | --- | --- | --- | --- | --- |
+| Team | AGY | Codex | Codex | DSH | DSH Flash | Auto |
+| Duo | AGY | DSH | None | DSH | DSH Flash | Forbidden |
 
-In **Custom**, AGY, Codex and DSH can each fill any of the four roles.
+In **Custom**, AGY, Codex and DSH can each fill any of the five roles.
 The Team and Duo defaults above stay unchanged. Choose **None** to disable
 a role. Saving a custom assignment updates the status bar to `CUSTOM` with
-the agents holding roles. Moving research from DSH to Codex in Team leaves
+the agents holding roles. Moving research and helper from DSH to Codex in Team leaves
 `Triad: CUSTOM · AGY+Codex`. Check the effective assignments with `orca-wf mode show --json`.
 
 Choose one scope per command. `orca-wf mode set team --bot scholar` sets
@@ -155,7 +155,7 @@ orca-wf review-result --dev-task parser --review-task "$review" --verdict "$verd
 
 List reusable scopes, checks and review criteria with `orca-wf recipes --cwd . --json`.
 For example, use `dispatch dev --recipe node-cli` and override individual
-defaults with explicit flags. Add `--deps facts,task_123` to any dispatch
+defaults with explicit flags. Add `--deps facts,task_123` to a dev dispatch
 to let Orca track prerequisites.
 
 Use `--from-bot` for bot-initiated development. For a new child worktree,
@@ -163,7 +163,20 @@ the CLI looks up the exact registered Git root. Use `--repo id:<id>` to
 select a repository explicitly. Developer delegation can be
 auto, required or forbidden. Reviews use the configured reviewer (Codex by
 default in Team, or AGY, Codex or DSH in Custom). Each review starts a fresh,
-independent worker with `READ-ONLY` and `delegation=forbidden`.
+independent worker with `READ-ONLY` and `delegation=helper-readonly`.
+Use `dispatch review --delegation forbidden` to disallow helpers too.
+
+The fifth role **helper** (轻量执行协作者) has independent model and effort settings.
+For a batch search, run `orca-wf dispatch sub-helper --parent-task parser --readonly --goal "List parser fixtures" --wait --json`.
+Reviews may reuse one read-only session per revision. Cite exit codes and
+file:line evidence and verify critical conclusions personally. Only delegating
+developers may request a writable subset. One writer runs per parent and
+snapshot checks report edits outside the subset. Pause other edits until it settles.
+The default limits are six read-only requests and three writes per parent.
+If DSH Flash is unavailable before launch, the CLI tries Codex with
+`gpt-6-luna`, then `gpt-6.2-sol`, then the catalog default. Check
+[helper results and recovery](cli/README.md#lightweight-helpers) before continuing.
+
 Default review criteria cover spec and scope first, then quality and regressions.
 The prompt hook checks permissions in the opening header. Scope and criteria
 in the body can describe writes without granting them. Only selected read-only

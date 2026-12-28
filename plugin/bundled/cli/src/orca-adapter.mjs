@@ -593,6 +593,18 @@ export function workerReportRows(report                    , send = false) {
   return rows
 }
 
+// Only current worker and settlement records can supply a process exit code.
+// Ignore history, transcripts and the separate stop/release operations.
+export function workerFailureExit(report                    ) {
+  let failure
+  visitWorkerRows(report,false,row => {
+    const raw = row.exitCode
+    const code = typeof raw === 'string' && /^-?\d+$/.test(raw) ? Number(raw) : raw
+    if (Number.isSafeInteger(code) && code !== 0) failure ??= code
+  },new Set([...WORKER_METADATA,'settlement']))
+  return failure
+}
+
 // A release can fail independently of the worker. Inspect its own result
 // envelopes without mistaking an embedded failed worker for a failed release.
 function releaseRefused(releases           ) {
@@ -773,13 +785,18 @@ function sendStatusField(key        , parent        ) {
 }
 
 // Check the field itself before the walker flattens arrays or skips shared objects.
-function allowSendField(_owner        , key        , value         , parent        ) {
+function allowSendField(owner        , key        , value         , parent        ) {
   // IDs cannot prove delivery against a contradictory or unrecognized
   // outcome. Validate each declared status, including outer envelopes.
   if (sendStatusField(key,parent)) {
     if (/^delivery$/i.test(key) && (plainRecord(value) || value === true)) return true
     if (Array.isArray(value)) return value.length > 0
     const signal = normalizeLifecycle(value)
+    // Orca reports the replacement worker's readiness on a reopened send.
+    // This is never a delivery acknowledgement by itself. delivery() still
+    // requires a new dispatch and task on the follow-up receipt.
+    if (key === 'state' && signal === 'ready' && plainRecord(owner) &&
+        FOLLOW_UP_STATES.has(normalizeLifecycle(owner.delivery) ?? '')) return true
     return signal !== undefined && (SEND_SUCCESS_STATES.has(signal) ||
       (/(?:kind|stage|phase|type)$/i.test(key) && SEND_MODES.has(signal)))
   }
@@ -929,7 +946,7 @@ export function delivery(report        , priorDispatch         ) {
   const complete = scanOrcaValues(report,row => {
     if (!plainRecord(row)) return
     if (priorDispatch) {
-      for (const key of ['recipient','to','target']) {
+      for (const key of ['recipient','to','target','followUpOf']) {
         if (!Object.hasOwn(row,key)) continue
         const address = row[key]
         if (typeof address !== 'string' || address.replace(/^dispatch:/i,'') !== priorDispatch) {
@@ -979,9 +996,20 @@ function transportEvidence(value         , field        , launch = false) {
   return transportFailure(value,launch)
 }
 
-function uncertainStart(value         ) {
+// Positive launch evidence is normal on success but vetoes any retry after
+// a refusal, even when the host has not supplied either worker ID yet.
+function contradictsRefusal(key        , value         , parent        ) {
+  if (value === true && /^(?:ok|success|succeeded|accepted|started|launched|spawned|active|running|live|exited)$/i.test(key)) return true
+  if (!LIFECYCLE_FIELDS.has(key) && !structuredOutcome(key,parent)) return false
+  const signal = normalizeLifecycle(value)
+  return !!signal && (ACTIVE_SIGNALS.has(signal) ||
+    /^(?:accepted|started|launched|spawned|succeeded|completed|settled|exited|reclaimable|released)$/.test(signal))
+}
+
+function uncertainStart(value         , refusal = false) {
   let uncertain = false
-  const complete = scanOrcaValues(value,(v,key) => {
+  const complete = scanOrcaValues(value,(v,key,parent) => {
+    if (refusal && contradictsRefusal(key,v,parent)) uncertain = true
     if ((key === 'signal' && v) || transportEvidence(v,key,true)) uncertain = true
     if (/(?:status|state|outcome|code|stage)$/i.test(key) && normalizeLifecycle(v) === 'unknown') uncertain = true
   },(owner,key) => {
@@ -1251,11 +1279,19 @@ export function startWorker(call         , args          , cwd        ) {
       const task = ids.taskId ?? record.orcaTaskId
       if (nativeId(task)) taskId ??= task
     },(_owner,key) => !key || WORKER_METADATA.has(key) || ERROR_WRAPPERS.has(key) ? true : 'skip',true)
-    if (complete && !reply && !dispatchId && !taskId && !uncertainStart(error)) {
+    if (complete && !reply && !dispatchId && !taskId && !uncertainStart(error,true)) {
       const refusal = effortRefusal(error,args)
       if (refusal) {
         if (cleanEffortRefusal(error)) throw new UnsupportedEffort(refusal,{cause:error})
       } else if (prelaunchRefusal(error)) throw error
+      // These agent-specific refusals are safe only after the same transport
+      // and candidate-identity vetoes as all other pre-launch failures.
+      else if (args.includes('--agent') && args[args.indexOf('--agent')+1] === 'dsh' &&
+          args[args.indexOf('--spec')+1]?.startsWith('[triad-wf role=sub-helper ') &&
+          error instanceof Error && (
+            ('code' in error && typeof error.code === 'string' &&
+              /^(?:agent_not_installed|agent_unavailable|auth_required|missing_credentials|unauthenticated)$/i.test(error.code)) ||
+            (!('payload' in error) && /^dsh (?:is )?not (?:installed|signed in|logged in)\.?$/i.test(error.message)))) throw error
     }
     const failure = new UncertainStart('Uncertain worker-start outcome: ' + String(error),{cause:error})
     failure.dispatchId = dispatchId

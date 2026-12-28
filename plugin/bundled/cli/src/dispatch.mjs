@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.mjs'
-import { reviewHeader,                    } from '../../plugin/src/policy.mjs'
+import { botName, helperReviewHeader, reviewHeader,                    } from '../../plugin/src/policy.mjs'
 import { collaborators, missingTeamReviewer,                            } from '../../plugin/src/collaboration.mjs'
 
 import { dispatchModel, effortAdvice, lowerEfforts } from './models.mjs'
@@ -67,11 +67,13 @@ function preflightSelector(state       , config               , selector        
 
 export function preflight(agent               , call         , model         , hostCall          = orcaCli) {
   if ((call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1') {
+    if (agent === 'claude') return
     const check = agent === 'antigravity' ? checkAntigravityPreflight(args => hostCall(args,process.cwd()))
       : agent === 'codex' ? checkCodexPreflight() : checkDshPreflight(process.env,model)
     if (!check.ok) throw new Error('Preflight failed: ' + check.detail)
   }
 }
+
 
 
 
@@ -104,7 +106,7 @@ export function dispatch(input                          , config               ,
   const orcaDeps = o.deps?.length ? resolveDeps(state,id,o.deps) : undefined
   const recipe = dev && o.recipe ? resolveRecipe(o.recipe,cwd) : undefined
   const writable = input.writable.length ? input.writable : recipe?.writable ?? []
-  const resolved = collaborationFor(workspace)
+  const resolved = collaborationFor(workspace,parent)
   const { mode, profile: collaboration, collaborationSource = resolved.source } = resolved
   if (mode === 'off' || (review && mode !== 'team')) throw new Error('Mode ' + mode + ' does not permit ' + role + ' (collaborationSource=' + collaborationSource + ')')
   if (dev && collaboration.roles.dev !== 'none' && missingTeamReviewer(collaboration,mode)) {
@@ -114,9 +116,9 @@ export function dispatch(input                          , config               ,
   const assignment = sub ? 'research' : role
   const agent = collaboration.roles[assignment]
   if (agent === 'none') throw new Error('Disabled role: ' + assignment + '. Assign it in Triad Collaboration.')
-  if (!collaborators.includes(agent)) throw new Error('Invalid agent for ' + role + ': ' + agent)
-  const delegation = dev && mode === 'team' ? o.delegation ?? recipe?.delegation ?? collaboration.delegation ?? 'auto' : 'forbidden'
-  if (!['auto','required','forbidden'].includes(delegation)) throw new Error('Invalid delegation')
+  if (!collaborators.some(id => id === agent)) throw new Error('Invalid agent for ' + role + ': ' + agent)
+  const delegation = review ? o.delegation ?? 'helper-readonly' : dev && mode === 'team' ? o.delegation ?? recipe?.delegation ?? collaboration.delegation ?? 'auto' : 'forbidden'
+  if (!(review ? ['helper-readonly','forbidden'] : ['auto','required','forbidden']).includes(delegation)) throw new Error('Invalid delegation')
   const profileKey = dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research'
   const profile = config.profiles[profileKey]
   const roleSel = collaboration.roleModels?.[assignment]
@@ -131,7 +133,9 @@ export function dispatch(input                          , config               ,
     o.goal = readFileSync(o['goal-file'],'utf8').replace(/^\uFEFF/,'')
   }
   const goal = review ? 'Independently review ' + parent .id : required('goal')
-  const header = review ? reviewHeader : '[triad-wf role=' + role + ' delegation=' + delegation + (dev ? '' : ' READ-ONLY') + ']'
+  const collaborationBot = resolved.collaborationBot ?? botName(collaborationSource)
+  const narrow = review && delegation === 'helper-readonly'
+  const header = review ? (narrow ? helperReviewHeader : reviewHeader) : '[triad-wf role=' + role + ' delegation=' + delegation + (dev ? '' : ' READ-ONLY') + ']'
 
   const explicitWorktree = !review && !sub && Boolean(o.worktree && o.worktree !== 'current')
   let selector = review ? parent .worktree : sub ? 'current' : o.worktree || 'current'
@@ -210,6 +214,12 @@ export function dispatch(input                          , config               ,
   } else if (dev && !root) snapshot = baseline(cwd)
   const prompt = review ? goal + '. Goal: ' + parent .goal + reviewScope + '\nCriteria: ' + criteria : goal
   const spec = [header, 'Task: ' + id, prompt, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',
+    ...(narrow ? [
+      'For repetitive read-only searches or probes you may run orca-wf dispatch sub-helper --parent-task ' + id +
+        (collaborationBot ? ' --bot ' + collaborationBot : '') +
+        ' --readonly --goal "..." --wait --json. Cite helper exit codes and file:line evidence.',
+      'Personally verify high-risk findings and every core fail conclusion before returning ORCA_WF_REVIEW_JSON.'
+    ] : []),
     review ? reviewContract : 'Return a compact brief: outcome, evidence (file:line), checks, blockers. Omit raw logs.'].join('\n')
   const args = ['worker-start','--agent',agent,'--worktree',selector,'--spec',spec,'--task-title',id]
   if (repo) args.push('--repo',repo)
@@ -223,6 +233,7 @@ export function dispatch(input                          , config               ,
     id, role, agent, mode, delegation, goal, writable: dev ? writable : [], item, workspace, cwd,
     worktree: selector, dispatchId: '', orcaTaskId: '', verifyCmd:o['verify-cmd'] ?? recipe?.verifyCmd,
     deps:o.deps,orcaDeps,recipe:recipe?.name,escalate:dev && o.escalate ? true : recipe?.escalate,
+    collaborationBot,collaborationWorkspaceId:resolved.collaborationWorkspaceId,
     model,effort,effortSource,collaborationSource,criteria,reviewCriteria:dev ? criteria : undefined,
     status:'active', parent:parent?.id, children:[], baseline:snapshot, rev:1, reworkUsed:0,
     maxRework:dev ? Number(o['max-rework'] ?? recipe?.maxRework ?? 2) : 2

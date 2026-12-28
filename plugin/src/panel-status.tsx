@@ -1,19 +1,22 @@
 import { Badge, Button, Callout, Card, read, Row, Stack, Text } from 'orca'
-import { formatStatusBar, names, type Role } from './collaboration'
+import { flashModel } from './models'
+import { helperModel, helperSelection, formatStatusBar, names, type Role } from './collaboration'
 import { refresh, saving } from './panel-state'
 import type { PanelStateSnapshot } from './protocol'
 
 const roles = [
   ['leader', '领袖', '统筹中'], ['dev', '开发', '执行中'],
-  ['review', '审阅', '审阅中'], ['research', '调研', '调研中']
+  ['review', '审阅', '审阅中'], ['research', '调研', '调研中'], ['helper', '轻量执行', '执行中']
 ] as const
 
 function modelLabel(snapshot: PanelStateSnapshot, role: Role) {
   const { roles, roleModels } = snapshot.effective.profile
   const agent = roles[role]
-  const { model, effort } = roleModels?.[role] ?? {}
+  const { model, effort } = (role === 'helper' ? helperSelection(snapshot.effective.profile) : roleModels?.[role]) ?? {}
   const catalog = agent === 'none' ? undefined : snapshot.agentModels.agents[agent]
-  const label = catalog?.models.find(m => m.id === model)?.label || model || '默认'
+  const label = role === 'helper' && model === helperModel && agent === 'dsh'
+    ? flashModel(catalog?.models ?? [])?.label ?? 'DeepSeek-V4.1-Flash'
+    : catalog?.models.find(m => m.id === model)?.label || model || '默认'
   return (label.length > 28 ? label.slice(0, 27) + '…' : label) + (effort ? ' · ' + effort : '')
 }
 
@@ -37,6 +40,7 @@ export function statusCard(snapshot: PanelStateSnapshot) {
           return <Row key={role} align="center" wrap>
             <Text weight="semibold">{title + ' · ' + (agent === 'none' ? '未分配' : names[agent])}</Text>
             {agent !== 'none' && <Text muted size="sm">{modelLabel(snapshot, role)}</Text>}
+            {role === 'helper' && snapshot.helperFallback && <Badge tone="warning">{'已回退 · ' + snapshot.helperFallback}</Badge>}
             {!!roleActivity[role] && <Badge tone="success">{active}</Badge>}
           </Row>
         })}

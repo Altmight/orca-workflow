@@ -1,5 +1,5 @@
-import { collaborators,                     } from '../../plugin/src/collaboration.mjs'
-import { modelCatalog } from '../../plugin/src/models.mjs'
+import { collaborators, helperAgents,                     } from '../../plugin/src/collaboration.mjs'
+import { flashModel, modelCatalog } from '../../plugin/src/models.mjs'
 
 import { errorSignals, transient } from '../../plugin/src/transient.mjs'
 import { hostResult, orcaCli, orcaTimeoutMs,              } from './orca-adapter.mjs'
@@ -55,7 +55,8 @@ export function probeModels(agent         , workspace         , runCli          
     rows = fetch(agent)
   }
   const agents = {}
-  for (const id of collaborators) {
+  const ids = agent === 'claude' || (!agent && rows.some(row => row?.agent === 'claude')) ? helperAgents : collaborators
+  for (const id of ids) {
     let row = !agent || id === agent ? rows.find(item => item?.agent === id) : undefined
     if (process.env.ORCA_WF_NO_RETRY !== '1' && transient(row?.error, 'model-row') && Date.now() < deadline) {
       // The repair is itself the retry. Keep the original deadline and scope.
@@ -65,6 +66,18 @@ export function probeModels(agent         , workspace         , runCli          
     agents[id] = modelCatalog(id, row)
   }
   return { agents, fetchedAt: new Date().toISOString() }
+}
+
+export function helperCatalog(agent                , requested                    , fallback         ,
+  host         , cwd        ) {
+  const catalog = probeModels(agent,cwd,host).agents[agent]
+  if (catalog.error) throw new Error(catalog.error)
+  const options = catalog.models
+  const model = fallback ? (['gpt-6-luna','gpt-6.2-sol'].find(id => options.some(m => m.id === id)) ?? defaultModel(catalog))
+    : agent === 'dsh' && requested === 'deepseek-flash' ? flashModel(options)?.id ?? requested
+    : requested ?? defaultModel(catalog)
+  if (fallback && !model) throw new Error('Codex fallback unavailable: no models in catalog')
+  return { model, supported: options.find(m => m.id === model)?.efforts.map(e => e.value) ?? [] }
 }
 
 function defaultModel(catalog                   ) {

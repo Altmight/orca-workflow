@@ -15,6 +15,8 @@ export const modes = ['off', 'team', 'duo']
 
 
 
+
+
 export function isMode(value         )                {
   return modes.some(m => m === value)
 }
@@ -33,6 +35,7 @@ export function fromSettings(settings                          = {})            
     return values
   }
   return {
+    maxReadonlyPerParent: 6, maxWritablePerParent: 3,
     defaultWorkspaceMode: mode('defaultWorkspaceMode', 'off'),
     leadBotMode: mode('leadBotMode', 'team'),
     scholarBotMode: mode('scholarBotMode', 'team'),
@@ -64,6 +67,7 @@ export function taggedLaunch(command        , env                        ) {
       !!v && !/^(?:0|false)$/i.test(v))
 }
 
+export const helperReviewHeader = '[triad-wf role=review delegation=helper-readonly READ-ONLY]'
 export const reviewHeader = '[triad-wf role=review delegation=forbidden READ-ONLY]'
 
 const yamlField = /^("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|<<|[\w.-]+)\s*:\s*(.*)$/
@@ -138,7 +142,7 @@ const accessKeys = new Set([
   'capability', 'capabilities', 'filesystem', 'fs', 'fileaccess'
 ])
 const disabledKeys = new Set([
-  'write', 'writes', 'allowwrite', 'canwrite', 'allowedit', 'canedit', 'editable',
+  'write', 'writes', 'edit', 'edits', 'allowwrite', 'allowwrites', 'canwrite', 'allowedit', 'allowedits', 'canedit', 'editable',
   'delegate', 'allowdelegate', 'candelegate', 'allowdelegation'
 ])
 const permissionKeys = new Set([...accessKeys, ...disabledKeys, 'delegation', 'readonly', 'writable'])
@@ -167,6 +171,7 @@ const reviewRole = /^(?:review|"review"|'review')(?=$|[\s,])/i
 function metadata(prompt        ) {
   let tagged = false, front = '', started = false
   let standaloneYaml = false, rootIndent
+  let helper = false, helperReadonly = false, nestedHelper = false
   let review = false, readOnly = false, forbidden = false, conflict = false
   let parent
   // The immediate parent changes on each field. Keep the outer mapping
@@ -214,7 +219,12 @@ function metadata(prompt        ) {
       for (const entry of token.slice(1,-1).replace(/,\s*$/, '').split(',')) field(name, entry, {item:true})
       return
     }
+    if (key === 'parentrole' && /^(?:sub-)?helper$/.test(value)) nestedHelper = true
     if (key === 'role') {
+      if (/^(?:sub-)?helper(?:$|[\s,])/i.test(decoded)) {
+        helper = true
+        if (root) tagged = true
+      }
       const first = reviewRole.exec(decoded)
       if (root && standaloneYaml && /^(?:dev|research|sub-research)$/.test(value)) tagged = true
       // A malformed quoted role must not evade review by hiding its identity.
@@ -229,6 +239,7 @@ function metadata(prompt        ) {
     }
     if (key === 'delegation') {
       if (decoded === 'forbidden') forbidden = true
+      else if (decoded === 'helper-readonly') helperReadonly = true
       else conflict = true
     }
     // Only a scalar mode can select a workflow. Lists always describe access.
@@ -687,16 +698,22 @@ function metadata(prompt        ) {
     }
     if (!inline(line, {onMarker:!!opening, roleLine:!opening && /^role\s*=\s*review\b/i.test(line)})) break
   }
-  return tagged ? { review, conflict, readOnly, forbidden } : undefined
+  return tagged ? { review, helper, helperReadonly, nestedHelper, conflict, readOnly, forbidden } : undefined
 }
 
 export function promptPolicy(mode      , prompt        ) {
   const header = metadata(prompt)
   if (!header) return
   if (mode === 'off') return { deny: 'Triad is OFF for this workspace. Enable team or duo first.' }
+  if (header.nestedHelper || header.helper && (header.conflict || header.helperReadonly || !header.forbidden || header.review)) {
+    return { deny: 'Helpers require delegation=forbidden. Nested dispatch is disabled.' }
+  }
+  if (header.helperReadonly && (!header.review || header.forbidden || !header.readOnly)) {
+    return { deny: 'helper-readonly requires explicit READ-ONLY review and no other delegation directive.' }
+  }
   if (!header.review) return
   if (header.conflict) {
     return { deny: 'Review must be READ-ONLY with delegation=forbidden. Remove conflicting directives.' }
   }
-  if (!header.readOnly || !header.forbidden) return { prompt: reviewHeader + '\n' + prompt }
+  if (!header.readOnly || (!header.forbidden && !header.helperReadonly)) return { prompt: reviewHeader + '\n' + prompt }
 }

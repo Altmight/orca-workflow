@@ -10,7 +10,7 @@ export function directory(path: string) {
   return workspaceKey(path)
 }
 
-function contains(x: string, y: string) {
+export function contains(x: string, y: string) {
   const rel = relative(x, y)
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
 }
@@ -89,7 +89,7 @@ function digest(root: string, path: string) {
 }
 
 // An explicit undefined keeps directory snapshots comparable even after git init.
-export function baselineManifest(cwd: string, root: string | undefined): Record<string,string> {
+export function baselineManifest(cwd: string, root: string | undefined, allFiles = false): Record<string,string> {
   const entries = new Map<string,string>()
   if (root) {
     const status = git(root,['status','--porcelain=v1','-z','-uall'])!.toString().split('\0')
@@ -109,13 +109,16 @@ export function baselineManifest(cwd: string, root: string | undefined): Record<
         if (entries.has(path)) entries.set(path,entries.get(path) + entry.slice(0,tab))
       }
     }
-  } else {
+  }
+  // Helper scope covers ignored files too. Keep Git status and index hashes
+  // alongside on-disk entries so an index-only edit still counts.
+  if (!root || allFiles) {
     function visit(dir: string) {
       for (const item of readdirSync(join(cwd,dir),{withFileTypes:true})) {
-        if (['.git','node_modules','.handoff'].includes(item.name)) continue
+        if (item.name === '.git' || !allFiles && ['node_modules','.handoff'].includes(item.name)) continue
         const path = dir ? dir + '/' + item.name : item.name
         if (item.isDirectory()) visit(path)
-        else entries.set(path,digest(cwd,path))
+        else if (!entries.has(path)) entries.set(path,digest(cwd,path))
       }
     }
     visit('')
@@ -132,7 +135,7 @@ export function changedPathsSinceDev(dev: Task, root = gitRoot(dev.cwd)) {
   if (!root && !dev.manifest) return []
   const before = dev.manifest ?? {}
   const becameGit = root && startedOutsideGit(dev)
-  const after = baselineManifest(dev.cwd,becameGit ? undefined : root)
+  const after = baselineManifest(dev.cwd,becameGit ? undefined : root,dev.role === 'sub-helper')
   const changed = new Set<string>()
   if (becameGit) changed.add('.git')
   for (const name of [...Object.keys(before), ...Object.keys(after)]) {
@@ -147,16 +150,20 @@ export function changedPathsSinceDev(dev: Task, root = gitRoot(dev.cwd)) {
   return [...changed].sort()
 }
 
-export function writableScope(dev: Task) {
-  const root = gitRoot(dev.cwd)
-  const base = startedOutsideGit(dev) ? dev.cwd : root ?? dev.cwd
-  const allowed = dev.writable.map(entry => {
+export function allowedTargets(dev: Task, base: string) {
+  return dev.writable.map(entry => {
     const target = resolve(dev.cwd,entry)
     if (entry.split(/[\\/]/).includes('..') || (!isAbsolute(entry) && !contains(base,target))) {
       throw new Error('Writable path escapes workspace: ' + entry)
     }
     return target
   })
+}
+
+export function writableScope(dev: Task) {
+  const root = gitRoot(dev.cwd)
+  const base = startedOutsideGit(dev) ? dev.cwd : root ?? dev.cwd
+  const allowed = allowedTargets(dev,base)
   const changedPaths = changedPathsSinceDev(dev,root)
   const violations = changedPaths.filter(path =>
     !allowed.some(dir => contains(dir,resolve(base,path))))

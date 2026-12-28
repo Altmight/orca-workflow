@@ -2,7 +2,7 @@ import { atomicWrite as writeOnce, locked, readJson, runtimePaths } from '../../
 import { createHash, randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import { unlinkSync } from 'node:fs'
-import type { Mode } from '../../plugin/src/policy.ts'
+import type { Bot, Mode } from '../../plugin/src/policy.ts'
 import { overlaps, type Baseline } from './workspace.ts'
 import type { ReworkPacket } from './rework.ts'
 
@@ -22,10 +22,20 @@ export function atomicWrite(file: string, text: string) {
 
 export type EffortFallback = { requested:string; applied:string | null; reason:string; source:string }
 
-export type Task = {
+export type HelperRoute = {
+  requestedAgent?: string; requestedModel?: string | null
+  effectiveAgent?: string; effectiveModel?: string | null
+  fallbackUsed?: boolean; fallbackReason?: string | null
+}
+export type Task = HelperRoute & {
+  helperUses?: number
+  helperBound?: boolean
+  scopeViolationPending?: boolean
+  helperResult?: { ok:boolean; exitCode:number | null; summary:string; reason?:string;
+    evidence:{file:string; line:number; note:string}[]; changedPaths:string[]; outOfScopePaths:string[] }
   id: string
-  role: 'dev' | 'research' | 'sub-research' | 'review'
-  agent: 'antigravity' | 'codex' | 'dsh'
+  role: 'dev' | 'research' | 'sub-research' | 'review' | 'sub-helper'
+  agent: 'antigravity' | 'codex' | 'dsh' | 'claude'
   mode: Mode
   delegation: string
   goal: string
@@ -52,6 +62,8 @@ export type Task = {
   model?: string
   effort?: string
   collaborationSource?: string
+  collaborationBot?: Bot
+  collaborationWorkspaceId?: string
   effortSource?: string
   effortFallback?: EffortFallback
   criteria?: string
@@ -86,8 +98,8 @@ export type State = {
   tasks: Record<string,Task>
   locks: Record<string,string>
   frozen: Record<string,string[]>
-  audit: {at:string; action:string; task:string; reason:string; gateId?:string; effortFallback?:EffortFallback;
-    orcaGateId?:string; orcaGateResolved?:boolean; orcaGateError?:string}[]
+  audit: (HelperRoute & {changedPaths?:string[]; outOfScopePaths?:string[]; at:string; action:string; task:string; reason:string; gateId?:string; effortFallback?:EffortFallback;
+    orcaGateId?:string; orcaGateResolved?:boolean; orcaGateError?:string})[]
 }
 
 export function task(state: State, id: string) {
@@ -116,6 +128,12 @@ export function available(t: Task) {
   return t
 }
 
+export function assertNoHelperWriter(state: State, id: string) {
+  const writer = Object.values(state.tasks).find(t => t.parent === id && t.role === 'sub-helper' && t.writable.length &&
+    (t.status === 'active' || isFrozen(state,t)))
+  if (writer) throw new Error('Writable helper still active. Settle or stop ' + writer.id + ' first.')
+}
+
 export function activeDev(state: State, id: string, expected?: Task, completingReview?: string) {
   const dev = task(state,id)
   if (isFrozen(state,dev)) {
@@ -126,6 +144,7 @@ export function activeDev(state: State, id: string, expected?: Task, completingR
   if (dev.status !== 'active' || dev.role !== 'dev') throw new Error('Expected active dev task')
   if (Object.values(state.tasks).some(t => t.parent === id && t.role === 'review' &&
       t.operation === 'worker-start' && t.id !== completingReview)) throw new Error('Review launch in progress for ' + id)
+  assertNoHelperWriter(state,id)
   if (Object.entries(state.locks).some(([path,owner]) => owner !== id && overlaps(path,dev.cwd))) {
     throw new Error('Conflicting write lock for ' + id)
   }
@@ -140,7 +159,7 @@ export function assertUnchanged(current: Task, expected: Task) {
 
 export function freeze(state: State, t: Task, reason: string, actualPath = t.cwd, candidates: string[] = []) {
   t.status = 'FROZEN'
-  for (const key of new Set([t.workspace,t.cwd,actualPath,...candidates])) {
+  if (t.role !== 'sub-helper') for (const key of new Set([t.workspace,t.cwd,actualPath,...candidates])) {
     const ids = state.frozen[key] ??= []
     if (!ids.includes(t.id)) ids.push(t.id)
   }
@@ -329,7 +348,7 @@ function applyRecovery(state: State, t: Task, recovery: Recovery) {
     }
   }
   const parent = t.parent && state.tasks[t.parent]
-  if (parent && !parent.children.includes(t.id)) parent.children.push(t.id)
+  if (parent && t.role !== 'sub-helper' && !parent.children.includes(t.id)) parent.children.push(t.id)
   freeze(state,t,conflict ? reason + '. ' + conflict : reason,path,recovery.paths)
 }
 

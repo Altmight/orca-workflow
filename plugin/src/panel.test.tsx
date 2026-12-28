@@ -81,7 +81,7 @@ test('edits all roster and role controls and saves the exact workspace profile',
       scope: 'workspace', workspaceKey: 'demo',
       profile: {
         enabled: true, preset: 'custom', collaborators: ['antigravity', 'codex'],
-        roles: { leader: 'antigravity', dev: 'codex', review: 'none', research: 'codex' }, delegation: 'required'
+        roles: { leader: 'antigravity', dev: 'codex', review: 'none', research: 'codex', helper: 'none' }, delegation: 'required'
       }
     }])
     assert.ok(ui.find({ type: 'Text', text: '已保存并同步状态栏' }))
@@ -89,7 +89,7 @@ test('edits all roster and role controls and saves the exact workspace profile',
   })
 })
 
-test('all four roles offer every collaborator and allow DSH leadership and review', () => fixture({}, async ui => {
+test('all four original roles offer every collaborator and allow DSH leadership and review', () => fixture({}, async ui => {
   await ui.select(preset, 'custom')
   assert.equal(ui.find({ label: 'DSH (DeepSeek Harness)' })?.props.description,
     '只读源码调研 / 轻量开发（亦可担任领袖或独立审阅）')
@@ -183,7 +183,7 @@ const button = (text: string) => ({ type: 'Button', text })
 test('role edits update the live lineup only after saving', () =>
   fixture({ 'triad.config.save': ({ profile }) => snapshot(profile) }, async ui => {
     await ui.select({ label: '只读调研协作者' }, 'codex')
-    assert.equal(ui.valueOf({ label: 'DSH (DeepSeek Harness)' }), false)
+    assert.equal(ui.valueOf({ label: 'DSH (DeepSeek Harness)' }), true)
     await ui.press(button('刷新'))
     assert.equal(ui.valueOf(preset), 'custom')
     assert.ok(ui.find({ type: 'Text', text: '调研 · DSH' }))
@@ -363,5 +363,29 @@ test('changing or clearing the report cancels confirmation even when an old prev
     assert.equal(ui.find(button('确认应用同步')), null)
     assert.deepEqual(calls, [{ action: 'sync-orca', apply: true,
       expectedChanges: [{ bot: 'lead', current: 'codex', desired: 'antigravity' }] }])
+  })
+})
+
+test('helper model and effort are independent and scoped fallback is visible', async () => {
+  const view = snapshot()
+  const data = buildWorkbenchData({tasks:{
+    h:{workspace:'demo',role:'sub-helper',status:'active',fallbackUsed:true,effectiveAgent:'codex',effectiveModel:'gpt-6-luna'},
+    remote:{workspace:'elsewhere',role:'sub-helper',status:'active',fallbackUsed:true,effectiveModel:'unrelated'}
+  }},fromSettings(),view.focusedWorkspace)
+  assert.equal(data.roleActivity.helper,1)
+  const saved: CollaborationProfile[] = []
+  await fixture({'triad.state.get':{...view,...data},'triad.config.save':({profile}) => {
+    saved.push(profile)
+    return snapshot(profile)
+  }}, async ui => {
+    assert.ok(ui.find({type:'Badge',text:'已回退 · codex · gpt-6-luna'}))
+    assert.ok(ui.find({type:'Text',text:'轻量执行 · DSH'}))
+    await ui.select({label:'轻量执行协作者'},'codex')
+    await ui.select({label:'轻量执行协作者 · 模型'},'fast')
+    await ui.select({label:'轻量执行协作者 · 思考深度'},'low')
+    await ui.press(save)
+    assert.equal(saved[0].roles.research,'dsh')
+    assert.deepEqual(saved[0].roleModels?.helper,{model:'fast',effort:'low'})
+    assert.equal(saved[0].roleModels?.research,undefined)
   })
 })

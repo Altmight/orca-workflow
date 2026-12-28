@@ -18,6 +18,7 @@ function scenario(global: CollaborationProfile, override?: CollaborationProfile,
       failed: { ...task, role: 'review', parent: 'checkout', status: 'completed', verdict: 'fail', summary: '重试时重复扣款' },
       docs: { ...task, status: 'FROZEN' },
       review: { ...task, role: 'review' },
+      helper: { ...task, role: 'sub-helper', status: 'completed', fallbackUsed: true, effectiveAgent: 'codex', effectiveModel: 'gpt-6-luna' },
       metrics: { ...task, role: 'research' },
       other: { ...task, workspace: 'different', pendingGateId: 'unrelated' }
     },
@@ -55,7 +56,7 @@ export default defineCheck({
   customCollaborators: scenario(team, custom),
   selectedModelsAndGates: scenario(team, selected, true, true),
   roleModelPickers: scenario(team, selected),
-  customRoleStatusSync: scenario(team, applyRoleChange(team, 'research', 'codex')),
+  customRoleStatusSync: scenario(team, applyRoleChange(applyRoleChange(team, 'research', 'codex'), 'helper', 'codex')),
   activeGateAndFrozen: scenario(team, undefined, true, true),
   noWorkspace: scenario(team, undefined, false)
 })

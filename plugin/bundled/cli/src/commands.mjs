@@ -7,10 +7,11 @@ import { probeModels } from './models.mjs'
 import { syncOrca } from './sync-orca.mjs'
 import { parse } from './arguments.mjs'
 import { dispatch } from './dispatch.mjs'
+import { dispatchHelper, helperDiff, recordHelperResult, retireHelpers, settleHelper, syncHelpers } from './sub-helper.mjs'
 import { resume } from './resume.mjs'
 import { advance,             } from './advance.mjs'
 import { checkWorkerIdentity, exitConfirmed, isSettledReclaimable, orca, orcaCli, requireRelease, researchSettlement, showWorker,              } from './orca-adapter.mjs'
-import { assertUnchanged, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, reconcile, release, reserve, task, transaction,           } from './state.mjs'
+import { assertNoHelperWriter, assertUnchanged, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, reconcile, release, reserve, task, transaction,           } from './state.mjs'
 import { authorize, confirmResolution, manualRework } from './rework.mjs'
 import { accept, finish, recordVerdict } from './review.mjs'
 import { prune } from './prune.mjs'
@@ -19,7 +20,8 @@ import { directory } from './workspace.mjs'
 function stop(id        , call         , reason        ) {
   const t = transaction(state => {
     const t = available(task(state,id))
-    if (t.status !== 'active') throw new Error('Cannot stop inactive task')
+    if (t.role === 'dev') assertNoHelperWriter(state,t.id)
+    if (t.status !== 'active' && !(t.status === 'completed' && t.helperBound && t.dispatchId)) throw new Error('Cannot stop inactive task')
     return reserve(t,'stop')
   })
   let failure
@@ -43,6 +45,9 @@ function stop(id        , call         , reason        ) {
     }
   }
   if (failure || !confirmed) failReservation(t,failure || reason || 'Stop unverifiable',true)
+  let diff
+  try { diff = t.role === 'sub-helper' ? helperDiff(t) : undefined }
+  catch (error) { failReservation(t,error,true) }
   let gateError
   if (t.gateId) {
     try {
@@ -54,6 +59,7 @@ function stop(id        , call         , reason        ) {
       const current = task(state,id)
       assertUnchanged(current,t)
       clearReservation(current)
+      if (diff) return recordHelperResult(state,current,{...diff,ok:false,reason:reason || 'Stopped',exitCode:null,summary:'',evidence:[]})
       current.status = 'stopped'
       current.note = reason
       if (t.pendingGateId || t.gateId) {
@@ -113,6 +119,8 @@ function summary(tasks        , mode        ) {
 export function execute(argv          , call          = orca, timing         = {}, hostCall = orcaCli) {
   const input = parse(argv)
   const {positionals:[command, arg, value], options:o, required} = input
+  if (command === 'dispatch' && [process.env.TRIAD_WF_ROLE,process.env.ORCA_WF_ROLE].some(
+    role => role === 'sub-helper' || role === 'helper')) throw new Error('Helper delegation=forbidden. Nested dispatch is disabled.')
   if (command === 'models') return probeModels(o.agent, o.workspace, hostCall)
   if (command === 'recipes') {
     const catalog = recipeCatalog(o.cwd)
@@ -131,7 +139,20 @@ export function execute(argv          , call          = orca, timing         = {
   const envMode = process.env.ORCA_WF_MODE || process.env.TRIAD_WF_MODE
   const context = workspaceKey(o.workspace || envId || process.cwd())
   const workspace = config.workspacePaths[context] ?? context
-  const contextFor = (cwd        )                                   => {
+  const contextFor = (cwd        , parent       )                                   => {
+    // Preserve the original selector across worker environments. The source
+    // alone can be global even when the parent was dispatched under a bot.
+    if (parent && !o.bot && !o.workspace) {
+      const bot = parent.collaborationBot ?? botName(parent.collaborationSource)
+      if (bot) return {workspace:cwd,bot,mode:resolveMode(config,cwd,bot),source:'bot:' + bot}
+      const workspaceId = parent.collaborationWorkspaceId
+      if (workspaceId || parent.collaborationSource === 'workspace') {
+        const key = workspaceId ?? cwd
+        const fromEnv = envId === key && isMode(envMode) && config.workspaceModes[cwd] === undefined &&
+          config.workspaceModes[key] === undefined && (config.workspacePaths[key] ?? workspaceKey(process.cwd())) === cwd
+        return {workspace:cwd,workspaceId,mode:fromEnv ? envMode : resolveMode(config,key),source:fromEnv ? 'environment' : 'workspace'}
+      }
+    }
     const workspaceId = cwd === workspace || (envId && cwd === workspaceKey(process.cwd())) ? context : undefined
     const bot = botName(o.bot) ?? botName(process.env.ORCA_BOT_NAME) ?? botName(envId) ??
       botName(config.workspacePaths[envId ?? '']) ?? botName(process.cwd())
@@ -150,13 +171,14 @@ export function execute(argv          , call          = orca, timing         = {
       source:config.workspaceModes[cwd] || config.workspaceModes[key] ? 'workspace' : 'default'}
   }
   const modeFor = (cwd        ) => contextFor(cwd).mode
-  const collaborationFor = (cwd        ) => {
-    const ctx = contextFor(cwd)
+  const collaborationFor = (cwd        , parent       ) => {
+    const ctx = contextFor(cwd,parent)
     const resolved = resolveRuntimeCollaboration(config,ctx)
     const scope = ctx.bot ? 'bot:' + ctx.bot : 'workspace'
     const collaborationSource = resolved.hasWorkspaceOverride ? scope :
       config.collaboration && !(ctx.bot && config.collaboration.globalSaved === false) ? 'global' : 'default'
-    return {...resolved,scope,modeSource:ctx.source,collaborationSource}
+    return {...resolved,scope,modeSource:ctx.source,collaborationSource,collaborationBot:ctx.bot,
+      collaborationWorkspaceId:ctx.workspaceId}
   }
   const modeInfo = () => {
     const {mode,profile,source,scope,modeSource,collaborationSource} = collaborationFor(workspace)
@@ -177,19 +199,45 @@ export function execute(argv          , call          = orca, timing         = {
     return {workspace,bot,...modeInfo()}
   }
   if (command === 'prune') return prune(o,timing.now?.())
-  if (command === 'advance') return advance(input,config,collaborationFor,call,timing,hostCall)
+  if (command === 'settle') return settleHelper(arg,call)
+  function retiring   (id        , perform         ) {
+    try { return perform() }
+    finally {
+      // A busy mirror must never mask the original command or recovery receipt.
+      try { retireHelpers(call,id) } catch { /* Retry on sync. */ }
+    }
+  }
+  if (command === 'dispatch' && arg === 'sub-helper') {
+    return retiring(required('parent-task'),() => dispatchHelper(input,config,collaborationFor,call,hostCall,timing))
+  }
+  if (command === 'advance') return retiring(arg,() => advance(input,config,collaborationFor,call,timing,hostCall))
+  if (command === 'dispatch' && arg === 'review') return retiring(required('dev-task'),() => dispatch(input,config,collaborationFor,call,hostCall))
   if (command === 'dispatch') return dispatch(input,config,collaborationFor,call,hostCall)
-  if (command === 'finish') return finish(arg,o,call,undefined,hostCall)
+  if (command === 'finish') return retiring(arg,() => finish(arg,o,call,undefined,hostCall))
   if (command === 'rework') return manualRework(arg,o,call,hostCall)
   if (command === 'authorize-rework') return authorize(arg,required('gate'),required('reason'),call)
   if (command === 'resume') return resume(arg,call)
   if (command === 'reconcile') return reconcile(arg,required('reason'))
-  if (command === 'accept') return accept(arg,o.note,modeFor,call,o.reason)
-  if (command === 'stop') return stop(arg,call,o.reason || '')
-  if (command === 'review-result') return recordVerdict(required('dev-task'),required('review-task'),required('verdict'),required('summary'))
+  if (command === 'accept') return retiring(arg,() => accept(arg,o.note,modeFor,call,o.reason))
+  if (command === 'stop') return retiring(arg,() => stop(arg,call,o.reason || ''))
+  if (command === 'review-result') return retiring(required('review-task'),() => recordVerdict(required('dev-task'),required('review-task'),required('verdict'),required('summary')))
   if (command === 'sync' || command === 'status') {
     const result = reconcileActiveResearch(call,o.workspace ? workspace : undefined)
-    if (command === 'sync') return result
+    if (command === 'sync') retireHelpers(call,undefined,o.workspace ? workspace : undefined)
+    const helpers = syncHelpers(call,o.workspace ? workspace : undefined,command === 'sync')
+    const violations = helpers.filter(h => h.outOfScopePaths.length)
+    const warning = violations.length ? {
+      ok:false, outOfScopePaths:violations.flatMap(h => h.outOfScopePaths),
+      reason:violations.map(h => h.text).join(' | ')
+    } : undefined
+    if (command === 'sync') {
+      if (!helpers.length) return result
+      const failed = helpers.find(h => !h.ok && h.reason !== 'Helper still pending')
+      return {...result,helpers,ok:!failed,changedPaths:helpers.flatMap(h => h.changedPaths),
+        outOfScopePaths:helpers.flatMap(h => h.outOfScopePaths),reason:warning?.reason ?? failed?.reason,
+        text:warning?.reason ?? failed?.text ?? result.text}
+    }
+    for (const h of helpers) if (!h.ok && h.reason !== 'Helper still pending') result.errors.push(h.text)
     return transaction(state => {
       const limit = o.limit === undefined ? Infinity : Number(o.limit)
       const latest =    (items    ) => limit ? items.slice(-limit) : []
@@ -202,7 +250,8 @@ export function execute(argv          , call          = orca, timing         = {
         (a.updateSequence ?? 0) - (b.updateSequence ?? 0) || a.id.localeCompare(b.id))
       const tasks = latest(filtered)
       const {mode,scope,source,collaborationSource} = modeInfo()
-      const info = {...summary(tasks,mode),scope,source,collaborationSource}
+      const info = {...summary(tasks,mode),scope,source,collaborationSource,...warning}
+      if (warning) info.text += ' | ' + warning.reason
       const errors = result.errors.length ? {errors:result.errors} : {}
       return o.full || o.active || o.limit !== undefined ?
         {...info,...state,tasks,audit:latest(state.audit),...errors} : {...info,...errors}
@@ -234,7 +283,10 @@ export function execute(argv          , call          = orca, timing         = {
       if (!state.frozen[key].length) delete state.frozen[key]
     }
     t.status = t.dispatchId ? 'active' : 'stopped'
-    if (t.status === 'stopped') release(state,t)
+    if (t.status === 'stopped') {
+      if (t.role === 'sub-helper') t.helperBound = false
+      release(state,t)
+    }
     state.audit.push({task:t.id, at:new Date().toISOString(), action:'unfreeze', reason})
     return t
   })

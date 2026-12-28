@@ -146,14 +146,14 @@ directory. `--bot` selects the mode and profile for the summary.
 Team defaults to AGY (Antigravity) as Leader / Planner, Codex for development
 and independent review, and DSH (DeepSeek Harness) for read-only research.
 Duo defaults to AGY leadership and DSH development and research with review
-disabled. In Custom, AGY, Codex and DSH can each fill any of the four roles.
+disabled. In Custom, AGY, Codex and DSH can each fill any of the five roles.
 Assigning a reviewer enables team mode. Team and Duo defaults stay unchanged.
 `dispatch` selects each configured role, including research for sub-research
 and review for `advance`. An unassigned role blocks that dispatch.
 Team dev inherits research delegation unless a recipe or `--delegation` overrides it.
 
 The sidebar uses the standalone `plugin/bundled/cli/bin/orca-wf.mjs` to
-probe Orca automatically for all four role cards. To inspect the catalog,
+probe Orca automatically for all five role cards. To inspect the catalog,
 run `orca-wf models --json`. Add `--agent antigravity|codex|dsh` or `--workspace path`
 to narrow the probe. Only an explicitly unsupported scope flag allows global
 fallback. Transient row failures get one targeted retry, preserving healthy rows.
@@ -201,6 +201,51 @@ change does not trigger a bot write. Missing bots, disabled collaboration and
 unassigned leaders are left alone. Install the target agent before applying.
 Orca exposes no public plugin or CLI write API for the global and new-tab
 default agent. Change it in Orca Settings.
+
+## Lightweight helpers
+
+The fifth role `helper` (轻量执行协作者) defaults to DSH DeepSeek-V4.1-Flash.
+Existing global, workspace and bot profiles keep their presets. Set the helper
+agent, model and effort independently of research. Helpers inherit the parent's
+bot or workspace scope when no selector is supplied. A helper receives only its
+own goal, scope and response contract. It always has `delegation=forbidden`.
+
+```sh
+orca-wf dispatch sub-helper --parent-task "$review" --readonly --goal "Locate repeated checks" --wait --timeout 30000 --json
+orca-wf dispatch sub-helper --parent-task parser --writable src/parser tests/parser --goal-file fixes.md --json
+orca-wf settle "$helperTaskId" --json
+orca-wf sync --workspace "$PWD" --json
+```
+
+- A delegating dev must choose exactly one mode. Review defaults to read-only
+  under `delegation=helper-readonly`. Use `dispatch review --delegation forbidden`
+  for strict review. Cite exit codes and file:line evidence and personally check
+  high-risk findings and all core fail conclusions.
+- Each parent reuses its own read-only session by follow-up delivery. Completion
+  or stop of the parent retires it. Each new review starts without prior context.
+  Use the same agent and model for follow-ups. Stop the binding before changing them.
+- A dev write requires a subset of its writable paths relative to the worktree
+  root. One writable helper holds the slot at a time. Pause all other edits
+  until settlement. Changes already in the worktree are compared by status
+  and content. A successful subset goes through the ordinary dev review.
+  Plain `status` shows scope violations until a matching `sync` reports them.
+  Use `settle <helperTaskId>` to read the recorded result again.
+  Inspect `changedPaths` and revert unintended `outOfScopePaths` on failure.
+  This check detects edits after execution. Host sandboxing still matters.
+- Use `--goal` or UTF-8 `--goal-file`. Optional overrides are `--agent`, `--model`
+  and `--effort`. Only a definite pre-launch DSH installation, credential or
+  availability failure permits automatic Codex fallback. The order is
+  `gpt-6-luna`, `gpt-6.2-sol`, then the available default. Inspect
+  `requestedAgent`, `requestedModel`, `effectiveAgent`, `effectiveModel`,
+  `fallbackUsed` and `fallbackReason` in JSON and the state audit.
+- With `--wait`, `--timeout` is in milliseconds (default 120000). Without it,
+  a successful receipt has `exitCode: null`. Poll with `settle` or `sync`.
+  A timeout leaves the worker pending. Inspect before stopping or retrying.
+  The final compact brief contains `summary`, `exitCode` and bounded `evidence`
+  from `ORCA_WF_HELPER_JSON`. Check `ok` before using the result.
+- Set top-level `maxReadonlyPerParent` (6, including sends) and
+  `maxWritablePerParent` (3) in `runtime-config.json`. Zero disables that mode.
+  A refusal reports `used` and `limit`. The parent can continue directly.
 
 ## Advance one team stage
 

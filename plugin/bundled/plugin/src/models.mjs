@@ -1,4 +1,4 @@
-import { collaborators,                     } from './collaboration.mjs'
+import { collaborators, helperAgents,                     } from './collaboration.mjs'
 import { errorSignals, transient } from './transient.mjs'
 
 
@@ -11,6 +11,14 @@ function nonempty(value         )                  {
 }
 
 // Model IDs are opaque. In particular, DSH passes a serialized provider/model pair.
+export function flashModel                                         (models              ) {
+  return models.find(m => m.id === 'deepseek-flash') ??
+    models.find(m => {
+      try { const pair = JSON.parse(m.id); return Array.isArray(pair) && pair[1] === 'deepseek-flash' }
+      catch { return /^DeepSeek-V4\.1-Flash$/i.test(m.label) }
+    })
+}
+
 export function modelCatalog(agent                , row         )                    {
   const catalog                    = { agent, models: [] }
   if (!isRecord(row) || row.agent !== agent) return catalog
@@ -60,7 +68,7 @@ export function readAgentModels(output                         ) {
   if (nonempty(output.error)) throw new Error(output.error)
   if (!isRecord(output.agents)) throw new Error('模型目录格式无效')
   const agents                                                     = {}
-  for (const id of collaborators) {
+  for (const id of helperAgents) {
     if (Object.hasOwn(output.agents, id)) agents[id] = modelCatalog(id, output.agents[id])
   }
   if (!Object.values(agents).some(c => c.models.length)) {

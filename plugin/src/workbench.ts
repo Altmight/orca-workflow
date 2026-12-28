@@ -93,7 +93,7 @@ export function validateActionRequest(input: unknown): ActionRequest {
 export function formatRoleChain(input: unknown) {
   const profile = normalizeProfile(input)
   if (!profile.enabled) return 'Solo (关闭)'
-  const labels = { leader: '领袖', dev: '开发', review: '审阅', research: '调研' }
+  const labels = { leader: '领袖', dev: '开发', review: '审阅', research: '调研', helper: '轻量执行' }
   const groups = new Map<string, string[]>()
   for (const role of Object.keys(labels) as (keyof typeof labels)[]) {
     const agent = profile.roles[role]
@@ -311,6 +311,7 @@ export function buildWorkbenchData(stateJson: unknown, input: unknown,
   const roleActivity: Partial<Record<Role, number>> = {}
   const gates: WorkflowNotice[] = []
   const localTasks = new Map<string, Record<string, unknown>>()
+  let latestHelper: Record<string, unknown> | undefined
   let activeTasks = 0, pendingGates = 0
   for (const [key, value] of Object.entries(tasks)) {
     const task = record(value)
@@ -318,11 +319,15 @@ export function buildWorkbenchData(stateJson: unknown, input: unknown,
     const id = str(task.id) || key
     localTasks.set(id, task)
     const status = str(task.status).toLowerCase()
+    if (task.role === 'sub-helper' && (!latestHelper ||
+      (status === 'active' && latestHelper.status !== 'active') ||
+      ((status === 'active') === (latestHelper.status === 'active') &&
+        Number(task.updateSequence ?? 0) >= Number(latestHelper.updateSequence ?? 0)))) latestHelper = task
     const gate = str(task.pendingGateId)
     if (status === 'active') {
       activeTasks++
-      const role = task.role === 'sub-research' ? 'research' : task.role
-      if (role === 'dev' || role === 'review' || role === 'research' || role === 'leader') {
+      const role = task.role === 'sub-research' ? 'research' : task.role === 'sub-helper' ? 'helper' : task.role
+      if (role === 'dev' || role === 'review' || role === 'research' || role === 'helper' || role === 'leader') {
         roleActivity[role] = (roleActivity[role] ?? 0) + 1
       }
     }
@@ -333,6 +338,8 @@ export function buildWorkbenchData(stateJson: unknown, input: unknown,
   }
   const { frozenItems, frozenLocks } = freezeNotices(state.frozen, localTasks, audit, local, config.workspacePaths)
   return {
+    ...(latestHelper?.fallbackUsed === true ? { helperFallback: compact(
+      [str(latestHelper.effectiveAgent) || str(latestHelper.agent), str(latestHelper.effectiveModel) || str(latestHelper.model) || '默认'].join(' · '), 42) } : {}),
     roleActivity, gates, frozenItems,
     workspaceMatrix: matrix(config, focus, workspaceList),
     runtimeCounts: { activeTasks, pendingReviews: roleActivity.review ?? 0, pendingGates, frozenLocks }

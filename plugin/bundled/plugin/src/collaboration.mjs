@@ -1,6 +1,15 @@
 
 
 export const collaborators = ['antigravity', 'codex', 'dsh']
+export const helperAgents = [...collaborators, 'claude']
+
+export const helperModel = 'deepseek-flash'
+
+// Model overrides stay sparse so clearing a selection keeps following the role default.
+export function helperSelection(profile                      ) {
+  const saved = profile.roleModels?.helper
+  return profile.roles.helper === 'dsh' ? { model: helperModel, ...saved } : saved
+}
 
 
 
@@ -30,22 +39,22 @@ export const collaborators = ['antigravity', 'codex', 'dsh']
 
 
 
-
-export const names = { antigravity: 'AGY', codex: 'Codex', dsh: 'DSH', none: 'None' }
+export const names = { antigravity: 'AGY', codex: 'Codex', dsh: 'DSH', claude: 'Claude', none: 'None' }
 export const eligible                                 = {
   leader: ['antigravity', 'codex', 'dsh'],
   dev: ['codex', 'dsh', 'antigravity'],
   review: ['codex', 'antigravity', 'dsh'],
-  research: ['dsh', 'codex', 'antigravity']
+  research: ['dsh', 'codex', 'antigravity'],
+  helper: ['dsh', 'codex', 'antigravity', 'claude']
 }
 
 export function presetProfile(preset                , enabled = true)                       {
   return preset === 'duo' ? {
     enabled, preset, collaborators: ['antigravity', 'dsh'],
-    roles: { leader: 'antigravity', dev: 'dsh', review: 'none', research: 'dsh' }, delegation: 'forbidden'
+    roles: { leader: 'antigravity', dev: 'dsh', review: 'none', research: 'dsh', helper: 'dsh' }, delegation: 'forbidden'
   } : {
     enabled, preset, collaborators: [...collaborators],
-    roles: { leader: 'antigravity', dev: 'codex', review: 'codex', research: 'dsh' }, delegation: 'auto'
+    roles: { leader: 'antigravity', dev: 'codex', review: 'codex', research: 'dsh', helper: 'dsh' }, delegation: 'auto'
   }
 }
 
@@ -98,28 +107,39 @@ export function normalizeProfile(input         , fallback = presetProfile('team'
   const enabled = typeof data.enabled === 'boolean' ? data.enabled : fallback.enabled
   const preset = data.preset === 'team' || data.preset === 'duo' || data.preset === 'custom'
     ? data.preset : fallback.preset
-  if (preset !== 'custom') return withModels(presetProfile(preset, enabled), data.roleModels)
+  const saved = record(data.roles)
+  const models = !Object.hasOwn(saved,'helper') && Object.hasOwn(saved,'leader') && !record(data.roleModels).helper
+    ? { ...record(data.roleModels), helper: { model: helperModel } } : data.roleModels
+  if (preset !== 'custom') {
+    const profile = presetProfile(preset, enabled)
+    if (saved.helper === 'none' || helperAgents.some(id => id === saved.helper)) profile.roles.helper = saved.helper
+    return withModels(profile, models)
+  }
 
   const selected = Array.isArray(data.collaborators) ? data.collaborators : fallback.collaborators
-  const roles = record(data.roles)
+  const roles = saved
   const legacy = !Object.hasOwn(roles, 'leader')
   const canonical = (id         ) => id === 'agy' ? 'antigravity' : id
   const ids = new Set(selected.map(canonical))
   if (legacy) ids.add('antigravity')
   const roster = collaborators.filter(id => ids.has(id))
   function assign(role      )            {
+    if (role === 'helper') {
+      if (!Object.hasOwn(roles,role)) return 'dsh'
+      if (helperAgents.some(id => id === roles.helper)) return roles.helper
+    }
     const value = role === 'leader' && legacy ? 'antigravity' : canonical(roles[role] ?? fallback.roles[role])
     if (value === 'none') return 'none'
-    const options = eligible[role].filter(id => roster.includes(id))
+    const options = eligible[role].filter(id => ids.has(id) && id !== 'claude')
     return options.find(id => id === value) ?? options[0] ?? 'none'
   }
   const { delegation } = data
   return withModels({
     enabled, preset, collaborators: roster,
-    roles: { leader: assign('leader'), dev: assign('dev'), review: assign('review'), research: assign('research') },
+    roles: { leader: assign('leader'), dev: assign('dev'), review: assign('review'), research: assign('research'), helper: assign('helper') },
     delegation: delegation === 'auto' || delegation === 'required' || delegation === 'forbidden'
       ? delegation : fallback.delegation
-  }, data.roleModels)
+  }, models)
 }
 
 export function normalizeStore(input         , defaultMode       = 'off')                     {
@@ -148,6 +168,7 @@ export function missingTeamReviewer(profile                      , mode = derive
 export function applyCollaboratorToggle(profile                      , id                , included         ) {
   if (profile.collaborators.includes(id) === included) return profile
   const roles = { ...profile.roles }
+  if (!included && roles.helper === id) roles.helper = profile.collaborators.find(agent => agent !== id) ?? 'none'
   if (included) {
     for (const role of Object.keys(roles)          ) {
       if (roles[role] === 'none' && eligible[role].includes(id)) roles[role] = id
@@ -211,13 +232,13 @@ export function resolveRuntimeCollaboration(config               , context      
 export function formatStatusBar(resolved                       , workspaceLabel         ) {
   const { mode, profile, source } = resolved
   const { leader, dev, review, research } = profile.roles
-  const assigned = activeRoleAgents(profile)
+  const assigned = activeRoleAgents(profile).filter(id => profile.collaborators.includes(id))
   const tag = profile.preset === 'custom' ? 'CUSTOM' : mode.toUpperCase()
   const roster = (assigned.length ? assigned : profile.collaborators).map(id => names[id]).join('+') || 'Solo'
   const text = mode === 'off' ? 'Triad: OFF (Solo)' : 'Triad: ' + tag + ' · ' + roster
   const scope = source === 'workspace' ? 'Workspace override' : 'Global default'
   const tooltip = scope + ' · ' + profile.preset + ' | Leader: ' + names[leader] + ' | Dev: ' + names[dev] +
-    ' | Review: ' + names[review] + ' | Research: ' + names[research] + ' | Configure collaborators in Triad Collaboration (right sidebar)' +
+    ' | Review: ' + names[review] + ' | Research: ' + names[research] + ' | Helper: ' + names[profile.roles.helper] + ' | Configure collaborators in Triad Collaboration (right sidebar)' +
     (workspaceLabel ? ' · ' + workspaceLabel : '')
   const tone = mode === 'off' ? 'neutral' : mode === 'team' ? 'accent' : 'success'
   return { text: text.slice(0, 64), tone, tooltip: tooltip.slice(0, 256) }
@@ -229,7 +250,7 @@ export function formatPromptPolicyAddendum({ profile, mode }                    
   const { leader, dev, review, research } = profile.roles
   if (profile.delegation === defaults.delegation && profile.collaborators.join() === defaults.collaborators.join() &&
       leader === defaults.roles.leader && dev === defaults.roles.dev &&
-      review === defaults.roles.review && research === defaults.roles.research) return null
+      review === defaults.roles.review && research === defaults.roles.research && profile.roles.helper === defaults.roles.helper) return null
   return 'Triad leader=' + leader + ' collaborators=' + (profile.collaborators.join('+') || 'none') +
-    ' dev=' + dev + ' review=' + review + ' research=' + research + ' researchDelegation=' + profile.delegation
+    ' dev=' + dev + ' review=' + review + ' research=' + research + ' helper=' + profile.roles.helper + ' researchDelegation=' + profile.delegation
 }

@@ -19,7 +19,7 @@ status and configuration.
   To authorize a new revision, run
   `orca-wf authorize-rework` in the coordinating session and check whether
   the native gate was resolved. Verify worker exit before unfreezing.
-- **角色分工与模型** groups agent, model and supported effort choices in four
+- **角色分工与模型** groups agent, model and supported effort choices in five
   role cards. Drafts survive live refreshes, scope changes and workspace changes.
 - **多工作区与 Bot 覆盖** and **Orca Bot 同步** start collapsed. Expand the
   first to compare assignments or the second to preview changes. Confirmation
@@ -55,7 +55,7 @@ the global default or **当前工作区** to override the focused workspace.
 Team assigns Leader / Planner to AGY (Antigravity), development and independent
 review to Codex, and research to DSH (DeepSeek Harness). Duo pairs AGY leadership
 with DSH development and research, disables review and forbids delegation.
-In Custom, assign AGY, Codex or DSH to any of the four roles and choose
+In Custom, assign AGY, Codex or DSH to any of the five roles and choose
 the research delegation policy. Team and Duo defaults stay unchanged.
 On a role change, agents left without any role are unchecked. You can check
 an agent before assigning it. The saved status bar shows `CUSTOM` and just the
@@ -63,6 +63,16 @@ assigned agents, falling back to the selected roster or `Solo` when no roles
 are assigned. Older custom profiles without a leader gain AGY on upgrade.
 An explicit **无** keeps the role disabled.
 Turning collaboration off preserves the roster for the next time you enable it.
+
+**轻量执行协作者** (`helper`) is independent of research. Existing profiles
+inherit DSH DeepSeek-V4.1-Flash. After a definite DSH availability failure
+before launch, **已回退** shows the effective Codex model (in order,
+`gpt-6-luna`, `gpt-6.2-sol`, catalog default). The saved preference stays intact.
+Use `orca-wf dispatch sub-helper` for repetitive work. Under
+`delegation=helper-readonly` a reviewer gets one reusable read-only session.
+Developers can also lock one writable subset until the snapshot check settles.
+Runtime defaults allow six read-only requests and three writable launches per
+parent. See [CLI controls](../cli/README.md#lightweight-helpers).
 
 Workspace profiles take precedence, followed by legacy CLI workspace or bot
 overrides, the saved global profile and finally Orca Settings. Use

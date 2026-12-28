@@ -21,13 +21,21 @@ launchers when script execution is restricted.
    auto (as needed) or required (at least once). Under forbidden never delegate.
 3. Run `orca-wf advance <id> --json` one stage at a time, or use
    `orca-wf dispatch review --dev-task <id>` for fresh independent READ-ONLY
-   review with delegation=forbidden, then `orca-wf finish <id>`.
+   review with delegation=helper-readonly, then `orca-wf finish <id>`.
    At 2/2 reworks, lead decides whether a new revision is worthwhile. Authorize it
    with `orca-wf authorize-rework <id> --gate <gate-id> --reason "<reason>"`.
    It attempts native gate resolution automatically. Check `orcaGateResolved`
    and reconcile any sync error. Escalate product scope, risk or diminishing
    returns to the owner. Never bypass a failed or blocked review. Acceptance
    requires a fresh pass on unchanged work.
+   Use the fifth role `helper` for repetitive tasks via
+   `orca-wf dispatch sub-helper --parent-task <id> --readonly --goal "..." --wait --json`.
+   Reviewers cite exit codes and file:line evidence and personally verify critical
+   findings and fail conclusions. Only delegating devs may lock one writable
+   subset at a time. Pause edits and inspect snapshot violations before review.
+   Limit each parent to six reads including follow-ups and three writes by default.
+   DSH Flash may fall back to Codex (Luna, Sol, default) only before launch.
+   Never delegate from a helper.
 4. On "Worker exited without reporting" or a transport drop, inspect
    `orca-wf status --full`, `orca orchestration worker-show --dispatch <id>`
    and the worktree first. Resume only after confirming exit or safe settlement

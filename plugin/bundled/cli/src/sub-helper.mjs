@@ -1,0 +1,432 @@
+import { randomUUID } from 'node:crypto'
+import { lstatSync, readFileSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, win32 } from 'node:path'
+import { helperAgents, helperModel, helperSelection } from '../../plugin/src/collaboration.mjs'
+
+import { workspaceKey } from '../../plugin/src/runtime.mjs'
+import { errorSignals, transient } from '../../plugin/src/transient.mjs'
+
+
+import { preflight,                       } from './dispatch.mjs'
+import { lastHelperReply, readReviewPages } from './finish.mjs'
+import { effortAdvice, helperCatalog, lowerEfforts } from './models.mjs'
+import {               checkWorkerIdentity, checkWorkerWorktree, delivery, orca, selectorPath, settlement, showWorker,
+  startWorker, UncertainStart, UnsupportedEffort, workerFailureExit, workerWorktree } from './orca-adapter.mjs'
+import { checkHelperInstalled } from './preflight.mjs'
+import { assertNoHelperWriter, assertUnchanged, assertWorkerAvailable, available, checkFrozen, clearReservation,
+  failReservation, inWorkspace, isFrozen, reserve, rotateWorker, task, transaction,                       } from './state.mjs'
+import { allowedTargets, baselineManifest, contains, gitHead, gitRoot, writableScope } from './workspace.mjs'
+
+
+
+const compact = (value         , length = 360) => String(value ?? '').replace(/\s+/g,' ').trim().slice(0,length)
+const at = () => new Date().toISOString()
+const mode = (t      ) => t.writable.length ? 'writable' : 'readonly'
+
+function route(t      ) {
+  return {requestedAgent:t.requestedAgent,requestedModel:t.requestedModel,effectiveAgent:t.agent,
+    effectiveModel:t.model ?? null,fallbackUsed:!!t.fallbackUsed,fallbackReason:t.fallbackReason ?? null}
+}
+
+function output(t      , result                  = {}) {
+  const details = {ok:true,exitCode:null,changedPaths:[],outOfScopePaths:[],summary:'',evidence:[],...result}
+  return {mode:mode(t),reused:(t.helperUses ?? 1) > 1,helperTaskId:t.id,dispatchId:t.dispatchId,
+    agent:t.agent,model:t.model ?? null,...route(t),...details,
+    text:t.id + ' ' + (details.reason || details.summary || t.status)}
+}
+
+export function helperReply(text        ) {
+  const evidence                     = []
+  const body = text.split('ORCA_WF_HELPER_JSON').at(-1)
+  try {
+    const data = JSON.parse(body.slice(body.indexOf('{'),body.lastIndexOf('}')+1))
+    if (typeof data.summary === 'string') {
+      for (const row of Array.isArray(data.evidence) ? data.evidence : []) {
+        if (typeof row?.file === 'string' && Number.isSafeInteger(row.line) && row.line > 0) {
+          evidence.push({file:compact(row.file,160),line:row.line,note:compact(row.note,120)})
+          if (evidence.length === 6) break
+        }
+      }
+      return {summary:compact(data.summary),evidence,exitCode:Number.isSafeInteger(data.exitCode) ? Number(data.exitCode) : undefined}
+    }
+  } catch { /* A plain brief is acceptable. Never forward raw transcripts. */ }
+  return {summary:compact(text),evidence}
+}
+
+function scope(parent      , root        , paths          ) {
+  const allowed = allowedTargets(parent,root)
+  return [...new Set(paths.map(raw => {
+    const parts = raw.split(/[\\/]/)
+    const target = resolve(root,...parts)
+    if (!raw.trim() || raw !== raw.trim() || isAbsolute(raw) || win32.isAbsolute(raw) || raw.includes(':') || parts.includes('..') ||
+        !contains(root,target) || !allowed.some(dir => contains(dir,target))) {
+      throw new Error('Outside parent --writable scope or unsafe path: ' + raw)
+    }
+    let path = root
+    for (const part of parts) {
+      path = join(path,part)
+      if (part.toLowerCase() === '.git' || lstatSync(path,{throwIfNoEntry:false})?.isSymbolicLink()) {
+        throw new Error('Unsafe helper path: ' + raw)
+      }
+    }
+    return relative(root,target).replaceAll('\\','/') || '.'
+  }))]
+}
+
+function validateParent(s       , id        , write         ) {
+  const p = available(task(s,id))
+  if (p.status !== 'active' || isFrozen(s,p) || !p.orcaTaskId || !p.dispatchId) throw new Error('Expected active parent')
+  checkFrozen(s,p.cwd,p.workspace)
+  if (p.role === 'review') {
+    if (write || p.delegation !== 'helper-readonly') throw new Error('Review requires helper-readonly and forbids --writable')
+    const dev = task(s,p.parent )
+    if (dev.status !== 'active' || dev.role !== 'dev' || dev.latestReview !== id || dev.cwd !== p.cwd ||
+        dev.worktree !== p.worktree || isFrozen(s,dev)) throw new Error('Stale or invalid review parent')
+  } else if (p.role !== 'dev' || !['auto','required'].includes(p.delegation)) {
+    throw new Error('Only a delegating dev or helper-readonly review can dispatch helpers. No nested delegation.')
+  }
+  if (write) {
+    assertNoHelperWriter(s,id)
+    if (p.pendingGateId || Object.values(s.tasks).some(r => r.parent === p.id && r.role === 'review' && r.status === 'active')) {
+      throw new Error('Cannot start writable helper during review or a human gate')
+    }
+  }
+  return p
+}
+
+// Lease only the helper. Its parent remains unchanged even on a failed launch.
+function acquire(input       , config               , collaborationFor                  ) {
+  const {options:o,writable,required} = input
+  const write = writable.length > 0
+  const parent = transaction(s => validateParent(s,required('parent-task'),write))
+  if (write && o.readonly || !write && !o.readonly && parent.role === 'dev') {
+    throw new Error('Choose exactly one of --readonly or --writable <subpaths...>')
+  }
+  const goal = o['goal-file'] ? readFileSync(o['goal-file'],'utf8').replace(/^\uFEFF/,'') : required('goal')
+  if (!goal.trim()) throw new Error('Empty helper goal')
+  const {profile,mode:currentMode,collaborationSource} = collaborationFor(parent.workspace,parent)
+  if (currentMode === 'off' || parent.role === 'review' && currentMode !== 'team') throw new Error('Mode does not permit helper')
+  const agent = helperAgents.find(a => a === (o.agent ?? profile.roles.helper))
+  if (!agent) throw new Error('Disabled or invalid helper agent')
+  const saved = agent === profile.roles.helper ? helperSelection(profile) : undefined
+  const model = o.model ?? saved?.model ?? (agent === 'dsh' ? helperModel : undefined)
+  const effort = o.effort ?? saved?.effort
+  const root = gitRoot(parent.cwd)
+  const cwd = root ?? parent.cwd
+  const target = selectorPath(parent.worktree)
+  if (parent.needsWorktreeConfirmation || (target ? workspaceKey(target) !== cwd && workspaceKey(target) !== parent.cwd
+    : !parent.worktree.startsWith('id:')) || (!root && parent.initialHead)) {
+    throw new Error('Cannot verify dev worktree ownership')
+  }
+  const paths = write ? scope(parent,cwd,writable) : []
+  const limit = write ? config.maxWritablePerParent ?? 3 : config.maxReadonlyPerParent ?? 6
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('Invalid helper budget')
+  return transaction(s => {
+    assertUnchanged(validateParent(s,parent.id,write),parent)
+    checkFrozen(s,cwd)
+    if (write && !root && s.locks[cwd] !== parent.id) throw new Error('Missing parent write lock')
+    const peers = Object.values(s.tasks).filter(t => t.role === 'sub-helper' && t.parent === parent.id &&
+      Boolean(t.writable.length) === write)
+    const used = peers.reduce((n,t) => n + (t.helperUses ?? 1),0)
+    if (used >= limit) {
+      const reason = 'Helper budget exhausted. Continue directly.'
+      return {refused:{ok:false,reason,text:reason,mode:write ? 'writable' : 'readonly',used,limit}}
+    }
+    const bound = !write && peers.find(t => t.helperBound)
+    if (bound) {
+      available(bound)
+      if (isFrozen(s,bound) || bound.cwd !== cwd || !bound.dispatchId || bound.requestedAgent !== agent ||
+          bound.requestedModel !== (model ?? null) || (o.effort && bound.effort !== effort)) {
+        throw new Error('Bound helper unavailable or selection changed. Inspect and stop ' + bound.id + ' first.')
+      }
+      bound.helperUses = (bound.helperUses ?? 1) + 1
+      bound.goal = goal
+      delete bound.note
+      // Keep the previous lifecycle until send proves which worker owns the turn.
+      delete bound.completedAt
+      delete bound.helperResult
+      return {parent,lease:reserve(bound,'send'),reused:true}
+    }
+    const id = parent.id + '-helper-' + randomUUID().slice(0,8)
+    if (id in s.tasks) throw new Error('Helper task ID collision')
+    const lease = s.tasks[id] = reserve({id,role:'sub-helper',parent:parent.id,mode:currentMode,agent,goal,
+      model,effort,requestedAgent:agent,requestedModel:model ?? null,fallbackUsed:false,fallbackReason:null,
+      workspace:parent.workspace,cwd,worktree:parent.worktree,writable:paths,delegation:'forbidden',collaborationSource,
+      status:'active',dispatchId:'',orcaTaskId:'',children:[],rev:1,reworkUsed:0,maxRework:0,helperUses:1,
+      helperBound:!write},'worker-start')
+    return {parent,lease,reused:false}
+  })
+}
+
+function prompt(t      ) {
+  return ['[triad-wf role=sub-helper delegation=forbidden' + (t.writable.length ? '' : ' READ-ONLY') + ']',
+    'Task: ' + t.id,t.goal,t.writable.length ? 'Writable paths only (worktree root): ' + JSON.stringify(t.writable) :
+      'Read-only inspection. No changes.',
+    'Never delegate or spawn workers. Return only ORCA_WF_HELPER_JSON with this shape:',
+    '{"exitCode":0,"summary":"brief outcome","evidence":[{"file":"path","line":1,"note":"finding"}]}'].join('\n')
+}
+
+function unavailable(error         ) {
+  const detail = errorSignals(error)
+  return transient(error,'model-row') ||
+    /(?:dsh|agent|binary|executable)[ _-]+(?:is )?(?:not[ _-](?:installed|found|available)|unavailable)|\bENOENT\b/i.test(detail) ||
+    /not (?:signed|logged) in|unauthenticated|unauthorized|missing[ _-](?:credentials?|auth|DEEPSEEK_API_KEY)|auth(?:entication)?[ _-]required/i.test(detail) ||
+    /DSH .*: configure |temporarily unavailable/i.test(detail)
+}
+
+function run(lease      , parent      , reused         , input       , call         , host         ) {
+  const t = {...lease}
+  const spec = prompt(t)
+  let uncertain = false
+  let checkingAgent = false
+  let dispatchId = t.dispatchId, taskId = t.orcaTaskId
+  function save(action        , reason        ) {
+    lease = transaction(s => {
+      const current = task(s,t.id)
+      assertUnchanged(current,lease)
+      assertUnchanged(available(task(s,parent.id)),parent)
+      checkFrozen(s,parent.workspace,t.cwd)
+      Object.assign(current,t,route(t))
+      s.audit.push({at:at(),task:t.id,action,reason,...route(t),effortFallback:t.effortFallback})
+      return current
+    })
+  }
+  function launch() {
+    checkingAgent = true
+    const live = (call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1'
+    if (live && t.agent !== 'antigravity') checkHelperInstalled(t.agent,host)
+    const {model,supported} = helperCatalog(t.agent,t.model,!!t.fallbackUsed,host,t.cwd)
+    t.model = model
+    if (t.effort && !model) throw new Error('Cannot resolve model for --effort')
+    preflight(t.agent,call,model,host)
+    checkingAgent = false
+    const requested = t.effort
+    function downgrade(reason        , useDefault = false) {
+      if (input.options.effort) throw new Error(reason + effortAdvice(t.effort ,supported))
+      t.effort = useDefault ? undefined : lowerEfforts(t.effort ,supported)[0]
+      t.effortFallback = {requested:requested ,applied:t.effort ?? null,reason:compact(reason),source:t.collaborationSource ?? 'default'}
+      save('effort-fallback',t.effortFallback.reason)
+    }
+    if (t.effort && supported.length && !supported.includes(t.effort)) downgrade('Unsupported effort ' + t.effort)
+    const args = ['worker-start','--agent',t.agent,'--worktree',t.worktree,'--parent',parent.orcaTaskId,
+      '--task-title',t.id,'--spec',spec]
+    if (model) args.push('--model',model)
+    if (parent.item) args.push('--item',parent.item)
+    if (t.writable.length) {
+      scope(parent,t.cwd,t.writable)
+      const root = gitRoot(t.cwd)
+      t.initialHead = root ? gitHead(root) : undefined
+      t.manifest = baselineManifest(t.cwd,root,true)
+    }
+    save(t.fallbackUsed ? 'helper-fallback' : 'helper-launch',t.fallbackReason ?? mode(t))
+    for (let attempt = 0; ; attempt++) {
+      try {
+        checkingAgent = true
+        return startWorker(call,t.effort ? [...args,'--effort',t.effort] : args,t.cwd)
+      } catch (error) {
+        if (!(error instanceof UnsupportedEffort) || !t.effort || attempt >= 2) throw error
+        checkingAgent = false
+        downgrade(error.message,attempt === 1)
+      }
+    }
+  }
+
+  try {
+    if (reused) {
+      uncertain = true
+      const reply = call(['send','--to','dispatch:' + t.dispatchId,'--type','handoff','--subject',t.id,'--body',spec],t.cwd)
+      const sent = delivery(reply,t.dispatchId)
+      checkWorkerWorktree(workerWorktree(reply,true),t,'Helper follow-up')
+      if (lease.status !== 'active' || sent.followUp ||
+          sent.dispatchId && sent.dispatchId !== dispatchId || sent.taskId && sent.taskId !== taskId) {
+        if (!sent.dispatchId || !sent.taskId || sent.dispatchId === dispatchId || sent.taskId === taskId) {
+          throw new Error('Ambiguous helper follow-up: expected fresh dispatch and task IDs')
+        }
+        dispatchId = sent.dispatchId
+        taskId = sent.taskId
+      }
+    } else {
+      let started
+      try { started = launch() }
+      catch (error) {
+        if (!checkingAgent || t.agent !== 'dsh' || error instanceof UncertainStart || error instanceof UnsupportedEffort || !unavailable(error)) throw error
+        t.fallbackUsed = true
+        t.fallbackReason = compact(errorSignals(error),180)
+        t.agent = 'codex'
+        t.model = undefined
+        t.effort = input.options.effort
+        started = launch()
+      }
+      uncertain = true
+      dispatchId = started.dispatchId
+      taskId = started.taskId
+      if ((started.path && workspaceKey(started.path) !== t.cwd) ||
+          (started.worktreeId && t.worktree.startsWith('id:') && 'id:' + started.worktreeId !== t.worktree)) {
+        throw new Error('Helper worktree mismatch')
+      }
+    }
+    return transaction(s => {
+      const current = task(s,t.id)
+      assertUnchanged(current,lease)
+      assertWorkerAvailable(s,current,dispatchId,taskId)
+      if (!reused) {
+        current.dispatchId = dispatchId
+        current.orcaTaskId = taskId
+      } else if (dispatchId !== current.dispatchId) rotateWorker(s,current,dispatchId,taskId)
+      current.status = 'active'
+      clearReservation(current)
+      s.audit.push({task:t.id,at:at(),action:reused ? 'helper-reused' : 'helper-started',reason:dispatchId,...route(current)})
+      return current
+    })
+  } catch (error) {
+    const reason = compact(error)
+    if (uncertain || error instanceof UncertainStart) {
+      // Reuse the durable recovery path for ambiguous receipts. Only the helper
+      // is frozen. Its write slot stays occupied until manual reconciliation.
+      try { failReservation(lease,error,true,{dispatchId,taskId}) }
+      catch (failure) {
+        return {...t,status:'FROZEN'         ,note:compact(failure)}
+      }
+    }
+    t.note = reason
+    t.status = 'stopped'
+    delete t.manifest
+    t.helperBound = false
+    clearReservation(t)
+    transaction(s => {
+      const current = task(s,t.id)
+      assertUnchanged(current,lease)
+      clearReservation(current)
+      Object.assign(current,t,route(t))
+      s.audit.push({at:at(),task:t.id,action:'helper-failure',reason,...route(t)})
+    })
+    return t
+  }
+}
+
+// A stop and a normal settlement both account for edits before releasing the write slot.
+export function helperDiff(t      ) {
+  if (!t.writable.length) return {changedPaths:[],outOfScopePaths:[]}
+  if (!t.manifest) throw new Error('Missing helper snapshot')
+  const {changedPaths,violations} = writableScope(t)
+  return {changedPaths,outOfScopePaths:violations}
+}
+
+export function recordHelperResult(s       , t      , result        ) {
+  if (result.outOfScopePaths.length) {
+    t.scopeViolationPending = true
+    result.ok = false
+    result.reason = 'Inspect and revert out-of-scope edits before continuing: ' + compact(result.outOfScopePaths.join(', '))
+    s.audit.push({task:t.id,at:at(),action:'helper-scope-violation',reason:result.reason,
+      changedPaths:result.changedPaths,outOfScopePaths:result.outOfScopePaths})
+  }
+  t.helperResult = result
+  t.status = result.ok ? 'completed' : 'stopped'
+  t.helperBound = !t.writable.length && result.ok
+  t.note = result.reason
+  delete t.manifest
+  s.audit.push({task:t.id,at:at(),action:'helper-settled',reason:result.reason ?? result.summary})
+  return output(t,result)
+}
+
+export function settleHelper(id        , call         , timeout = 0, timing         = {}) {
+  const t = transaction(s => {
+    const t = available(task(s,id))
+    if (t.role !== 'sub-helper' || isFrozen(s,t)) throw new Error('Expected unfrozen helper task')
+    return t
+  })
+  if (t.helperResult) return output(t,t.helperResult)
+  if (t.status !== 'active') return output(t,{ok:false,reason:t.note || 'Inactive helper'})
+  const now = timing.now ?? Date.now
+  const sleep = timing.sleep ?? (ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms))
+  const deadline = now() + timeout
+  const expired = () => output(t,{ok:false,reason:'Helper timeout. Run orca-wf settle ' + id + ' or stop it.'})
+  try {
+    for (;;) {
+      const report = showWorker(call,t,timeout ? {now,sleep,deadline} : undefined)
+      if (timeout && now() >= deadline) return expired()
+      const state = settlement(report)
+      if (state.status !== 'pending') {
+        let reply = report.summary ?? report.worker?.summary ?? report.result?.summary ?? ''
+        const read          = (args,cwd) => call(args,cwd,timeout ? {now,sleep,deadline} : undefined)
+        try { reply = lastHelperReply(readReviewPages(read,t,4)) || reply }
+        catch { /* Worker-show remains authoritative. Only the compact brief is optional. */ }
+        if (timeout && now() >= deadline) return expired()
+        const diff = helperDiff(t)
+        const parsed = helperReply(typeof reply === 'string' ? reply : '')
+        // A nonzero host exit outweighs both a success label and the helper's own brief.
+        const exitCode = workerFailureExit(report) ?? (parsed.exitCode || (state.status === 'succeeded' ? 0 : 1))
+        const ok = state.status === 'succeeded' && exitCode === 0
+        return transaction(s => {
+          const current = task(s,t.id)
+          assertUnchanged(current,t)
+          return recordHelperResult(s,current,{...diff,...parsed,ok,exitCode,
+            reason:ok ? undefined : 'Helper failed: ' + compact(state.status === 'succeeded' ? 'exit ' + exitCode : state.reason)})
+        })
+      }
+      if (!timeout) return output(t,{ok:false,reason:'Helper still pending'})
+      sleep(Math.min(deadline-now(),timing.pollIntervalMs ?? 500))
+      if (now() >= deadline) return expired()
+    }
+  } catch (error) {
+    return timeout && now() >= deadline ? expired() : output(t,{ok:false,reason:compact(error)})
+  }
+}
+
+export function dispatchHelper(input       , config               , collaborationFor                  ,
+  call         , host         , timing        ) {
+  const acquired = acquire(input,config,collaborationFor)
+  if (acquired.refused) return acquired.refused
+  const {lease,parent,reused} = acquired
+  const t = run(lease,parent,reused,input,call,host)
+  if (t.status !== 'active') return output(t,{ok:false,reason:t.note})
+  if (input.options.wait) return settleHelper(t.id,call,Number(input.options.timeout ?? 120000),timing)
+  return output(t)
+}
+
+export function syncHelpers(call         , workspace         , acknowledge = false) {
+  const ids = transaction(s => Object.values(s.tasks).filter(t => t.role === 'sub-helper' &&
+    (t.status === 'active' || t.scopeViolationPending) && !t.operation &&
+    (!workspace || inWorkspace(t,workspace))).map(t => t.id))
+  const reports = ids.map(id => settleHelper(id,call))
+  // Status can settle the writer and release its slot. Keep the immutable
+  // violation for repeated reads until an explicit sync reports it.
+  if (acknowledge && reports.some(h => h.outOfScopePaths.length)) transaction(s => {
+    for (const h of reports) {
+      const t = s.tasks[h.helperTaskId]
+      if (h.outOfScopePaths.length && t?.dispatchId === h.dispatchId) delete t.scopeViolationPending
+    }
+  })
+  return reports
+}
+
+// A completed read-only turn stays bound until its own parent retires.
+// Claim the binding under lock, then contact Orca outside the transaction.
+export function retireHelpers(call         , parentId         , workspace         ) {
+  const retired = transaction(s => {
+    const rows         = []
+    for (const t of Object.values(s.tasks)) {
+      if (t.role !== 'sub-helper' || !t.helperBound || t.operation || !t.parent || isFrozen(s,t)) continue
+      if (workspace && !inWorkspace(t,workspace)) continue
+      const p = s.tasks[t.parent]
+      if (!p || (parentId && p.id !== parentId && p.parent !== parentId)) continue
+      const dev = p.role === 'review' && p.parent ? s.tasks[p.parent] : undefined
+      if (p.status === 'active' && (!dev || dev.status === 'active' && dev.latestReview === p.id)) continue
+      t.helperBound = false
+      t.status = 'stopped'
+      t.note = 'Parent retired'
+      rows.push(t)
+    }
+    return rows
+  })
+  for (const t of retired) {
+    let reason = 'Binding retired'
+    try {
+      const reply = call(['worker-stop','--dispatch',t.dispatchId],t.cwd)
+      checkWorkerIdentity(reply,t.dispatchId,t.orcaTaskId)
+      if (!reply || reply.ok === false || reply.error) throw new Error('Stop refused')
+      reason += '. Stop requested.'
+    } catch (error) { reason += '. Verify stop manually. ' + compact(error) }
+    transaction(s => s.audit.push({task:t.id,at:at(),action:'helper-retired',reason}))
+  }
+}
