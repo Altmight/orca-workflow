@@ -1,5 +1,6 @@
 import { simulatedModels } from './models.ts'
 import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, delimiter, isAbsolute, join } from 'node:path'
 import process from 'node:process'
@@ -7,7 +8,7 @@ import { runtimePaths } from './runtime.ts'
 import type { ActionRequest } from './protocol'
 
 type Output = Record<string, unknown>
-export type Runner = (request: ActionRequest) => Promise<Output>
+export type Runner = (request: ActionRequest, deadline?: number) => Promise<Output>
 
 function isFile(path: string) {
   return statSync(path, { throwIfNoEntry: false })?.isFile() === true
@@ -46,7 +47,11 @@ export function shimEntry(text: string) {
   return sh?.[1].replaceAll("'\\''", "'")
 }
 
-function script() {
+export function resolveCliScript() {
+  const override = process.env.ORCA_WF_CLI?.trim()
+  if (override && isAbsolute(override) && isFile(override)) return override
+  const bundled = fileURLToPath(new URL('../bundled/cli/bin/orca-wf.mjs', import.meta.url))
+  if (isFile(bundled)) return bundled
   const bin = join(runtimePaths().home, 'bin')
   const candidates: string[] = []
   for (const name of process.platform === 'win32' ? ['orca-wf.cmd', 'orca-wf'] : ['orca-wf', 'orca-wf.cmd']) {
@@ -56,13 +61,14 @@ function script() {
     if (entry && isAbsolute(entry)) candidates.push(entry)
   }
   candidates.push(join(import.meta.dirname, '..', '..', 'cli', 'bin', 'orca-wf.mjs'))
-  for (const entry of candidates) if (existsSync(entry)) return entry
+  for (const entry of candidates) if (isFile(entry)) return entry
   throw new Error('找不到 Triad CLI，请先运行仓库中的 scripts/bootstrap.mjs 安装命令。')
 }
 
 export function actionArgs(r: ActionRequest): string[] {
   switch (r.action) {
-    case 'probe-models': return ['models', ...(r.workspace ? ['--workspace', r.workspace] : []), '--json']
+    case 'probe-models': return ['models', ...(r.agent ? ['--agent', r.agent] : []),
+      ...(r.workspace ? ['--workspace', r.workspace] : []), '--json']
     case 'sync-orca': {
       if (!r.apply) return ['sync-orca', ...(r.bot ? ['--bot', r.bot] : []), '--json']
       if (r.expectedChanges?.length !== 1) throw new Error('A sync-orca write requires exactly one transition')
@@ -73,19 +79,33 @@ export function actionArgs(r: ActionRequest): string[] {
   }
 }
 
-export const runCli: Runner = request => new Promise((resolve, reject) => {
-  const path = script()
+export const runCli: Runner = (request, deadline = Date.now() + 30000) => new Promise((resolve, reject) => {
+  const path = resolveCliScript()
+  const apply = request.action === 'sync-orca' && request.apply
+  const timeout = Math.min(apply ? 30000 : 14000, deadline - Date.now())
+  if (timeout <= 1000) return reject(new Error('Triad CLI deadline exhausted'))
+  const limit = Number(process.env.ORCA_CLI_TIMEOUT_MS)
+  const budget = Math.min(timeout - 1000, Number.isSafeInteger(limit) && limit > 0 ? limit : Infinity)
+  const env = { ...process.env, ORCA_CLI_TIMEOUT_MS: String(budget), ORCA_WF_NO_RETRY: '1',
+    ORCA_WF_DEADLINE_MS: String(Date.now() + timeout - 1000) }
   execFile(resolveNodeBinary(), [path, ...actionArgs(request)], {
-    shell: false, windowsHide: true, timeout: 30000, maxBuffer: 2 * 1024 * 1024, env: process.env
+    shell: false, windowsHide: true, timeout, maxBuffer: 2 * 1024 * 1024, env
   }, (error, stdout, stderr) => {
+    const failure = error && Object.assign(new Error('Triad CLI failed'), {
+      code: (error as {code?: string}).code, timeout: (error as {killed?: boolean}).killed === true, stderr
+    })
     try {
       const value = JSON.parse(stdout || stderr)
-      if (typeof value?.error === 'string') return reject(new Error(value.error))
-      if (error) return reject(error)
+      if (typeof value?.error === 'string') {
+        const reason = new Error(value.error)
+        try { Object.assign(reason, {payload: JSON.parse(value.error)}) } catch { /* plain error */ }
+        return reject(Object.assign(reason, {stderr}))
+      }
+      if (failure) return reject(failure)
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error()
       resolve(value)
     } catch {
-      reject(error ?? new Error('Triad CLI 未返回有效的 JSON 对象'))
+      reject(failure ?? new Error('Triad CLI 未返回有效的 JSON 对象'))
     }
   })
 })

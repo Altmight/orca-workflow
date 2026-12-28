@@ -1,9 +1,10 @@
 import { homedir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { join, resolve } from 'node:path'
 
 const env = process.env
 const root = (key, ...parts) => resolve(env[key] || join(homedir(), ...parts))
-export const repo = resolve(import.meta.dirname, '../..')
+export const repo = fileURLToPath(new URL('../../', import.meta.url))
 export const assets = join(repo, 'assets')
 export const plugin = join(repo, 'plugin')
 export const workflow = root('ORCA_WF_HOME', '.orca-workflow')

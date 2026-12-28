@@ -27,8 +27,20 @@ orca-wf finish parser --json
 Use `orca-wf sync` for research. Supply UTF-8 goals and trusted verification commands.
 `orca-wf finish <dev-task> [--auto-rework]` accepts a verified fresh pass.
 On failure, opt into automatic feedback or run `orca-wf rework <id> --feedback <text>`.
-Review again after changes. Resolve blocked reviews manually.
-After two reworks per revision defer to the Orca gate.
+Alternatively, use `orca-wf advance <id> --wait --json` one stage at a time
+and inspect each action. Rework requires fresh independent review. Never accept
+a failed or blocked review without a fresh pass on the unchanged snapshot.
+At 2/2 reworks the Leader decides autonomously whether to open a new revision
+with `orca-wf authorize-rework <id> --gate <gate-id> --reason "<reason>"`
+or escalate product scope, risk or diminishing returns to the owner. The CLI
+automatically attempts native gate resolution. Check `orcaGateResolved` and
+reconcile `orcaGateError` separately because local authorization can succeed
+even when sync fails. The next rework starts fresh.
+
+For "Worker exited without reporting" or a transport drop, verify workflow
+state, worktree changes, ownership and `orca orchestration worker-show --dispatch <id>`.
+Resume only after verified exit or safe settlement, at most twice before
+escalating. Never restart a user-cancelled worker or duplicate a live worker.
 On stop use `orca-wf stop <id>`. Unverifiable exit freezes ownership. Reconcile
 with `orca orchestration worker-list` before unfreezing. Once settled use
 `orca-wf checkpoint --cwd <abs> --summary <state> --next <checks>`.
@@ -50,8 +62,9 @@ required mandates it. Run `orca-wf dispatch sub-research --parent-task <id> --go
 using the active dev task ID. Verify returned evidence. Report blockers if
 required research fails. Never delegate in review, duo or forbidden mode.
 A fresh review is READ-ONLY. Inspect the changes and report remaining risk.
-End the final assistant reply with this fenced block. Choose one verdict,
-include file:line evidence and checks, and omit violations when empty.
+Return only this fenced block with one line of JSON. Keep the entire reply
+under 900 characters to avoid clipping. Choose one verdict, give concise
+file:line evidence and checks, and omit violations when empty.
 
 ```ORCA_WF_REVIEW_JSON
 {"verdict":"pass|fail|blocked","summary":"<evidence>","checks":["<check>"],"violations":["<defect>"]}

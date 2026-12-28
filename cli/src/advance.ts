@@ -16,7 +16,12 @@ function settled(worker: Task, wait: boolean, timeout: number, call: Adapter, ti
   const cap = timing.maxPollIntervalMs ?? 5000
   let delay = Math.min(timing.pollIntervalMs ?? 1000,cap)
   for (;;) {
-    const shown = showWorker(call,worker)
+    let shown
+    try { shown = showWorker(call, worker, wait ? {now, sleep, deadline} : undefined) }
+    catch (error) {
+      if (wait && now() >= deadline) break
+      throw error
+    }
     if (wait && now() >= deadline) break
     if (reviewSettled(shown)) return true
     if (!wait) return false

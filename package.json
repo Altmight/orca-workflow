@@ -7,7 +7,9 @@
   "bin": { "orca-wf": "./cli/bin/orca-wf.mjs" },
   "scripts": {
     "ccfa:verify": "node scripts/ccfa-sync-verify.mjs",
-    "test": "node --test cli/test/*.test.ts assets/agy-hooks/triad-local-guard/guard.test.mjs scripts/test/*.test.ts",
+    "build:plugin-cli": "node scripts/build-plugin-cli.mjs",
+    "check:plugin-cli": "node scripts/build-plugin-cli.mjs --check",
+    "test": "node scripts/build-plugin-cli.mjs --check && node --test cli/test/*.test.ts assets/agy-hooks/triad-local-guard/guard.test.mjs scripts/test/*.test.ts",
     "test:plugin": "orca plugin test ./plugin --json"
   }
 }

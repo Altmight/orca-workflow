@@ -19,13 +19,20 @@ launchers when script execution is restricted.
    task, goal, writable paths and --from-bot. Isolate concurrent work. Only Codex
    dev may use `orca-wf dispatch sub-research` for read-only DSH evidence under
    auto (as needed) or required (at least once). Under forbidden never delegate.
-3. After development settles, run `orca-wf dispatch review` with a fresh independent
-   Codex reviewer, READ-ONLY and delegation=forbidden. Record its actual verdict
-   with `orca-wf review-result`. Only a pass on the unchanged work permits
-   `orca-wf accept`. For failures use `orca-wf rework` and repeat fresh review.
-   Maximum two reworks per revision. Escalate further requests through the Orca
-   gate and wait for the owner. Never bypass a blocked review.
-4. On cancellation use `orca-wf stop`. If liveness is unverifiable, freeze the
+3. Run `orca-wf advance <id> --json` one stage at a time, or use
+   `orca-wf dispatch review --dev-task <id>` for fresh independent READ-ONLY
+   review with delegation=forbidden, then `orca-wf finish <id>`.
+   At 2/2 reworks, lead decides whether a new revision is worthwhile. Authorize it
+   with `orca-wf authorize-rework <id> --gate <gate-id> --reason "<reason>"`.
+   It attempts native gate resolution automatically. Check `orcaGateResolved`
+   and reconcile any sync error. Escalate product scope, risk or diminishing
+   returns to the owner. Never bypass a failed or blocked review. Acceptance
+   requires a fresh pass on unchanged work.
+4. On "Worker exited without reporting" or a transport drop, inspect
+   `orca-wf status --full`, `orca orchestration worker-show --dispatch <id>`
+   and the worktree first. Resume only after confirming exit or safe settlement
+   and ownership. Limit recovery to two attempts, then escalate. Never restart
+   a user-cancelled worker. On cancellation use `orca-wf stop`. If liveness is unverifiable, freeze the
    workspace, retain ownership and reconcile before any takeover. Use
    `orca-wf checkpoint` only after tasks settle. Verify state and permission on resume.
 

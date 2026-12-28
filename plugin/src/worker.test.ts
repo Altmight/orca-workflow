@@ -42,8 +42,8 @@ async function fixture(
     let api!: OrcaWorkerApi
     const worker = await mountWorker({ default(orca) {
       api = wrapApi(orca)
-      return main.activateWorker(api, request =>
-        request.action === 'probe-models' ? probeRunner(request) : runner(request))
+      return main.activateWorker(api, (request, deadline) =>
+        request.action === 'probe-models' ? probeRunner(request, deadline) : runner(request, deadline))
     }, deactivate: main.deactivate }, {host})
     try { await run(worker, api); assert.deepEqual(worker.refusals, []) }
     finally { await worker.deactivate() }
@@ -113,6 +113,983 @@ test('launch tags, terminal context and review constraints', () => fixture(async
   assert.equal((await fire(text + ' write=true')).kind, 'deny')
   assert.equal((await fire('[triad-wf]\nrole=review writable=src')).kind, 'deny')
   assert.deepEqual(await fire(reviewHeader), {kind:'continue',event:prompt(reviewHeader)})
+}))
+
+for (const criteria of ['', 'Do not write files\nVerify --writable scope']) {
+test('bundled dispatch review passes the real prompt hook with ' + (criteria ? 'stored' : 'default') + ' criteria', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const commands = '../bundled/cli/src/commands.mjs'
+  const { execute } = await import(commands)
+  const home = runtimePaths().home
+  const cwd = mkdtempSync(join(home, 'work-'))
+  const previous = process.env.GIT_CEILING_DIRECTORIES
+  process.env.GIT_CEILING_DIRECTORIES = home
+  try {
+    const specs: string[] = []
+    const call = (args: string[]) => {
+      assert.equal(args[0], 'worker-start')
+      specs.push(args[args.indexOf('--spec') + 1])
+      return {task:{id:'t' + specs.length}, dispatch:{id:'d' + specs.length}, worktree:{path:cwd}}
+    }
+    execute(['mode','set','team','--workspace',cwd], call)
+    execute(['dispatch','dev','--task','build','--cwd',cwd,'--model','mock','--goal','Check writable paths are enforced',
+      '--writable','src',...(criteria ? ['--criteria',criteria] : [])], call)
+    atomicWrite(join(cwd,'src'), 'changed')
+    execute(['dispatch','review','--dev-task','build'], call)
+    const spec = specs[1]
+    assert.ok(spec.startsWith(reviewHeader + '\nTask: '))
+    assert.match(spec, /Scope to audit .*"src"/)
+    assert.ok(spec.includes(criteria || 'Stage 1 (Spec & Scope)'))
+    assert.deepEqual(await worker.hooks.fire('agent.prompt.before', prompt(spec)), {kind:'continue', event:prompt(spec)})
+  } finally {
+    if (previous === undefined) delete process.env.GIT_CEILING_DIRECTORIES
+    else process.env.GIT_CEILING_DIRECTORIES = previous
+  }
+}))
+}
+
+test('only opening review permissions matter and a terminal retains its workspace across launches', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of ['access: write','mode: write','"writable": ["src"]','readOnly: false',
+    'delegation=forbidden-extra','delegation: auto','metadata:\n  writable: [src]', 'writable:\n  - src']) {
+    assert.equal((await fire(reviewHeader + '\n' + field)).kind,'deny',field)
+  }
+  for (const body of ['Task: example','Goal: docs','Criteria:','', 'Some prose']) {
+    const text = reviewHeader + '\n' + body + '\n[triad-wf role=review write=true]\naccess: write'
+    assert.deepEqual(await fire(text),{kind:'continue',event:prompt(text)})
+  }
+  assert.equal((await fire('[ORCA-WF]\nrole: review\naccess: write')).kind, 'deny')
+  await worker.hooks.fire('agent.launch.before', {...launch, command:'orca orchestration'})
+  await worker.emit('workspace.changed', {context:context('off-project')})
+  await worker.hooks.fire('agent.launch.before', {...launch, workspaceId:null, command:'orca orchestration'})
+  assert.equal((await fire(reviewHeader)).kind, 'continue')
+  assert.equal((await fire('Example\n[triad-wf role=review write=true]')).kind,'continue')
+}))
+
+test('reused terminal follows explicit launch workspace and environment before cached focus', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = () => worker.hooks.fire('agent.prompt.before', prompt(reviewHeader))
+  const relaunch = async (workspace = {}) => {
+    const event = {...launch, command:'orca orchestration', workspaceId:null, ...workspace}
+    return worker.hooks.fire('agent.launch.before', event)
+  }
+  await relaunch({workspaceId:'project'})
+  await worker.emit('workspace.changed', {context:context('disabled')})
+  assert.equal((await fire()).kind, 'continue')
+  for (const workspace of [{workspaceId:'disabled'}, {env:{TRIAD_WF_WORKSPACE:'disabled'}}]) {
+    await relaunch(workspace)
+    assert.equal((await fire()).kind, 'deny', JSON.stringify(workspace))
+    await relaunch({workspaceId:'project'})
+    assert.equal((await fire()).kind, 'continue')
+  }
+  await relaunch()
+  assert.equal((await fire()).kind, 'continue')
+}))
+
+test('optional workspace fields on hook events replace stale terminal bindings', async () => {
+  // The current mock host strips unknown fields before calling the hook.
+  // Supply newer event fields at the hook boundary after host validation.
+  let extra: {workspacePath?:string; workspaceId?:string; env?:Record<string,string>} = {}
+  await fixture(async worker => {
+    await worker.command('triad.mode.team')
+    const fire = () => worker.hooks.fire('agent.prompt.before', prompt(reviewHeader))
+    for (const detail of [{workspacePath:'disabled'}, {env:{ORCA_WF_WORKSPACE:'disabled'}}]) {
+      await worker.hooks.fire('agent.launch.before', launch)
+      extra = detail
+      await worker.hooks.fire('agent.launch.before', {...launch, workspaceId:null})
+      extra = {}
+      assert.equal((await fire()).kind, 'deny')
+    }
+    for (const workspace of [{workspaceId:'disabled'}, {workspacePath:'disabled'}]) {
+      extra = {workspacePath:'project'}
+      assert.equal((await fire()).kind, 'continue')
+      extra = workspace
+      const driving = {...prompt(reviewHeader), inputKind:'driving' as const}
+      assert.deepEqual(await worker.hooks.fire('agent.prompt.before', driving), {kind:'continue',event:driving})
+      extra = {}
+      assert.equal((await fire()).kind, 'continue')
+      extra = workspace
+      assert.equal((await fire()).kind, 'deny')
+      extra = {}
+      assert.equal((await fire()).kind, 'deny')
+    }
+  }, {}, undefined, simulate, simulate, api => ({
+    ...api, hooks: {...api.hooks, on: (name, handler) =>
+      api.hooks.on(name, (event, next) => handler({...event, ...extra}, next))}
+  }))
+})
+
+test('review roles with qualifiers still enforce adjacent and subsequent directives', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const text of [
+    '[ORCA-WF]\nrole: review READ-ONLY\naccess: write',
+    '[ORCA-WF]\nrole: review (read-only)\naccess: write',
+    '[ORCA-WF]\nrole: "review" (read-only) delegation=auto',
+    '[ORCA-WF]\nrole: review senior READ-ONLY access: write',
+    '[ORCA-WF]\nrole=review (read-only) write=true',
+    '[ORCA-WF role=review (read-only) mode=rw]',
+    '[ORCA-WF]\nmetadata: {role: review READ-ONLY access=write}',
+    '---\nrole: review READ-ONLY\nmode: edit\n---\n[ORCA-WF]'
+  ]) assert.equal((await fire(text)).kind, 'deny', text)
+  for (const text of ['[ORCA-WF]\nrole: reviewer\naccess: write',
+    '[ORCA-WF]\nrole: review READ-ONLY delegation=forbidden Criteria: access=write']) {
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+  }
+}))
+
+test('review delegation requires exact lowercase forbidden across header forms', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  for (const value of ['forbidden', 'FORBIDDEN', 'Forbidden', 'forBidDen']) {
+    for (const text of [
+      '[triad-wf role=review delegation=' + value + ' READ-ONLY]',
+      '[ORCA-WF] role=review READ-ONLY delegation="' + value + '"',
+      '---\nrole: review\nmetadata:\n  delegation: ' + value + '\nmode: READ-ONLY\n---',
+      reviewHeader + '\nmetadata: {delegation: "' + value + '"}'
+    ]) {
+      const result = await worker.hooks.fire('agent.prompt.before', prompt(text))
+      if (value === 'forbidden') assert.deepEqual(result, {kind:'continue',event:prompt(text)}, text)
+      else assert.equal(result.kind, 'deny', text)
+    }
+  }
+}))
+
+test('inline permission values cannot hide suffixes after a safe prefix', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  for (const field of ['delegation=forbidden,auto','delegation=forbidden;auto','delegation=forbidden|auto',
+    'delegation="forbidden",auto','access=read-only,write','mode=ro,edit','write=false,true',
+    'readOnly=yes,no','writable=none,src','access=[read],write','writable=&a']) {
+    for (const text of ['[ORCA-WF role=review ' + field + ']', reviewHeader + '\n' + field]) {
+      assert.equal((await worker.hooks.fire('agent.prompt.before', prompt(text))).kind, 'deny', text)
+    }
+  }
+}))
+
+test('equals and colon permissions require the entire value up to a header boundary', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const separator of ['=', ': ']) {
+    for (const [name, value] of [
+      ['access', 'read-only or write'], ['delegation', 'forbidden except research'],
+      ['delegation', '"forbidden" unless needed'], ['readOnly', 'true or false'],
+      ['write', 'false unless requested'], ['writable', 'none except src'],
+      ['access', '[read] or write'], ['writable', '[] except src'],
+      ['access', 'read-only\n  or write'], ['delegation', 'forbidden\n  except research']
+    ]) {
+      const field = name + separator + value
+      for (const prefix of [reviewHeader + '\n', '[ORCA-WF] role=review ']) {
+        const text = prefix + field + '\nTask: review this'
+        assert.equal((await fire(text)).kind, 'deny', text)
+      }
+    }
+    for (const tail of [' READ-ONLY writable=[]', ' writable=[]', ' # strict', ' Criteria: access=write',
+      '\n  Goal: delegation=auto', '\n\naccess=write']) {
+      const text = reviewHeader + '\ndelegation' + separator + 'forbidden' + tail
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    }
+  }
+}))
+
+test('review access aliases require read-only scalars or lists of read-only values', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const key of ['access', 'permission', 'permissions', 'grant', 'grants', 'capability', 'capabilities',
+    'filesystem', 'fs', 'sandbox', 'fileAccess', 'file-access', 'file_access', 'File Access']) {
+    const inline = '[ORCA-WF role=review ' + key + '=write]'
+    assert.equal((await fire(inline)).kind, 'deny', inline)
+    for (const value of ['[read, write]', '\n  - read\n  - write', 'rw', 'edit', 'team']) {
+      const text = reviewHeader + '\n' + key + ': ' + value
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+    for (const value of ['read-only', '[read]', '[ro, readonly, read_only]', '\n  - read\n  - ro']) {
+      const text = reviewHeader + '\n' + key + ': ' + value
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    }
+  }
+  for (const field of ['metadata: {"file access": [read, edit]}', '---\npermissions:\n  - rw\n---',
+    'permissions=read,write', 'grant: read\n  or write']) {
+    assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  }
+}))
+
+test('review write, edit and delegation switches require an explicit disabled value', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const key of ['write', 'allowWrite', 'canWrite', 'allowEdit', 'canEdit', 'editable', 'allowDelegate',
+    'canDelegate', 'allowDelegation', 'can-write', 'allow_delegate', 'Can Edit']) {
+    for (const value of ['true', 'yes', '1', 'unknown', '[false]']) {
+      const text = reviewHeader + '\n' + key + ': ' + value
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+    for (const value of ['false', 'no', '0', 'none', 'off', 'forbidden', 'disabled']) {
+      const text = reviewHeader + '\n' + key + ': ' + value
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    }
+  }
+  for (const field of ['can edit=true', '"allow delegate"=yes', 'metadata: {allow-edit: true}']) {
+    assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  }
+}))
+
+test('scalar workflow modes preserve review safeguards and leave criteria examples alone', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const mode of ['team', 'duo', 'custom']) {
+    const header = '[ORCA-WF mode=' + mode + ' role=review]'
+    const text = header + '\nCriteria: Verify permissions=write example'
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(reviewHeader + '\n' + text)}, text)
+    assert.equal((await fire(header + '\npermissions: write')).kind, 'deny', mode)
+  }
+  for (const mode of ['write', 'writable', 'rw', 'read-write', 'team-extra', '[team]']) {
+    assert.equal((await fire('[ORCA-WF mode=' + mode + ' role=review]')).kind, 'deny', mode)
+  }
+}))
+
+test('review accepts only explicit safe permission values and rejects YAML aliases and merges', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of [
+    'label: &a write\naccess: *a', 'label: &a write\n<<: *a', 'metadata:\n  <<: *a',
+    'metadata: {<<: *a}', 'metadata: {"<<": {mode: ro}}', 'metadata: [*a]', 'metadata: *a',
+    'access: admin', 'mode: read-only later rw', 'sandbox: "read-only" extra write', 'mode: {default: read}',
+    'access:\n  level: read', 'access: [read, *a]', 'readOnly: enabled', 'read_only: *a',
+    'delegation: *a', 'delegation: {policy: forbidden}', 'writable: false', 'writable: *a', 'writable: &a',
+    'write: *a', 'write: []', 'write: [false, 0]', 'write:\n  - false\n  - no', 'write: never'
+  ]) {
+    const text = reviewHeader + '\n---\n' + field + '\n---'
+    assert.equal((await fire(text)).kind, 'deny', text)
+  }
+  for (const [key, values] of Object.entries({
+    access: ['read-only','readonly','read_only','read','ro','[read, ro]'],
+    mode: ['read-only','readonly','read_only','read','ro'], readOnly: ['true','yes','1'],
+    writable: ['', "''",'[]','[ ]','none','null','~'], write: ['false','no','0','none','off','forbidden','disabled']
+  })) for (const value of values) {
+    const text = reviewHeader + '\n' + key + ': ' + value
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+  }
+}))
+
+test('trailing inline keys own the same YAML continuations as standalone fields', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const prefix of ['[ORCA-WF] role=review ', '[ORCA-WF role=review] ', reviewHeader + '\nREAD-ONLY ']) {
+    for (const field of [
+      'writable:\n  - src', 'writable:\n  [src]', '"writable": # scope\n  # paths\n  - src',
+      'writable:\n  src', 'writable:\n  path: src', 'access:\n  write', 'mode:\n  [read, write]',
+      'delegation:\n  auto', 'readOnly:\n  false', 'write:\n  true'
+    ]) assert.equal((await fire(prefix + field)).kind, 'deny', prefix + field)
+    for (const field of ['writable:\n  []', 'access:\n  - read-only', 'access:\n  [read, ro]',
+      'writable:\n\n  - src', 'writable:\n  Criteria: ? writable: [src]']) {
+      assert.equal((await fire(prefix + field)).kind, 'continue', prefix + field)
+    }
+  }
+}))
+
+test('trailing equals directives own indented values up to the body boundary', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text + '\nTask: inspect'))
+  for (const prefix of ['[ORCA-WF] role=review ', reviewHeader + '\n']) {
+    for (const field of ['writable=\n  ["src"]', 'writable=\n  - src', 'access=\n  write', 'delegation=\n  auto']) {
+      assert.equal((await fire(prefix + field)).kind, 'deny', prefix + field)
+    }
+    for (const field of ['writable=\n  []', 'access=\n  read-only', 'delegation=\n  forbidden', 'writable=\n\n  - src']) {
+      assert.equal((await fire(prefix + field)).kind, 'continue', prefix + field)
+    }
+  }
+}))
+
+test('writable distinguishes literal path strings from empty YAML values', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const value of ['"none"', "'null'", '"~"', '"[]"', '!!str null', '!!str "~"', '&a !!str none']) {
+    for (const field of ['writable: ' + value, '---\nmetadata:\n  writable: ' + value + '\n---',
+      'metadata: {writable: ' + value + '}', 'READ-ONLY writable: ' + value]) {
+      assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+    }
+  }
+  for (const value of ['', '[]', 'none', 'null', '~', '""', "''"]) {
+    const text = reviewHeader + '\nwritable: ' + value
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+  }
+}))
+
+test('writable block scalars keep literal paths even when they look like empty values', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const indicator of ['|', '>', '|-', '>-', '|+', '>+', '|2-']) {
+    for (const path of ['none', '[]', 'null', '~', 'src', '""', "''", '&path none']) {
+      const text = reviewHeader + '\nwritable: ' + indicator + '\n  ' + path
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+    const empty = reviewHeader + '\nwritable: ' + indicator + '\n   '
+    assert.deepEqual(await fire(empty), {kind:'continue',event:prompt(empty)}, empty)
+  }
+  for (const text of [
+    reviewHeader + ' writable: |-\n  []',
+    '---\nrole: review\nmetadata:\n  writable: >-\n    none\n---'
+  ]) assert.equal((await fire(text)).kind, 'deny', text)
+}))
+
+for (const fenced of [false, true]) {
+  test('plain permission scalars retain indented YAML indicators in ' + (fenced ? 'front matter' : 'unfenced headers'), () => fixture(async worker => {
+    await worker.command('triad.mode.team')
+    const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+    for (const field of [
+      'writable: null\n  - src', 'delegation: forbidden\n  - auto',
+      'access: read-only\n  ? write', 'readOnly: true\n  [false]', 'write: false\n  {allow: true}',
+      'delegation: forbidden\n  note: extra', 'writable: null\n  # comment\n  - src'
+    ]) {
+      const text = reviewHeader + '\n' + (fenced ? '---\n' + field + '\n---' : field)
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+    const safe = fenced
+      ? ['---\nwritable: null\n\nwrite: false\n...', '---\ndelegation: forbidden\n---\nCriteria: - auto']
+      : ['writable: null\nCriteria: - src', 'mode: read-only\n\n  Do not write files']
+    for (const field of safe) {
+      const text = reviewHeader + '\n' + field
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    }
+  }))
+}
+
+test('plain permission continuations retain ampersands and tag-like text', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of [
+    'delegation: forbidden\n  &auto', 'access: read-only\n  &write', 'delegation: forbidden\n  !auto',
+    'delegation: forbidden\n  &auto:foo', 'access: read-only\n  !write:extra',
+    'delegation:\n  forbidden\n  &auto', 'READ-ONLY access: read-only\n  &write',
+    'access:\n  - read-only\n    &write', 'delegation: &policy forbidden'
+  ]) assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  for (const value of ['[]', 'none', 'null', '~']) {
+    const text = reviewHeader + '\ndelegation: forbidden\nwritable: ' + value
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+  }
+}))
+
+test('review decodes JSON keys and scalars before checking permissions', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  const json = '{"role":"r\\u0065view","writable":["src"]}'
+  for (const text of [
+    json, '[ORCA-WF]\n' + json, reviewHeader + '\n{"\\u0077ritable":["src"]}',
+    '[ORCA-WF]\n---\n"r\\u006fle": "r\\u0065view"\n"\\u0061ccess": "\\u0077rite"\n---',
+    '[triad-wf "r\\u006fle"="revie\\u0077" "\\u0077rite"=true]',
+    reviewHeader + '\nmetadata: {"\\u0061ccess":"\\u0077rite"}',
+    reviewHeader + '\nnote: "\\q"', reviewHeader + '\n{"bad\\x":"example"}',
+    reviewHeader + '\nnotes: ["\\q"]', reviewHeader + '\nnotes:\n  - "\\q"',
+    '[ORCA-WF role="r\\u00ZZview" writable=src]'
+  ]) assert.equal((await fire(text)).kind, 'deny', text)
+  for (const text of [
+    '[ORCA-WF]\n{"r\\u006fle":"r\\u0065view","\\u0061ccess":"read-only","delegation":"forbidd\\u0065n"}',
+    '[ORCA-WF]\nrole: "r\\u0065view" READ-ONLY\ndelegation: forbidden',
+    '{"example":{"role":"review","writable":["src"]}}',
+    reviewHeader + '\nmetadata: {"n\\"ote":"quoted \\"value\\" and \\\\ path","\\u0077ritable":[]}',
+    reviewHeader + '\n"\\u0061ccess": "r\\u0065ad-only"'
+  ]) assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+}))
+
+test('review rejects YAML tags on permission values regardless of tag spelling', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of [
+    'writable: !<tag:yaml.org,2002:str> null', 'access: !<tag:yaml.org,2002:str> read-only',
+    'writable: !!str ""', "writable: !!str ''", 'writable: !!seq []', 'mode: !custom ro',
+    'delegation: &a !!str forbidden', 'readOnly: ! true', 'permissions: [!custom read]',
+    'access:\n  - !!str read', 'access:\n  !custom read-only', 'write: !custom false',
+    'metadata: {writable: !!seq [], delegation: !!str forbidden}', 'READ-ONLY access: !custom read',
+    '---\nmetadata:\n  writable: &paths !custom\n    []\n---'
+  ]) assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  assert.equal((await fire('[ORCA-WF role=review access: !custom read]')).kind, 'deny')
+}))
+
+test('review brackets allow only directives and canonical markers', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  assert.equal((await fire('[ORCA-WF # role=review delegation=forbidden READ-ONLY]')).kind, 'deny')
+  for (const stray of ['/ auto', 'auto', 'write', 'writable', '(read-only)', 'ReadOnly', '"READ-ONLY"', '{note: example}', 'Task: inspect write']) {
+    const text = '[ORCA-WF role=review delegation=forbidden ' + stray + ' READ-ONLY]'
+    assert.equal((await fire(text)).kind, 'deny', text)
+  }
+  for (const text of [
+    '[ORCA-WF role=review delegation=forbidden READ-ONLY]',
+    '[triad-wf ORCA-WF role=review delegation=forbidden read-only]',
+    '[triad-wf role=review delegation=forbidden readonly note="a ] / auto" access=[read, ro] metadata={rev: 2}]',
+    reviewHeader + ' Task: / auto write writable', reviewHeader + '\nGoal: write !custom "\\q"',
+    reviewHeader + '\nCriteria: [ORCA-WF role=review / auto]'
+  ]) assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+}))
+
+test('explicit block and flow keys enforce review permissions including in nested sequences', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of [
+    'metadata: { ? access : write }', '---\n? access\n: write\n---', '---\n? writable\n: [src]\n---',
+    'metadata:\n  - ? writable\n    : [src]', 'metadata:\n  ? "access" # key\n  : write',
+    "metadata: [{ ? 'mode' : write }]", 'metadata: { ? delegation\n  : auto }',
+    '? readOnly : false', '? writable\n:\n  - src', 'metadata:\n  ? write : true'
+  ]) assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  for (const field of [
+    '? access\n: read-only', 'metadata: { ? writable : [], ? mode : ro }',
+    'metadata:\n  - ? delegation\n    : forbidden', 'metadata: {note: "? access : write"}',
+    'note: |\n  ? access\n  : write'
+  ]) {
+    const text = reviewHeader + '\n' + field
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+  }
+  assert.equal((await fire('---\n? role\n: review\n? access\n: write\n---\n[ORCA-WF]')).kind, 'deny')
+}))
+
+test('unresolved YAML and malformed collections fail closed only in review headers', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of [
+    '? access', '? [access]\n: read', 'metadata:\n  ?\n  : write', 'metadata: { ? access }',
+    'metadata: { ? [key] : read }', 'metadata: [ ? *key : value ]', 'metadata:\n  - ? *key\n    : value',
+    'metadata:\n  ? <<\n  : {mode: read}', 'metadata: { ? << : {mode: read} }',
+    'metadata: { rules: [*alias] }', 'metadata: { ? name : *alias }',
+    'metadata: {mode: read]', 'metadata: [read', 'metadata: {note: "unclosed}',
+    'metadata: {note: safe,, mode: read}', 'metadata: {note: safe access: write}',
+    'metadata: {note: [] access: write}', 'metadata: {note: safe}}', 'metadata: [safe]junk',
+    'metadata:\n  [mode: ro', 'metadata:\n  - [mode: ro', 'metadata:\n  : {access: write}'
+  ]) {
+    assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+    assert.equal((await fire('[ORCA-WF] role=dev\n' + field)).kind, 'continue', field)
+  }
+  assert.equal((await fire('[ORCA-WF] role=review\nCriteria: ? writable: [src]')).kind, 'continue')
+  for (const boundary of ['Criteria: ? writable: [src]', 'Goal: examples', 'Task: docs', '']) {
+    const text = '[ORCA-WF] role=review\n' + boundary + '\n? access\n: write\nmetadata: { ? << : *alias'
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(reviewHeader + '\n' + text)}, text)
+  }
+}))
+
+test('plain indented YAML scalars are evaluated by their permission key', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of [
+    'access:\n  write', 'mode:\n  writable', 'delegation:\n  auto', 'readOnly:\n  false',
+    'read_only:\n  false', 'readonly:\n  false', 'writable:\n  src', 'write:\n  true',
+    'access: # permission\n  # description\n  "write"', 'mode:\n  read\n  write',
+    'metadata:\n  - mode:\n      write', 'metadata:\n  access:\n    write',
+    'access:\n  read-only delegation=auto', 'mode:\n  read-only\n  delegation=auto'
+  ]) assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  const safe = '[ORCA-WF]\nrole: review\naccess:\n  read-only\ndelegation:\n  forbidden # strict\nreadOnly:\n  true\nwritable:\n  []\nwrite:\n  false'
+  assert.deepEqual(await fire(safe), {kind:'continue',event:prompt(safe)})
+}))
+
+test('inline permission scalars include indented continuations without crossing body boundaries', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of [
+    'delegation: forbidden\n  except research', 'access: read-only\n  or write', 'access: read-only\n  write',
+    'mode: read-only # strict\n  # note\n    except edits', 'readOnly: true\n  unless approved',
+    'read_only: yes\n  or no', 'readonly: 1\n  or 0', 'writable: none\n  except src', 'write: false\n  unless needed',
+    'metadata:\n  - delegation: forbidden\n      except research',
+    '---\nmetadata:\n  access: read\n    only\n    or write\n---', 'READ-ONLY delegation: forbidden\n  except research'
+  ]) assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  for (const body of ['Criteria: Verify writable paths', '  Goal: Verify --writable scope',
+    '\naccess: write', '# comment\n\n[ORCA-WF role=review delegation=auto]']) {
+    const text = reviewHeader + '\ndelegation: forbidden\n' + body
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+  }
+}))
+
+test('review permissions validate every block and flow sequence item and require scalar booleans and delegation', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const field of [
+    'access:\n  - read\n  - write', 'access: [read, write]', 'mode:\n  - writable',
+    'mode:\n- read-only\n- rw', '---\naccess:\n  - read\n\n  # next\n  - admin\n---', 'mode: [read, other]',
+    'access:\n  [read, edit]', 'access:\n  - read-only\n    or write', 'metadata: {mode: [read, execute]}',
+    'delegation:\n  - forbidden\n  - auto', 'delegation: [forbidden]', 'delegation:\n  -\n    auto',
+    'readOnly:\n  - true', 'read_only: [yes, false]', 'readonly: [1]', 'write:\n  - false\n  - true',
+    'write: [false, yes]', 'writable:\n  - none', 'metadata:\n  - access:\n      - read\n      - modify'
+  ]) assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  for (const field of [
+    'access:\n  - read\n  - "read-only"', 'mode: [read, read-only]', 'access:\n  [read-only]',
+    'access:\n- read\n\nmode: write', 'access:\n  - read\n\n  # next\n  - admin'
+  ]) {
+    const text = reviewHeader + '\n' + field
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+  }
+}))
+
+test('standalone YAML front matter opts into policy only through a top-level Triad role', () => fixture(async worker => {
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const role of ['review', 'dev', 'research', 'sub-research']) {
+    const text = '--- # workflow\ntitle: audit\nrole: ' + role + '\n---\nTask: inspect'
+    assert.equal((await fire(text)).kind, 'deny', text)
+  }
+  for (const text of [
+    '---\ntitle: ordinary doc\n---', '---\nrole: editor\naccess: write\n---',
+    '---\nexample:\n  role: review\n  writable: [src]\n---',
+    '---\nexample: |\n  role: review\n---\nCriteria: example\n[ORCA-WF]'
+  ]) assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+
+  await worker.command('triad.mode.team')
+  for (const text of [
+    '---\nrole: review\naccess: write\n---\nTask: inspect',
+    '---\nrole: review\nwritable: [src]\n---',
+    '--- # start\nmetadata:\n  writable: [src]\nrole: "review"\n... # end',
+    "---\nrole: 'review'\ndelegation: auto\n---",
+    '---\n{role: review, access: write}\n---'
+  ]) assert.equal((await fire(text)).kind, 'deny', text)
+  const safe = '---\nrole: review\n---\nCriteria: Verify writable paths'
+  assert.deepEqual(await fire(safe), {kind:'continue',event:prompt(reviewHeader + '\n' + safe)})
+  const complete = '---\nrole: review\naccess: read-only\ndelegation: forbidden\n---\nGoal: inspect\naccess: write'
+  assert.deepEqual(await fire(complete), {kind:'continue',event:prompt(complete)})
+}))
+
+test('YAML front matter scans through unrelated keys and metadata to the document delimiter', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const end of ['---','...']) {
+    for (const metadata of [
+      'display name: Audit', '"display name": Audit', "'display name': Audit", 'display-name: Audit',
+      'audit / team (v2): Audit', '审查 名称: Audit', 'arbitrary metadata line',
+      'Criteria: check\n\nGoal: inspect', 'role: review Criteria: inline prose',
+      'metadata: {display name: Audit}', 'review notes: |\n  access: write'
+    ]) {
+      const header = '---\nrole: review\n' + metadata + '\n'
+      for (const text of [
+        '[ORCA-WF]\n' + header + 'access: write\n' + end,
+        header + 'access: write\n' + end + '\n[ORCA-WF]',
+        reviewHeader + '\n' + header + 'access: write\n' + end
+      ]) assert.equal((await fire(text)).kind, 'deny', text)
+      const safe = reviewHeader + '\n' + header + 'access: read-only\n' + end + '\nCriteria: docs\naccess: write'
+      assert.deepEqual(await fire(safe), {kind:'continue',event:prompt(safe)}, safe)
+    }
+    for (const metadata of ['review rules: {access: write}', 'metadata:\n  review rules: {writable: [src]}',
+      'review rules:\n  - display name: Audit\n    access: write']) {
+      const text = '---\n' + metadata + '\nrole: review\n' + end + '\n[ORCA-WF]'
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+  }
+}))
+
+test('commented YAML delimiters and inline document starts preserve review permissions', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const header of [
+    '--- # comment\naccess: write\n---', '--- # comment\nwritable: [src]\n... # end',
+    '---   \n\naccess: write\n---   ', '--- {access: write}\n... # end',
+    '--- metadata:\n  review rules:\n    writable: [src]\n--- # end'
+  ]) assert.equal((await fire(reviewHeader + '\n' + header)).kind, 'deny', header)
+  assert.equal((await fire('--- # start\nrole: review\nmode: write\n... # end\n[ORCA-WF]')).kind, 'deny')
+  for (const end of ['--- # end', '... # end', '---   ', '...   ']) {
+    const text = reviewHeader + '\n--- # start\naccess: read\n' + end + '\nCriteria: example\naccess: write'
+    assert.deepEqual(await fire(text), {kind:'continue', event:prompt(text)}, end)
+  }
+}))
+
+test('unfenced review mappings accept the same nested keys as YAML front matter', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const header of [
+    'metadata:\n  review rules:\n    writable: [src]', '"review rules":\n  access: write',
+    'metadata:\n  label: safe\n  review rules:\n    writable: [src]',
+    'metadata:\n  review rules: {writable: [src]}', 'metadata:\n  "review rules":\n    access: write',
+    'review rules:\n  access: write', 'review-rules.v2:\n  delegation: auto'
+  ]) assert.equal((await fire(reviewHeader + '\n' + header)).kind, 'deny', header)
+  for (const boundary of ['Criteria:', 'Task:', 'Goal:', 'Scope:', 'Prompt:', 'Instructions:', 'Body:', '']) {
+    const text = reviewHeader + '\nmetadata:\n  review rules: {access: read}\n' + boundary +
+      '\nreview rules:\n  writable: [src]\n--- # example\naccess: write\n---'
+    assert.deepEqual(await fire(text), {kind:'continue', event:prompt(text)}, boundary)
+  }
+}))
+
+test('blank lines end headers and all lookahead except in explicit YAML front matter', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const gap of ['\n', '# comment\n', '\n  # comment\n\n# another\n  \n']) {
+    for (const [key, value] of [['access','write'], ['mode','writable'], ['delegation','auto'],
+      ['readOnly','false'], ['writable','src']]) {
+      const field = key + ':\n' + gap + '  ' + value
+      for (const header of ['---\n' + field + '\n---', ...(gap.startsWith('#') ? [field] : [])]) {
+        const text = reviewHeader + '\n' + header
+        assert.equal((await fire(text)).kind, 'deny', text)
+      }
+    }
+    for (const nested of ['  mode: write', '  - writable: [src]', '  access:\n' + gap + '    write']) {
+      const text = reviewHeader + '\n---\nmetadata:\n' + gap + nested + '\n---'
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+    const safe = reviewHeader + '\n---\ndelegation:\n' + gap + '  forbidden\nreadOnly:\n' + gap + '  true\n---'
+    assert.deepEqual(await fire(safe), {kind:'continue',event:prompt(safe)})
+  }
+  for (const field of ['mode: read-only\n\n  Do not write files', 'mode: read-only # strict\n\n  # note\n    except edits',
+    'delegation: forbidden\n  # note\n  \n  except research', 'metadata:\n\n  access: write',
+    'writable:\n\n  - src', 'writable:\n# comment\n\n# example\n[ORCA-WF role=review access=write]',
+    'access: read-only\r\n \t\r\n  write', 'mode: read-only\n\n  <<: *a',
+    '* Do not write files', '**Do not write files**']) {
+    const text = reviewHeader + '\n' + field
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)})
+  }
+}))
+
+test('block scalars keep interior blanks in front matter and leave body separators for the header parser', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const indicator of ['|', '>', '|-', '>+', '|2']) {
+    for (const content of ['  demo\n\n', '  demo\n  \n\n', '\n', '  demo\n\n  more\n\n']) {
+      const text = reviewHeader + '\nnote: ' + indicator + '\n' + content + '[ORCA-WF role=review access=write]'
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    }
+    for (const content of ['  \n  write', '  read\n\n  write', '  read\n  \n\n    write']) {
+      const text = reviewHeader + '\n---\naccess: ' + indicator + '\n' + content + '\n---\n\nbody'
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+  }
+  const dedent = reviewHeader + '\nnote: |\n    demo\n\n  example\naccess: write'
+  assert.deepEqual(await fire(dedent), {kind:'continue',event:prompt(dedent)})
+  for (const header of ['note: |\n  demo\naccess: write', '---\nnote: |\n  demo\n\naccess: write\n---']) {
+    assert.equal((await fire(reviewHeader + '\n' + header)).kind, 'deny', header)
+  }
+}))
+
+test('YAML properties preserve nested permission mappings and scalar ownership', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const prefix of ['&anchor', '!!map', '!policy', '&a !!map', '!!map &a']) {
+    for (const child of ['\n  writable: [src]', ' { writable: [src] }', ' # nested\n  mode: write']) {
+      const text = reviewHeader + '\nmeta: ' + prefix + child
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+  }
+  for (const field of ['meta: &list\n  - &a writable: [src]', 'meta: !!seq [{access: write}]',
+    'access: &a\n  write', 'meta: &a\n  nested: !!map\n    delegation: auto',
+    'meta:\n  &anchor { writable: [src] }']) {
+    assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  }
+  const safe = reviewHeader + '\nmeta: &a !!map {writable: [], delegation: forbidden}\nnote: &msg |\n  access: write'
+  assert.deepEqual(await fire(safe), {kind:'continue',event:prompt(safe)})
+}))
+
+test('separate header lines scan directives after READ-ONLY, brackets and other fields', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const line of [
+    'READ-ONLY delegation=auto', 'READ-ONLY writable=src', 'read-only access: write',
+    'READ-ONLY readOnly: false', 'READ-ONLY delegation=forbidden mode=write',
+    '[READ-ONLY delegation=required]', '[triad-wf READ-ONLY] access=write',
+    '[ READ-ONLY writable=src ]', '[role: review delegation=auto]', 'READ-ONLY [ORCA-WF role=review delegation=auto]',
+    'rev=2 READ-ONLY writable: [src]', 'mode: read-only delegation=auto',
+    'delegation: forbidden access=write', 'role: review readOnly=false', 'rev: 2 writable=src'
+  ]) assert.equal((await fire('[ORCA-WF]\nrole: review\n' + line)).kind, 'deny', line)
+  for (const line of ['READ-ONLY delegation=forbidden', 'read-only writable=[] delegation: forbidden']) {
+    const text = '[ORCA-WF]\nrole: review\n' + line + '\nGoal: example\nREAD-ONLY writable=src'
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)})
+  }
+  for (const line of ['READ-ONLY Criteria: writable=src', 'mode: read-only Goal: access=write',
+    'note: "READ-ONLY delegation=auto"', 'Task: READ-ONLY writable=src']) {
+    const text = reviewHeader + '\n' + line
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)})
+  }
+}))
+
+test('parenthesized read-only flags take precedence over free-form YAML keys', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const flag of ['(read-only)', '(READ-ONLY)']) {
+    const prefix = '[ORCA-WF]\nrole: review\n' + flag + ' '
+    for (const field of ['access: write', '"writable": [src]', 'readOnly: false', 'delegation: auto',
+      'delegation: forbidden-extra', 'metadata:\n  mode: write']) {
+      assert.equal((await fire(prefix + field)).kind, 'deny', prefix + field)
+    }
+    for (const field of ['delegation: forbidden', 'delegation=forbidden', 'writable: [] delegation: forbidden']) {
+      const text = prefix + field
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    }
+    for (const heading of ['Task:', 'Goal:', 'Criteria:']) {
+      const text = reviewHeader + '\n' + flag + ' ' + heading + ' example\n[ORCA-WF access=write]'
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    }
+  }
+}))
+
+test('review checks every permission in YAML flow maps and sequences', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const line of [
+    'metadata: {writable: [src]}', 'metadata: { "writable": ["src"] }',
+    'review: { access: write }', 'metadata: { delegation: auto }', 'metadata: { readOnly: false }',
+    'outer: { inner: { writable: [src] } }', "metadata: { 'a': { 'mode': 'write' } }",
+    'metadata: {labels: [one, two], delegation: "forbidden-extra"}',
+    'metadata: {notes: "safe, }", rules: [{access: read-only}, {writable: [src, tests]}]}',
+    'metadata: [{a: {readOnly: "false"}}]', 'metadata: {\n  nested: [\n    {write: true}\n  ]\n}',
+    'metadata:\n  constraints: {mode: read-only, delegation: required}',
+    'metadata:\n  {access: write}', 'metadata:\n  - {writable: [src]}',
+    '{"metadata":{"writable":["src"]}}'
+  ]) assert.equal((await fire(reviewHeader + '\n' + line)).kind,'deny',line)
+  for (const text of [
+    '---\nmetadata: {role: review, nested: {access: write}}\n---\n[ORCA-WF]',
+    '[triad-wf role=review metadata={a: {writable: [src]}}] Criteria: safe',
+    '[ORCA-WF] metadata: {role: review, delegation: auto}'
+  ]) assert.equal((await fire(text)).kind,'deny',text)
+  for (const line of [
+    'metadata: {writable: [], readOnly: true, delegation: forbidden}',
+    'metadata: {note: "access: write, writable: [src]", tags: ["delegation: auto", safe]}',
+    "metadata: {note: 'don''t parse }, write: true', nested: [{mode: read-only}]}",
+    'Criteria: example\nmetadata: {writable: [src]}'
+  ]) {
+    const text = reviewHeader + '\n' + line
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)},line)
+  }
+}))
+
+test('review guards evaluate sequence mappings, siblings and nested lists', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const item of [
+    'writable: [src]', '{ writable: [src] }', 'access: write', '"readOnly": false', 'delegation: auto',
+    'name: review\n    mode: writable', 'note: |\n      example\n    access: write',
+    'policy:\n      - writable: [src]', 'access: |-\n      write', 'writable:\n      - src'
+  ]) {
+    const text = reviewHeader + '\nmetadata:\n  - name: safe\n  - ' + item
+    assert.equal((await fire(text)).kind, 'deny', item)
+  }
+  for (const text of [
+    reviewHeader + '\n- writable: [src]', reviewHeader + '\nmetadata:\n- delegation: auto',
+    '---\nmetadata:\n  - role: review\n  - mode: rw\n---\n[ORCA-WF]',
+    '[triad-wf]\nmetadata:\n  - role: review\n    access: write'
+  ]) assert.equal((await fire(text)).kind, 'deny', text)
+  const safe = reviewHeader + '\nmetadata:\n  - access: read-only\n    writable: []\n  - note: |\n      write: true'
+  assert.deepEqual(await fire(safe), {kind:'continue',event:prompt(safe)})
+}))
+
+test('indented block indicators preserve the role and literal permission values', () => fixture(async worker => {
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  const roles = ['>-','|','>','|-','|+','>+','|2-','>+2 # folded'].map(indicator =>
+    '---\nrole:\n  ' + indicator + '\n    review\naccess: write\n...')
+  for (const text of roles) assert.equal((await fire(text)).kind, 'deny', text)
+  await worker.command('triad.mode.team')
+  for (const text of roles) assert.equal((await fire(text)).kind, 'deny', text)
+  for (const [key,value] of [
+    ['access','write'],['writable','none'],['mode','write'],['permissions','write'],
+    ['delegation','auto'],['readOnly','false'],['writable','[]']
+  ]) {
+    const text = reviewHeader + '\n' + key + ':\n  |-\n    ' + value
+    assert.equal((await fire(text)).kind, 'deny', text)
+  }
+  const safe = '---\nrole:\n\n  # role\n  >- # folded\n    review\naccess:\n  |2-\n    read-only' +
+    '\ndelegation:\n  >+2\n    forbidden\nnote:\n  |\n    writable: [src]\n...'
+  assert.deepEqual(await fire(safe), {kind:'continue',event:prompt(safe)})
+}))
+
+test('block scalars belong to their permission key and cannot hide write access', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const indicator of ['|','>','|-','>-','|+','>+']) {
+    for (const [key,value] of [
+      ['access','write'],['mode','writable'],['delegation','auto'],['readOnly','false'],
+      ['read_only','false'],['readonly','false'],['writable','src'],['write','true']
+    ]) {
+      const text = reviewHeader + '\n' + key + ': ' + indicator + '\n  ' + value
+      assert.equal((await fire(text)).kind,'deny',text)
+    }
+    const safe = reviewHeader + '\naccess: ' + indicator + '\n  read-only\ndelegation: ' + indicator +
+      '\n  forbidden\nwritable: []'
+    assert.deepEqual(await fire(safe),{kind:'continue',event:prompt(safe)},safe)
+  }
+  for (const key of ['access','mode']) {
+    for (const value of ['writable','read-write','readwrite','rw','read_write','write','edit','modify']) {
+      const text = reviewHeader + '\n' + key + ': ' + value
+      assert.equal((await fire(text)).kind,'deny',text)
+    }
+  }
+  for (const text of [
+    reviewHeader + '\nmetadata:\n  access: >- # folded\n    read\n    write',
+    reviewHeader + ' access: |\n  write',
+    reviewHeader + '\nmetadata:\n  note: |\n    writable: [src]\n  mode: >+\n    edit'
+  ]) assert.equal((await fire(text)).kind,'deny',text)
+}))
+
+test('nested heading keys keep sibling review permissions in the header', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const heading of ['scope', 'task', 'goal', 'criteria', 'Prompt', 'Instructions', 'Body']) {
+    for (const permission of ['access: write', 'writable: [src]', 'delegation: auto']) {
+      const text = reviewHeader + '\nmetadata:\n  ' + heading + ': repo\n  ' + permission + '\nTask: inspect'
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+  }
+  for (const fields of [
+    'label: audit\n  Scope: repo', 'rules:\n    access: read\n  Goal: inspect',
+    'label: audit\n# note\n  Criteria: check', 'scope: repo note: audit'
+  ]) {
+    const text = reviewHeader + '\nmetadata:\n  ' + fields + '\n  access: write\nTask: inspect'
+    assert.equal((await fire(text)).kind, 'deny', text)
+  }
+}))
+
+test('indentless YAML sequences keep heading keys inside review metadata until the list ends', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  const prefix = reviewHeader + '\nmetadata:\n'
+  for (const items of [
+    '- Scope: repo\n  access: write',
+    '- name: audit\n  Goal: inspect\n  writable: [src]',
+    '- name: first\n# next item\n- Criteria: inspect\n- delegation: auto',
+    '-\n  Task: inspect\n  readOnly: false'
+  ]) assert.equal((await fire(prefix + items)).kind, 'deny', items)
+  const safe = prefix + '- Scope: repo\n  access: read\n- name: audit\nCriteria: examples\naccess: write'
+  assert.deepEqual(await fire(safe), {kind:'continue',event:prompt(safe)})
+}))
+
+test('body headings end the header only outside nested mappings and front matter', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const heading of ['Criteria','Task','Goal','Scope','Prompt','Instructions','Body']) {
+    const body = '  ' + heading + ':\n    writable: [src]\n  Verify writable: [src] example\n[triad-wf write=true]'
+    assert.equal((await fire(reviewHeader + '\nmetadata:\n' + body)).kind, 'deny', heading)
+    for (const preceding of ['', 'access: read-only\n']) {
+      const text = reviewHeader + '\n' + preceding + body
+      assert.deepEqual(await fire(text),{kind:'continue',event:prompt(text)},text)
+    }
+  }
+  for (const body of [
+    '  Criteria:\n  Verify writable: [src] example', 'Scope: Review src/\nCriteria: Verify --writable scope',
+    'metadata:\n  scope: repo\n  access: read\nTask: inspect\naccess: write',
+    'metadata:\n  scope: repo\nlabel: audit\n  Criteria: example\naccess: write'
+  ]) {
+    const text = reviewHeader + '\n' + body
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+  }
+  const front = '---\nmetadata:\n  Criteria: check\n  access: write\n  role: review\n---\n[ORCA-WF]'
+  assert.equal((await fire(front)).kind,'deny')
+}))
+
+test('multiword inline metadata keeps adjacent review permissions in the header', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const header of [
+    '[ORCA-WF] role=review title: Audit PR',
+    '[triad-wf role=review] title: Audit the latest PR',
+    '[ORCA-WF] role: review description=Inspect the changes',
+    '[ORCA-WF]\nrole=review title: Audit PR'
+  ]) {
+    for (const field of ['access: write', 'writable: [src]', 'delegation=auto']) {
+      assert.equal((await fire(header + '\n' + field)).kind, 'deny', header + '\n' + field)
+      assert.equal((await fire(header + ' # comment\n' + field)).kind, 'deny', field)
+    }
+    for (const boundary of ['\nTask: examples', ' Criteria: examples', '\n']) {
+      const text = header + boundary + '\naccess: write'
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(reviewHeader + '\n' + text)}, text)
+    }
+  }
+}))
+
+test('multiword metadata on separate lines stops at the first inline directive or body heading', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const label of ['title: Audit PR', 'description: Check the latest changes', 'task: Review the patch',
+    'display name: Audit changes', 'title: Audit "Goal: example" carefully', 'title: Audit [PR] changes']) {
+    const prefix = reviewHeader + '\n' + label + ' '
+    for (const field of ['access: write', '"writable": [src]', 'delegation=auto', 'read only: false',
+      'metadata: {mode: write}', '[ORCA-WF access=write]', '--writable src']) {
+      const text = prefix + field + ' Criteria: check'
+      assert.equal((await fire(text)).kind, 'deny', text)
+    }
+    for (const heading of ['Task:', 'Goal:', 'Criteria:', 'Scope:', 'Prompt:', 'Instructions:', 'Body:']) {
+      const text = prefix + heading + ' access: write\n[ORCA-WF delegation=auto]'
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    }
+  }
+  for (const suffix of ['"access: write"', "'delegation=auto'", '# writable: [src]']) {
+    const text = reviewHeader + '\ntitle: Audit PR ' + suffix
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    assert.equal((await fire(text + '\naccess: write')).kind, 'deny', text)
+  }
+  const role = '[ORCA-WF]\ntitle: Audit this patch role=review'
+  assert.deepEqual(await fire(role), {kind:'continue',event:prompt(reviewHeader + '\n' + role)})
+  assert.equal((await fire(role + '\naccess: write')).kind, 'deny')
+  assert.equal((await fire(reviewHeader + '\naccess: read-only [write]')).kind, 'deny')
+}))
+
+test('YAML comments start outside quoted review values', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const title of ['"Audit PR #42"', '"Audit \\"PR\\" #42" # comment', "'Audit team''s PR #42' # comment"]) {
+    const header = '---\nrole: review\ntitle: ' + title + '\naccess: read-only\ndelegation: forbidden\n'
+    const text = header + '---\nTask: inspect'
+    assert.deepEqual(await fire(text), {kind:'continue',event:prompt(text)}, text)
+    assert.equal((await fire(header + 'writable: [src]\n---')).kind, 'deny', title)
+  }
+  for (const field of ['access: "read # write"', 'delegation: "forbidden # auto"', 'writable: " #42"']) {
+    assert.equal((await fire(reviewHeader + '\n' + field)).kind, 'deny', field)
+  }
+}))
+
+test('inline body boundaries end permission scanning for the rest of the prompt', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const prefix of ['[triad-wf role=review]', '[ORCA-WF role=review]', '[triad-wf] role=review', '[ORCA-WF] role: review']) {
+    for (const body of [
+      'Criteria: Verify --writable scope', 'Task: Do not write files', 'Goal: Check writable paths',
+      'Scope: writable=src', 'Prompt: write=true', 'Instructions: delegation=auto', 'Body: access: write',
+      'check Criteria: delegation=auto', 'inspect Goal: write=true', 'Verify --writable scope'
+    ]) {
+      const text = prefix + ' ' + body + '\nmetadata: {writable: [src]}'
+      assert.deepEqual(await fire(text), {kind:'continue',event:prompt(reviewHeader + '\n' + text)},text)
+    }
+  }
+  for (const text of [
+    '[triad-wf role=review writable=src] Criteria: Verify --writable scope',
+    '[triad-wf role=review] writable: src\nCriteria: example',
+    '[ORCA-WF role=review] access: write Goal: test',
+    '[triad-wf] role=review delegation=required inspect this',
+    '[triad-wf role=review note="Criteria: example" writable=[src]] Body: example'
+  ]) assert.equal((await fire(text)).kind,'deny',text)
+}))
+
+test('opening marker lines enforce directives after words up to the first body heading', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  for (const text of [
+    '[triad-wf role=review] readonly access: write', '[triad-wf role=review readonly] access: write',
+    '[triad-wf role=review] delegation=auto check', '[triad-wf role=review] write=true inspect',
+    '[triad-wf role=review] check task=x inspect delegation=auto Criteria: verify',
+    '[ORCA-WF] role=review inspect "writable": [src]', '[ORCA-WF] role: review check write=true',
+    '[ORCA-WF role=review] check note="Goal: example" then access: write',
+    '[ORCA-WF role=review] check access: read-only or write',
+    '[ORCA-WF role=review] mode: readonly later inspect delegation=auto',
+    reviewHeader + '\nreadonly access: write'
+  ]) assert.equal((await fire(text)).kind, 'deny', text)
+  for (const text of ['[triad-wf role=review] Criteria: Verify --writable scope',
+    '[triad-wf role=review] check: Goal: ignore write=true',
+    '[ORCA-WF role=review] check metadata=ok Scope: access: write\nwrite=true']) {
+    assert.deepEqual(await fire(text),{kind:'continue',event:prompt(reviewHeader + '\n' + text)},text)
+  }
+}))
+
+test('mode and sandbox distinguish exact read access from prose and unsafe permissions', () => fixture(async worker => {
+  await worker.command('triad.mode.team')
+  const fire = (text: string) => worker.hooks.fire('agent.prompt.before', prompt(text))
+  const prefix = '[triad-wf role=review delegation=forbidden]'
+  for (const key of ['mode','sandbox']) {
+    for (const value of ['read-only','readonly','read_only','ro','read']) {
+      const text = prefix + '\n' + key + ': ' + value
+      assert.deepEqual(await fire(text),{kind:'continue',event:prompt(text)},text)
+    }
+    for (const value of ['readonly later', '"read-only" extra', 'read-only for this review']) {
+      for (const separator of ['\n',' ']) {
+        const text = prefix + separator + key + ': ' + value
+        assert.deepEqual(await fire(text),{kind:'continue',event:prompt(reviewHeader + '\n' + text)},text)
+      }
+    }
+    for (const value of ['write','writable','rw','read-write','readwrite','read_write','edit','modify',
+      'workspace-write','danger-full-access','full-access','unrestricted','full','off','disabled','none','false','*alias','!tag']) {
+      for (const form of [value,'[read, ' + value + ']','read-only later ' + value]) {
+        const text = prefix + '\n' + key + ': ' + form
+        assert.equal((await fire(text)).kind,'deny',text)
+      }
+    }
+  }
+  for (const key of ['access','permission','permissions','grant','grants','delegation','writable','readOnly','write']) {
+    const text = prefix + '\n' + key + ': read-only later'
+    assert.equal((await fire(text)).kind,'deny',text)
+  }
 }))
 
 test('review guard covers inline, prefix and YAML metadata after other keys', () => fixture(async worker => {
@@ -1147,6 +2124,49 @@ function syncReport(changes: SyncOrcaExpectedChange[], apply = false): SyncOrcaP
     bots: changes.map(change => ({ ...change, status: apply ? 'synced' : 'drift', applied: apply }))
   }
 }
+
+for (const error of ['Antigravity lost track of its models', "couldn't start"]) {
+  test('partial model loss retries only the missing row with the original deadline for ' + error, async () => {
+    const calls: ActionRequest[] = []
+    const deadlines: (number | undefined)[] = []
+    await fixture(async worker => {
+      const state = await worker.request('triad.models.probe', {})
+      assert.equal(state.agentModels.agents.codex?.models[0].id,'healthy')
+      assert.equal(state.agentModels.agents.antigravity?.models[0].id,'recovered')
+      assert.deepEqual(calls, [{action:'probe-models',workspace:'project'},
+        {action:'probe-models',workspace:'project',agent:'antigravity'}])
+      assert.ok(deadlines[0] && deadlines[0] === deadlines[1])
+    }, {}, undefined, simulate, async (request,deadline) => {
+      calls.push(request)
+      deadlines.push(deadline)
+      return {agents: {
+        codex:{agent:'codex',models:[{id:calls.length === 1 ? 'healthy' : 'ignore'}]},
+        antigravity:calls.length === 1 ? {agent:'antigravity',error} :
+          {agent:'antigravity',models:[{id:'recovered'}]}
+      }}
+    })
+  })
+}
+
+test('failed preview invalidates stale drift, retried preview and single-shot apply stay separate', async () => {
+  let previews = 0, writes = 0
+  await fixture(async worker => {
+    const preview = () => worker.request('triad.action.run',syncPreview)
+    await preview()
+    await assert.rejects(preview(),/ECONNRESET/)
+    assert.equal(previews,3)
+    assert.equal((await worker.request('triad.state.get')).syncOrca,null)
+    await assert.rejects(worker.request('triad.action.run',syncApply),/EPIPE/)
+    assert.equal(writes,1)
+  }, {}, undefined, async request => {
+    if (request.action === 'sync-orca' && request.apply) {
+      writes++
+      throw new Error('EPIPE')
+    }
+    if ([2,3].includes(++previews)) throw new Error('ECONNRESET')
+    return syncReport([leadChange])
+  })
+})
 
 test('global leader save erases preview and stale confirmation publishes new drift without writes', async () => {
   const calls: ActionRequest[] = []

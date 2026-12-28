@@ -294,7 +294,7 @@ for (const verdict of ['fail','blocked']) test('advance persists bounded ' + ver
   f.dev()
   f.write()
   const r = f.step()
-  assert.match(r.criteria,/Review dev\nStage 1 \(Spec & Scope\).*\nWritable: .*src.*\nChanged: .*src.*\nStage 2 \(Quality & Regressions\)/)
+  assert.match(r.criteria,/Review dev\nStage 1 \(Spec & Scope\).*\nScope to audit .*src.*\nChanged: .*src.*\nStage 2 \(Quality & Regressions\)/)
   const many = Array(25).fill('v'.repeat(500))
   const file = join(f.root,'review')
   writeFileSync(file,fence(verdict,{summary:'s'.repeat(3000),checks:many,violations:many}))

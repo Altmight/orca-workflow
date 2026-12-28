@@ -4,6 +4,9 @@ Orca Workflow assigns planning, development, review and research to Antigravity
 (AGY), Codex and DeepSeek Harness (DSH). Use Node 26,
 Git for worktree isolation, and an Orca installation with the plugin CLI.
 The repository uses Node built-ins and needs no package installation.
+The installed plugin runs its bundled JavaScript CLI on Node 22, 24 or 26
+without a checkout. After source changes run `npm run build:plugin-cli`.
+`npm test` checks the generated files before running the suite.
 
 ## Architecture
 
@@ -25,8 +28,8 @@ prompt rules still require appropriate host permissions and sandboxing.
 Open **Triad Collaboration** in the right sidebar. The single view starts with
 **分工与状态**, showing the effective preset, four role assignments, models,
 effort, live Orca agents and workflow counts for the focused workspace.
-Gate and freeze notices are read-only. The Leader handles rework, human
-approval and recovery in the main chat or CLI.
+Gate and freeze notices are read-only. The Leader handles rework decisions
+and recovery in the main chat or CLI.
 
 Use **角色分工与模型** to edit the workspace override or global default.
 Drafts survive live refreshes. Expand **多工作区与 Bot 覆盖** to compare
@@ -156,13 +159,17 @@ auto, required or forbidden. Reviews use the configured reviewer (Codex by
 default in Team, or AGY, Codex or DSH in Custom). Each review starts a fresh,
 independent worker with `READ-ONLY` and `delegation=forbidden`.
 Default review criteria cover spec and scope first, then quality and regressions.
+The prompt hook checks permissions in the opening header. Scope and criteria
+in the body can describe writes without granting them. Only selected read-only
+host commands retry transient errors, at most twice within the original timeout.
 Explicit criteria override these defaults.
 Use `orca-wf accept parser` only on a passing, unchanged snapshot.
 After a failed review use `orca-wf rework parser --feedback "…"` and review
 again. Add `--escalate` to rework or to `finish` / `advance` with `--auto-rework`
 to raise effort up to high. Explicit `--effort` wins. When effort is set
 without a model, dispatch and fresh rework look up the agent's default model.
-By default, a third rework request opens a human gate. Once the person approves, the Leader runs
+At the default 2/2 limit, the Leader either escalates scope, risk or diminishing
+returns to the owner or authorizes a new revision with
 `orca-wf authorize-rework` in the coordinating session. The command
 attempts Orca `gate-resolve` and reports any sync
 failure while keeping the local approval.
@@ -175,6 +182,9 @@ the lease. Once work is settled, run
 On resume verify HEAD, worktree status, worker exit and scope again.
 
 ## Doctor
+
+Doctor compares installed lead and triad skill templates by SHA-256. Review
+drift warnings before merging customizations. Even `--fix` leaves them intact.
 
 ```sh
 node scripts/doctor.mjs --json

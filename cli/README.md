@@ -22,7 +22,7 @@ orca-wf status --full --json
 
 Wait for the developer before dispatching review. Before rework,
 settle every linked review or use `orca-wf stop <review-id>` to confirm its
-exit. By default a third rework request opens a human gate. Duo uses dsh and forbids
+exit. By default a third rework request opens a Leader decision gate. Duo uses dsh and forbids
 nested delegation.
 
 A non-Git developer holds a path lease in state.json until acceptance or a
@@ -70,10 +70,11 @@ Assigning a reviewer enables team mode. Team and Duo defaults stay unchanged.
 and review for `advance`. An unassigned role blocks that dispatch.
 Team dev inherits research delegation unless a recipe or `--delegation` overrides it.
 
-The sidebar has two tabs. **总览** includes **同步任务状态** for research tasks.
-**协作** probes Orca automatically for all four role cards. To inspect the catalog,
+The sidebar uses the standalone `plugin/bundled/cli/bin/orca-wf.mjs` to
+probe Orca automatically for all four role cards. To inspect the catalog,
 run `orca-wf models --json`. Add `--agent antigravity|codex|dsh` or `--workspace path`
-to narrow the probe. A failed workspace lookup retries without the worktree.
+to narrow the probe. Only an explicitly unsupported scope flag allows global
+fallback. Transient row failures get one targeted retry, preserving healthy rows.
 Dispatch resolves model and effort independently from `--model` and `--effort`,
 then the selected dev recipe, `roleModels[role]` in the effective profile, then legacy Settings (including
 DuoDev). Sub-research uses the research selection. DSH preflight reads the provider
@@ -160,7 +161,8 @@ remain subject to the original writable scope. An ambiguous send or
 launch freezes the task. Reconcile it with Orca before unfreezing.
 
 `dispatch dev --max-rework n` sets a nonnegative per-revision limit.
-After human approval, use either the local gate ID in the unlock command
+The Leader can authorize another revision or escalate product risk, scope or
+diminishing returns to the owner. Use either the local gate ID in the unlock command
 or the native gate ID. **总览** shows both. When a native gate exists,
 `authorize-rework` calls Orca `gate-resolve` with the trimmed reason.
 Check `orcaGateResolved` and `orcaGateError` in JSON or the audit log.
@@ -222,7 +224,7 @@ and baseline checks still apply.
 - A failure leaves the dev task active. Use `--auto-rework` on the initial
   finish to send feedback and invalidate the review, or follow a recorded
   failure with `orca-wf rework <dev-task> --feedback <text>`. Review again
-  after changes. The rework limit opens a human gate.
+  after changes. The rework limit opens a Leader decision gate.
 - A blocked review leaves the dev task active even with `--auto-rework`.
   Resolve the blocker and request a fresh review.
 
@@ -288,6 +290,12 @@ CLI also rechecks the workspace digest inside the final transaction.
 `worker-show`, `worker-read`, `gate-resolve` and `worktree` calls time out after 10 seconds. All other
 Orca calls, including worker startup, default to 60 seconds. Set
 `ORCA_CLI_TIMEOUT_MS` to a positive integer in milliseconds to override both.
+Transient host errors retry at most twice (150 and 300 ms plus jitter) within
+that budget and any remaining wait deadline. Eligible reads are agent models
+and installed, bot and repo lists, worktree current, worker show/read/list
+and gate list. Mutations always run once. The review hook checks only the
+opening permissions header. Developer scope belongs in the review body.
+Doctor reports drift against the lead and workflow skill templates without writing them.
 
 Dispatch checks the selected agent. AGY requires `antigravity` in `orca agent installed --json`.
 Codex checks local binaries on Windows. DSH checks its ACP route and credential keys. Run `node scripts/doctor.mjs --json` to diagnose

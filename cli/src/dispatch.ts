@@ -169,6 +169,7 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
   const model = launchModel(agent,selected,effort,hostCall,cwd)
   preflight(agent,call,model,hostCall)
   let criteria = dev ? o.criteria ?? recipe?.criteria : undefined
+  let reviewScope = ''
   let snapshot, changedPaths: string[] = []
   if (review) {
     const current = transaction(s => activeDev(s,parent!.id,parent))
@@ -176,15 +177,18 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
     parent = verified.dev
     snapshot = verified.baseline
     changedPaths = verified.changedPaths
-    criteria = o.criteria ?? parent.criteria ?? parent.reviewCriteria ?? [
+    criteria = o.criteria ?? parent.criteria ?? parent.reviewCriteria
+    const scope = 'Scope to audit (dev only): ' + JSON.stringify(parent.writable)
+    if (criteria) reviewScope = '\n' + scope
+    criteria ??= [
       'Review ' + parent.id,
       'Stage 1 (Spec & Scope): verify goal requirements, writable scope boundaries, and zero unintended edits.',
-      'Writable: ' + JSON.stringify(parent.writable), 'Changed: ' + JSON.stringify(changedPaths.slice(0,50)),
+      scope, 'Changed: ' + JSON.stringify(changedPaths.slice(0,50)),
       'Stage 2 (Quality & Regressions): verify edge cases, tests, verification results, and residual risk.',
       parent.verifyCmd && 'Verify: ' + parent.verifyCmd
     ].filter(Boolean).join('\n')
   } else if (dev && !root) snapshot = baseline(cwd)
-  const prompt = review ? goal + '. Goal: ' + parent!.goal + '\nCriteria: ' + criteria : goal
+  const prompt = review ? goal + '. Goal: ' + parent!.goal + reviewScope + '\nCriteria: ' + criteria : goal
   const spec = [header, 'Task: ' + id, prompt, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',
     review ? reviewContract : 'Return a compact brief: outcome, evidence (file:line), checks, blockers. Omit raw logs.'].join('\n')
   const args = ['worker-start','--agent',agent,'--worktree',selector,'--spec',spec,'--task-title',id]

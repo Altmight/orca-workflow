@@ -8,7 +8,8 @@ import {
 } from './collaboration.ts'
 import { watch } from 'node:fs'
 import { buildWorkbenchData, summarizeAgents, driftChanges, validateActionRequest, type WorkspaceList } from './workbench.ts'
-import { readAgentModels, simulatedModels } from './models.ts'
+import { readAgentModels, repairModelRows, simulatedModels } from './models.ts'
+import { transient } from './transient.ts'
 import { runCli, simulate, type Runner } from './actions.ts'
 import type { ActionRequest, PanelStateSnapshot, Scope, AgentModelsState, SyncOrcaPreview } from './protocol'
 
@@ -102,7 +103,23 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   const readDiskState = createStateReader()
   const execute: Runner = async request => {
     if (startupWarning) throw new Error(startupWarning)
-    return memory ? simulate(request) : runner(request)
+    if (memory) return simulate(request)
+    if (request.action === 'sync-orca' && request.apply) return runner(request)
+    const deadline = Date.now() + 30000
+    const retry = async (next: ActionRequest) => {
+      await new Promise(resolve => setTimeout(resolve, 150))
+      return runner(next, deadline)
+    }
+    let result
+    try {
+      result = await runner(request, deadline)
+      if (typeof result.error === 'string') throw new Error(result.error)
+    } catch (error) {
+      if (!transient(error)) throw error
+      return retry(request)
+    }
+    return request.action === 'probe-models'
+      ? repairModelRows(result, agent => retry({ ...request, agent })) : result
   }
   let mirrorWarning = ''
   let workspaceList: WorkspaceList = []
@@ -573,12 +590,19 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   }
 
   async function syncBots(request: Extract<ActionRequest, { action: 'sync-orca' }>) {
+    let fresh
+    try {
+      fresh = await readSyncReport(request.apply ? { action: 'sync-orca', bot: request.bot, apply: false } : request)
+    } catch (error) {
+      syncOrca = null
+      await refresh()
+      throw error
+    }
     if (!request.apply) {
-      syncOrca = await readSyncReport(request)
+      syncOrca = fresh
       return syncOrca
     }
     const expected = request.expectedChanges
-    const fresh = await readSyncReport({ action: 'sync-orca', bot: request.bot, apply: false })
     // Validation constructs both lists in canonical bot and field order.
     if (JSON.stringify(driftChanges(fresh)) !== JSON.stringify(expected)) {
       syncOrca = fresh
@@ -671,29 +695,42 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     return body
   })
 
-  orca.hooks.on('agent.launch.before', (event, next) => {
-    const id = event.workspaceId ?? active.id
-    const config = loadConfig()
+  // Some host versions provide workspace fields only on launch. A reused
+  // terminal must take its identity from the latest explicit event.
+  function terminalTarget(config: Config, event: {
+    terminalId?: string; workspaceId?: string | null; workspacePath?: string | null
+    env?: Record<string, string>
+  }): Target {
+    const known = terminals.get(event.terminalId ?? '')
+    const explicit = event.workspaceId || event.workspacePath || event.env?.TRIAD_WF_WORKSPACE || event.env?.ORCA_WF_WORKSPACE
+    const id = explicit || known?.id || active.id
     const target = {
       id,
-      bot: botName(event.env.ORCA_BOT_NAME) ?? botName(id) ?? botName(config.workspacePaths[id]) ??
-        (id === active.id ? active.bot : undefined)
+      bot: botName(event.env?.ORCA_BOT_NAME) ?? botName(id) ?? botName(config.workspacePaths[id]) ??
+        (id === known?.id ? known.bot : undefined) ?? (id === active.id ? active.bot : undefined)
     }
+    if (event.terminalId && (explicit || event.env)) terminals.set(event.terminalId, target)
+    return target
+  }
+
+  orca.hooks.on('agent.launch.before', (event, next) => {
+    const config = loadConfig()
+    const target = terminalTarget(config, event)
     const { mode, profile } = resolve(config, target)
     if (mode === 'duo' && event.agent === 'codex' && taggedLaunch(event.command, event.env)) {
       return { deny: 'DUO orchestration requires a dsh worker. Switch to TEAM for Codex.' }
     }
-    if (event.terminalId) terminals.set(event.terminalId, target)
     // Orca reserves ORCA_* in hook env. Pass a portable alias and the opaque
     // workspace identity, avoiding injection of local paths into WSL/SSH.
     return next({ ...event, env: {
-      ...event.env, TRIAD_WF_MODE: mode, TRIAD_WF_WORKSPACE: id,
+      ...event.env, TRIAD_WF_MODE: mode, TRIAD_WF_WORKSPACE: target.id,
       TRIAD_WF_LEADER: profile.roles.leader, TRIAD_WF_COLLABORATORS: profile.collaborators.join(',')
     } })
   })
   orca.hooks.on('agent.prompt.before', (event, next) => {
     if (event.inputKind !== 'orchestration') return
-    const resolved = resolve(loadConfig(), terminals.get(event.terminalId) ?? active)
+    const config = loadConfig()
+    const resolved = resolve(config, terminalTarget(config, event))
     const decision = promptPolicy(resolved.mode, event.prompt)
     if (decision?.deny) return { deny: decision.deny }
     const addendum = formatPromptPolicyAddendum(resolved)

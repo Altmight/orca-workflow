@@ -1,0 +1,116 @@
+import { collaborators } from '../../plugin/src/collaboration.mjs'
+
+export const help = [
+  'orca-wf <command> [--json]',
+  '  models [--agent antigravity|codex|dsh] [--workspace path] [--json]',
+  '  recipes [--cwd path] [--json]',
+  '  mode [show|set team|duo|off] [--workspace path|id] [--bot lead|scholar]',
+  '  dispatch research --cwd abs --task id --goal text [--item n] [--worktree selector]',
+  '  dispatch dev --cwd abs --task id --goal text [--recipe name] [--writable paths...] [--delegation auto|required|forbidden]',
+  '    [--max-rework n] [--criteria text]',
+  '    [--isolate] [--high-risk] [--from-bot] [--item n] [--worktree selector] [--name name]',
+  '  dispatch sub-research --parent-task id --goal text [--cwd abs]',
+  '  dispatch review --dev-task id [--criteria text]',
+  '  Replace --goal text with --goal-file <path> (UTF-8). Dev accepts [--verify-cmd <cmd>].',
+  '  All dispatches accept [--model id] [--effort level] [--deps ref[,ref] ...] (repeatable).',
+  '  New child worktrees accept [--repo selector] (defaults to the registered Git root).',
+  '  review-result --dev-task id --review-task id --verdict pass|fail|blocked --summary text',
+  '  finish id [--review-task id] [--auto-rework] [--note text] [--report-file path]',
+  '  advance id [--wait] [--timeout seconds] [--allow-empty] [--criteria text] [--auto-rework] [--report-file path] [--note text]',
+  '  accept id [--note text] | rework id (--feedback text | --feedback-file path) [--criteria text]',
+  '  Rework, finish and advance accept [--fresh] [--escalate] [--model id] [--effort level].',
+  '  authorize-rework id --gate id --reason text',
+  '  stop id [--reason text] | unfreeze id --reason text',
+  '  status [--full] [--workspace path] [--active] [--limit n]',
+  '  prune [--older-than 7d|24h|30m] [--all] [--dry-run] [--keep-audit n]',
+  '  sync [--workspace path]',
+  '  sync-orca [--bot lead|scholar] [--apply] [--json] (read-only unless --apply)',
+  '    With --apply --bot, guard a preview with --expected-current id --expected-desired id.',
+  '  checkpoint --cwd abs --summary text [--next text]',
+  '',
+  'advance waits for one stage only (--timeout defaults to 1800 seconds).',
+  'Rework reuses the session unless forced fresh, newly authorized, changed model/effort or unresumable.',
+  'Orca calls, waits and verification run outside the state lock. Verification retains head and tail output.',
+  'Incomplete or cyclic review pagination blocks acceptance.'
+].join('\n')
+
+export function parse(args          ) {
+  const positionals           = []
+  const options                         = Object.create(null)
+  const writable           = []
+  const deps = new Set        ()
+  const booleans = ['isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply']
+  const expectations = ['expected-current','expected-desired']
+  const values = 'agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (!arg.startsWith('--')) { positionals.push(arg); continue }
+    const key = arg.slice(2)
+    if (booleans.includes(key)) options[key] = 'true'
+    else {
+      if (!args[i+1]?.trim() || args[i+1].startsWith('--')) throw new Error('Missing value for ' + arg)
+      if (key === 'deps') {
+        for (const token of args[++i].split(',')) {
+          if (!token.trim()) throw new Error('Empty dependency in --deps')
+          deps.add(token.trim())
+        }
+      } else if (expectations.includes(key) || key === 'repo' || key === 'recipe') {
+        const value = args[++i]
+        if (value !== value.trim() || key in options) throw new Error('Invalid or duplicate ' + arg)
+        options[key] = value
+      } else if (key === 'writable') {
+        while (args[i+1] && !args[i+1].startsWith('--')) writable.push(args[++i])
+      } else if (values.includes(key)) options[key] = args[++i]
+      else throw new Error('Unknown option ' + arg)
+    }
+  }
+  function required(key        ) {
+    if (!options[key]?.trim()) throw new Error('Missing --' + key)
+    return options[key]
+  }
+  if (positionals.length > (positionals[0] === 'mode' ? 3 : 2)) throw new Error('Unexpected argument')
+  if (deps.size && positionals[0] !== 'dispatch') throw new Error('--deps requires dispatch')
+  if (options.repo && positionals[0] !== 'dispatch') throw new Error('--repo requires dispatch')
+  if (options.recipe && (positionals[0] !== 'dispatch' || positionals[1] !== 'dev')) {
+    throw new Error('--recipe requires dispatch dev')
+  }
+  if (positionals[0] === 'recipes' && (positionals.length !== 1 || writable.length ||
+      Object.keys(options).some(key => !['cwd','json'].includes(key)))) {
+    throw new Error('Expected recipes [--cwd path] [--json]')
+  }
+  if (options.agent && (positionals[0] !== 'models' || !collaborators.some(id => id === options.agent))) {
+    throw new Error('Expected models --agent antigravity|codex|dsh')
+  }
+  if (positionals[0] === 'models' && (positionals.length !== 1 || writable.length ||
+      Object.keys(options).some(key => !['workspace','agent','json'].includes(key)))) {
+    throw new Error('Expected models [--agent antigravity|codex|dsh] [--workspace path] [--json]')
+  }
+  if (expectations.some(key => key in options) &&
+      (positionals[0] !== 'sync-orca' || !options.apply || !options.bot || !expectations.every(key => key in options))) {
+    throw new Error('--expected-current and --expected-desired require each other and sync-orca --apply --bot')
+  }
+  if (positionals[0] === 'sync-orca') {
+    if (positionals.length !== 1) throw new Error('Unexpected argument')
+    if (options.bot && !['lead','scholar'].includes(options.bot)) throw new Error('Unknown bot')
+    if (writable.length || Object.keys(options).some(key => !['bot','apply','json',...expectations].includes(key))) {
+      throw new Error('Expected sync-orca [--bot lead|scholar] [--apply] [--json]')
+    }
+  } else if (options.apply) throw new Error('--apply requires sync-orca')
+  if (options['verify-cmd'] && (positionals[0] !== 'dispatch' || positionals[1] !== 'dev')) {
+    throw new Error('--verify-cmd requires dispatch dev')
+  }
+  if (options['goal-file'] && options.goal) throw new Error('Choose --goal or --goal-file')
+  if (options['feedback-file'] && options.feedback) throw new Error('Choose --feedback or --feedback-file')
+  for (const key of ['max-rework','keep-audit','limit']) {
+    const value = options[key]
+    if (value !== undefined && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))) {
+      throw new Error('--' + key + ' must be a non-negative integer')
+    }
+  }
+  if (options.timeout && (!(Number(options.timeout) > 0) || !Number.isFinite(Number(options.timeout) * 1000))) {
+    throw new Error('--timeout must be a positive finite number of seconds')
+  }
+  const lists                    = deps.size ? {deps:[...deps]} : {}
+  const parsed = Object.assign(options,lists)
+  return {positionals, options:parsed, writable, required}
+}

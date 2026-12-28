@@ -58,7 +58,7 @@ export type SyncOrcaPreview = {
 export type ActionRequest =
   | { action: 'sync-orca'; bot?: Bot; apply?: false; expectedChanges?: never }
   | { action: 'sync-orca'; bot?: Bot; apply: true; expectedChanges: SyncOrcaChanges }
-  | { action: 'probe-models'; workspace?: string }
+  | { action: 'probe-models'; workspace?: string; agent?: CollaboratorId }
 export type PanelStateSnapshot = {
   focusedWorkspace: FocusedWorkspaceInfo | null
   global: CollaborationProfile

@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
+import { transient } from '../../plugin/src/transient.ts'
 import { gitRoot } from './workspace.ts'
 
-export type Adapter = (args: string[], cwd: string) => Record<string, any>
+export type RetryTiming = { deadline?: number; singleAttempt?: boolean; now?: () => number; sleep?: (ms: number) => void; random?: () => number }
+export type Adapter = (args: string[], cwd: string, timing?: RetryTiming) => Record<string, any>
 
 const OUTER_ENVELOPES = new WeakMap<object, Record<string,any>>()
 const RAW_RESULTS = new WeakMap<object, Record<string,any>>()
@@ -117,13 +119,13 @@ export function orcaTimeoutMs(args: string[]) {
   return ['worker-show','worker-read','worktree','gate-resolve'].includes(args[0]) ? 10000 : 60000
 }
 
-export const orca: Adapter = (args, cwd) => {
+export const orca: Adapter = (args, cwd, timing) => {
   const command = args[0] === 'worktree' ? args : ['orchestration', ...args]
-  return runOrca(command,args,cwd)
+  return runOrca(command,args,cwd,timing)
 }
 
-export function orcaCli(args: string[], cwd = process.cwd()) {
-  return runOrca(args,args,cwd)
+export function orcaCli(args: string[], cwd = process.cwd(), timing?: RetryTiming) {
+  return runOrca(args,args,cwd,timing)
 }
 
 // Accept the raw CLI envelope as well as an already-unwrapped adapter response.
@@ -296,8 +298,35 @@ export function hostRows(report: Record<string,any>, key: 'agents' | 'bots', tar
   return records
 }
 
-function runOrca(command: string[], args: string[], cwd: string) {
-  const timeout = orcaTimeoutMs(args)
+const retryableReads = new Set([
+  'agent models', 'agent installed', 'bot list', 'repo list', 'worktree current',
+  'orchestration worker-show', 'orchestration worker-read', 'orchestration worker-list', 'orchestration gate-list'
+])
+
+export function retryRead<T>(command: string[], timeout: number, once: (remaining: number) => T, timing: RetryTiming = {}) {
+  const now = timing.now ?? Date.now
+  const deadline = Math.min(now() + timeout, timing.deadline ?? Infinity, Number(process.env.ORCA_WF_DEADLINE_MS) || Infinity)
+  const retry = !timing.singleAttempt && retryableReads.has(command.slice(0,2).join(' ')) && process.env.ORCA_WF_NO_RETRY !== '1'
+  const sleep = timing.sleep ?? (ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms))
+  const random = timing.random ?? Math.random
+  for (let attempt = 0; ; attempt++) {
+    const remaining = Math.floor(deadline - now())
+    if (remaining <= 0) throw Object.assign(new Error('Orca deadline exhausted'), {timeout:true})
+    try { return once(remaining) }
+    catch (error) {
+      if (!retry || attempt >= 2 || !transient(error)) throw error
+      const delay = process.env.ORCA_WF_RETRY_DELAY_MS === '0' ? 0 : 150 * (attempt + 1) + Math.floor(random() * 25)
+      if (now() + delay >= deadline) throw error
+      if (delay) sleep(delay)
+    }
+  }
+}
+
+function runOrca(command: string[], args: string[], cwd: string, timing?: RetryTiming) {
+  return retryRead(command, orcaTimeoutMs(args), timeout => runOnce(command,args,cwd,timeout), timing)
+}
+
+function runOnce(command: string[], args: string[], cwd: string, timeout: number) {
   let input: string | undefined
   const flag = args[0] === 'send' ? '--body' : '--spec'
   const index = command.indexOf(flag)
@@ -336,7 +365,12 @@ function runOrca(command: string[], args: string[], cwd: string) {
     }
     let json
     try { json = JSON.parse(run.stdout) }
-    catch { throw new Error('Invalid Orca response for ' + args[0]) }
+    catch {
+      // A transport failure can report only on stderr. Keep parse diagnostics
+      // distinct from the host's explicit validation and schema errors.
+      if (run.status !== 0 && run.stderr?.trim() && !run.stdout?.trim()) throw orcaError({})
+      throw new Error('Invalid Orca response for ' + args[0])
+    }
     if (run.status !== 0 || run.signal) {
       const object = json && typeof json === 'object' && !Array.isArray(json) ? json : undefined
       throw orcaError(object ?? {status:run.status},object)
@@ -594,9 +628,9 @@ export function checked(report: Report, operation?: string) {
   return report
 }
 
-export function showWorker(call: Adapter, worker: {dispatchId:string; cwd:string}) {
+export function showWorker(call: Adapter, worker: {dispatchId:string; cwd:string}, timing?: RetryTiming) {
   try {
-    const report = checked(call(['worker-show','--dispatch',worker.dispatchId],worker.cwd))
+    const report = checked(call(['worker-show','--dispatch',worker.dispatchId],worker.cwd,timing))
     if (evidence(report).invalid) throw new Error(errorMessage(report))
     return report
   } catch (error) {

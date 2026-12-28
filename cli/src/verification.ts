@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { activeDev, assertUnchanged, transaction, type Task } from './state.ts'
 import { baseline, writableScope } from './workspace.ts'
 
@@ -63,7 +63,7 @@ export function prepareVerification(dev: Task, requireChanges = false) {
   if (dev.verifyCmd && !cached) {
     const ms = Number(process.env.ORCA_WF_VERIFY_TIMEOUT_MS)
     const timeout = Number.isInteger(ms) && ms > 0 && ms <= 2147483647 ? ms : 120000
-    const run = spawnSync(process.execPath,[join(import.meta.dirname,'verify-runner.mjs')],{
+    const run = spawnSync(process.execPath,[fileURLToPath(new URL('./verify-runner.mjs',import.meta.url))],{
       cwd:dev.cwd, input:dev.verifyCmd, encoding:'utf8', windowsHide:true, timeout:timeout + 5000, maxBuffer:65536
     })
     result = {...runnerResult(run),baselineSha:initial.sha256,at:new Date().toISOString()}

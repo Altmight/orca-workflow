@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { actionArgs } from '../../plugin/src/actions.ts'
+import { promptPolicy, reviewHeader } from '../../plugin/src/policy.ts'
 import { applyRoleChange, normalizeProfile, presetProfile } from '../../plugin/src/collaboration.ts'
 import { dispatch } from '../src/dispatch.ts'
 import { parse } from '../src/arguments.ts'
@@ -100,9 +101,13 @@ for (const source of ['default', 'stored', 'explicit']) test('dispatch review cr
   writeFileSync(join(f.cwd,'src'),'changed')
   const result = f.run('dispatch','review','--dev-task','dev',
     ...(source === 'explicit' ? ['--criteria', 'explicit'] : [])) as Task
+  const spec = flag(f.calls.at(-1)!,'--spec')!
+  assert.ok(spec.startsWith(reviewHeader + '\nTask: '))
+  assert.match(spec,/Scope to audit .*src.*tests/)
+  assert.equal(promptPolicy('team',spec),undefined)
   if (source !== 'default') assert.equal(result.criteria,source)
   else {
-    assert.match(result.criteria!,/Review dev\nStage 1 \(Spec & Scope\).*\nWritable: .*src.*tests.*\nChanged: .*src/)
+    assert.match(result.criteria!,/Review dev\nStage 1 \(Spec & Scope\).*\nScope to audit .*src.*tests.*\nChanged: .*src/)
     assert.match(result.criteria!,/Stage 2 \(Quality & Regressions\)/)
     assert.ok(flag(f.calls.at(-1)!,'--spec').includes(result.criteria!))
   }
@@ -2155,12 +2160,12 @@ test('models reads Orca envelopes, limits agents and validates opaque choices', 
   assert.throws(() => parse(['dispatch','dev','--agent','codex']),/--agent/)
 })
 
-test('models retries unscoped after a failed worktree lookup and handles empty or partial catalogs', t => {
+test('models falls back only for unsupported worktree flags and handles empty or partial catalogs', t => {
   const {adapter,cwd} = setup(t)
   const calls: string[][] = []
   const host = (args: string[]) => {
     calls.push(args)
-    if (args.includes('--worktree')) throw new Error('Not a worktree')
+    if (args.includes('--worktree')) throw new Error('Unknown option --worktree')
     return {ok:true,result:{agent:'dsh',models:[{id:dshTuple,label:'Flash'}]}}
   }
   const result = execute(['models','--agent','dsh','--workspace',cwd,'--json'],adapter,{},host) as any

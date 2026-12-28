@@ -1,7 +1,7 @@
-import { existsSync, readdirSync } from 'node:fs'
-import { checkCodexPreflight, checkDshPreflight } from '../cli/src/preflight.ts'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { agents, bot, cli, dsh, plugin, skills, targets, zotero } from './lib/paths.mjs'
+import { agents, assets, bot, cli, dsh, plugin, skills, targets, zotero } from './lib/paths.mjs'
 import { hasTool, json, main, orca, run, tools } from './lib/io.mjs'
 
 const packages = ['@deepseek-ai/dsh-hooks-claude-code', '@deepseek-ai/dsh-hook-protocol']
@@ -92,6 +92,8 @@ await main({fix:{type:'boolean'},'dsh-version':{type:'string'}}, async (flags,fi
     catch (error) { checks.push({name,ok:false,error:error.message}) }
   }
   check('node',() => ({version:process.version,ok:parseInt(process.versions.node,10) >= 22}))
+  if (!checks[0].ok) return {healthy:false,checks}
+  const { checkCodexPreflight, checkDshPreflight } = await import('../plugin/bundled/cli/src/preflight.mjs')
   check('orca',() => ({version:run(cli,['--version'])}))
   check('orca status',() => {
     const status = orca('status')
@@ -140,6 +142,18 @@ await main({fix:{type:'boolean'},'dsh-version':{type:'string'}}, async (flags,fi
   for (const name of skills) check(name,() => ({ok:existsSync(join(agents,'skills',name,'SKILL.md'))}))
   check('triad-local-guard',() => ({ok:existsSync(join(targets.guard,'guard.mjs'))}))
   for (const name of ['lead','scholar']) check(name,() => ({ok:existsSync(join(bot(name),'SOUL.md'))}))
+  const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
+  for (const [template,installed] of [
+    ['bots/lead/SOUL.md',targets.lead],
+    ['skills/orca-triad-workflow/SKILL.md',join(targets['skills/orca-triad-workflow'],'SKILL.md')]
+  ]) {
+    if (!existsSync(installed)) continue // Presence is reported by the checks above.
+    check('template ' + template, () => {
+      const expected = hash(join(assets,template)), actual = hash(installed)
+      const drift = expected !== actual
+      return {expected,actual,drift,...(drift && {warning:'Template drift. Review local customizations before syncing.'})}
+    })
+  }
   check('scholar zotero-mcp',() => ({ok:existsSync(bot('scholar')) && hasTool(tools())}))
   if (fix && checks.some(c => c.name.startsWith('dsh profile') && !c.ok)) process.exitCode = 1
   return {healthy:checks.every(c => c.ok),checks}

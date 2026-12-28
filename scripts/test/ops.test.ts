@@ -434,6 +434,24 @@ for (const manager of ['pnpm','npm']) test('doctor detects partial hooks and rep
   assert.ok(installs[1].includes('dsh-hooks-claude-code@'+(version[1] || '2.3.4')))
 })
 
+test('doctor compares template hashes without overwriting customizations', t => {
+  const {put,run,read} = fixture(t)
+  const lead = 'orca/bots/lead/SOUL.md'
+  const skill = 'skills/orca-triad-workflow/SKILL.md'
+  for (const name of ['dsh-hooks-claude-code','dsh-hook-protocol']) {
+    put('dsh/profiles/local/node_modules/@deepseek-ai/' + name + '/package.json','{}')
+  }
+  put(lead,'custom lead')
+  put('agents/' + skill,readFileSync(resolve(import.meta.dirname,'../../assets',skill)))
+  const checks = run('doctor','--fix').checks
+  const warning = checks.find(c => c.name === 'template bots/lead/SOUL.md')
+  assert.equal(warning.ok,true)
+  assert.equal(warning.drift,true)
+  assert.match(warning.warning,/Template drift/)
+  assert.equal(read(lead),'custom lead')
+  assert.equal(checks.find(c => c.name === 'template ' + skill).drift,false)
+})
+
 test('doctor flags even disabled dsh-baton MCP entries without modifying the config',t => {
   const {put,path,read,run} = fixture(t)
   put('dsh/install.json','{"version":"7.8.9"}')

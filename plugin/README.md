@@ -15,8 +15,8 @@ status and configuration.
   the local workflow. Orca reports live agents separately, with up to four
   names, agent kinds and states plus a count of additional agents.
 - Gate and freeze notices show the affected task and a short reason.
-  The Leader handles rework, human approval, stopping tasks, research sync
-  and recovery in the main chat or CLI. After human approval, run
+  The Leader decides on further rework or escalates scope and risk to the owner.
+  To authorize a new revision, run
   `orca-wf authorize-rework` in the coordinating session and check whether
   the native gate was resolved. Verify worker exit before unfreezing.
 - **角色分工与模型** groups agent, model and supported effort choices in four
@@ -44,8 +44,11 @@ the runtime directory and retries after watcher failures. Use **刷新** to
 check immediately. Unreadable files and malformed nested profiles trigger a warning.
 The panel and hooks use temporary defaults for invalid fields. The worker leaves
 the damaged file intact. Repair it and refresh before saving changes.
-Model probes and bot sync use the CLI
-checkout referenced by the bootstrap shim. Keep it available after installation.
+Model probes and bot sync use the bundled JavaScript CLI on Node 22, 24 or 26.
+Lookup order is a valid absolute `ORCA_WF_CLI` override, the bundle, a bootstrap
+shim and the development checkout. Probes and previews retry transient errors
+once within 30 seconds. Partial failures retry only affected agents. Failed
+previews clear stale drift. Apply calls are never replayed.
 
 In **角色分工与模型**, choose **全局默认** for
 the global default or **当前工作区** to override the focused workspace.
@@ -99,7 +102,10 @@ workspace aliases and also accepts ORCA_WF_MODE and ORCA_WF_WORKSPACE.
 The launch event has no inputKind. Duo refuses Codex when the command contains
 a workflow or orchestration marker or the environment has a TRIAD_WF tag.
 Untagged interactive launches remain available. The prompt hook checks tagged
-orchestration inputs. READ-ONLY is a prompt policy, not filesystem isolation.
+orchestration inputs against the terminal workspace. It rejects conflicting
+review permissions only in the initial header. Task, goal and criteria prose
+can quote examples. Filesystem isolation remains the host's responsibility.
+Doctor checks for local changes to the lead and triad skill templates.
 
 See the [roadmap](../docs/ROADMAP.md) for host limits, stability fixes and planned work.
 
@@ -108,6 +114,7 @@ See the [roadmap](../docs/ROADMAP.md) for host limits, stability fixes and plann
 Run from the repository root using Node 26 and the Orca CLI.
 
 ```sh
+npm run build:plugin-cli
 npm test
 orca plugin types ./plugin
 npx --package typescript tsc -p ./plugin

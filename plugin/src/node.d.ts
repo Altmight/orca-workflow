@@ -42,6 +42,9 @@ declare module 'node:process' {
   export default process
 }
 interface ImportMeta { readonly dirname: string }
+declare module 'node:url' {
+  export function fileURLToPath(url: URL): string
+}
 declare module 'node:child_process' {
   export function execFile(executable: string, args: string[], options: {
     shell: false; windowsHide: true; timeout: number; maxBuffer: number; env: Record<string, string | undefined>

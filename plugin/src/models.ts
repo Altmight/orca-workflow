@@ -1,4 +1,5 @@
 import { collaborators, type CollaboratorId } from './collaboration.ts'
+import { errorSignals, transient } from './transient.ts'
 import type { AgentModelCatalog, AgentModelOption } from './protocol'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -14,7 +15,10 @@ export function modelCatalog(agent: CollaboratorId, row: unknown): AgentModelCat
   const catalog: AgentModelCatalog = { agent, models: [] }
   if (!isRecord(row) || row.agent !== agent) return catalog
   if (row.modelsDifferByWorkspace === true) catalog.modelsDifferByWorkspace = true
-  if (nonempty(row.error)) catalog.error = row.error
+  // Keep structured diagnostics across the CLI's string-only catalog boundary.
+  // Use the retry classifier's own inputs so stdout and results stay excluded.
+  const diagnostic = errorSignals(row.error)
+  if (nonempty(diagnostic)) catalog.error = diagnostic
   if (!Array.isArray(row.models)) return catalog
   const ids = new Set<string>()
   for (const entry of row.models) {
@@ -35,6 +39,20 @@ export function modelCatalog(agent: CollaboratorId, row: unknown): AgentModelCat
     catalog.models.push(option)
   }
   return catalog
+}
+
+export async function repairModelRows(output: Record<string, unknown>, retry: (id: CollaboratorId) => Promise<Record<string, unknown>>) {
+  if (!isRecord(output.agents)) return output
+  const agents = { ...output.agents }
+  await Promise.all(collaborators.map(async id => {
+    const row = agents[id]
+    if (!isRecord(row) || row.agent !== id || !transient(row.error, 'model-row')) return
+    try {
+      const next = (await retry(id)).agents
+      if (isRecord(next) && modelCatalog(id, next[id]).models.length) agents[id] = next[id]
+    } catch { /* Keep this row's original error and all healthy catalogs. */ }
+  }))
+  return { ...output, agents }
 }
 
 export function readAgentModels(output: Record<string, unknown>) {
