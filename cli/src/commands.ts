@@ -131,40 +131,50 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   const envMode = process.env.ORCA_WF_MODE || process.env.TRIAD_WF_MODE
   const context = workspaceKey(o.workspace || envId || process.cwd())
   const workspace = config.workspacePaths[context] ?? context
-  const contextFor = (cwd: string): RuntimeContext => {
+  const contextFor = (cwd: string): RuntimeContext & {source:string} => {
     const workspaceId = cwd === workspace || (envId && cwd === workspaceKey(process.cwd())) ? context : undefined
     const bot = botName(o.bot) ?? botName(process.env.ORCA_BOT_NAME) ?? botName(envId) ??
       botName(config.workspacePaths[envId ?? '']) ?? botName(process.cwd())
-    if (bot && !o.workspace && (o['from-bot'] || config.workspaceModes[cwd] === undefined ||
+    if (bot && !o.workspace && (o.bot || o['from-bot'] || config.workspaceModes[cwd] === undefined ||
         cwd === workspace || cwd === workspaceKey(process.cwd()))) {
-      return {workspace:cwd, bot, mode:resolveMode(config,cwd,bot)}
+      return {workspace:cwd, bot, mode:resolveMode(config,cwd,bot),source:config.botOverrides[bot] ? 'bot:' + bot : 'default'}
     }
-    if (envId && config.workspaceModes[envId] && workspaceKey(process.cwd()) === cwd &&
-        !config.workspaceModes[cwd]) return {workspace:cwd, workspaceId:envId, mode:resolveMode(config,envId)}
+    if (!o.workspace && envId && config.workspaceModes[envId] && workspaceKey(process.cwd()) === cwd &&
+        !config.workspaceModes[cwd]) return {workspace:cwd, workspaceId:envId, mode:resolveMode(config,envId),source:'workspace'}
     if (!o.workspace && envId && isMode(envMode) && config.workspaceModes[cwd] === undefined &&
         config.workspaceModes[envId] === undefined && (config.workspacePaths[envId] ?? workspaceKey(process.cwd())) === cwd) {
-      return {workspace:cwd, workspaceId:envId, mode:envMode}
+      return {workspace:cwd, workspaceId:envId, mode:envMode,source:'environment'}
     }
-    return {workspace:cwd, workspaceId, mode:resolveMode(config,cwd)}
+    const key = workspaceId && config.workspacePaths[workspaceId] === cwd ? workspaceId : cwd
+    return {workspace:cwd, workspaceId, mode:resolveMode(config,key),
+      source:config.workspaceModes[cwd] || config.workspaceModes[key] ? 'workspace' : 'default'}
   }
   const modeFor = (cwd: string) => contextFor(cwd).mode
-  const collaborationFor = (cwd: string) => resolveRuntimeCollaboration(config,contextFor(cwd))
+  const collaborationFor = (cwd: string) => {
+    const ctx = contextFor(cwd)
+    const resolved = resolveRuntimeCollaboration(config,ctx)
+    const scope = ctx.bot ? 'bot:' + ctx.bot : 'workspace'
+    const collaborationSource = resolved.hasWorkspaceOverride ? scope :
+      config.collaboration && !(ctx.bot && config.collaboration.globalSaved === false) ? 'global' : 'default'
+    return {...resolved,scope,modeSource:ctx.source,collaborationSource}
+  }
+  const modeInfo = () => {
+    const {mode,profile,source,scope,modeSource,collaborationSource} = collaborationFor(workspace)
+    return {mode,scope,source:modeSource,collaborationSource,collaboration:{...profile,source}}
+  }
   if (command === 'mode') {
     const bot = o.bot as Bot | undefined
-    if (bot && bot !== 'lead' && bot !== 'scholar') throw new Error('Unknown bot')
     if (arg === 'set') {
       if (!isMode(value)) throw new Error('Expected team, duo or off')
       updateConfig(current => {
         if (bot) current.botOverrides[bot] = value
         else current.workspaceModes[workspace] = value
       })
-      return {workspace,bot,mode:value}
+      const scope = bot ? 'bot:' + bot : 'workspace'
+      return {workspace,bot,mode:value,scope,source:scope}
     }
     if (arg && arg !== 'show') throw new Error('Expected mode show or set')
-    const {mode,profile,source} = bot
-      ? resolveRuntimeCollaboration(config,{workspace,bot,mode:resolveMode(config,workspace,bot)})
-      : collaborationFor(workspace)
-    return {workspace,bot,mode,collaboration:{...profile,source}}
+    return {workspace,bot,...modeInfo()}
   }
   if (command === 'prune') return prune(o,timing.now?.())
   if (command === 'advance') return advance(input,config,collaborationFor,call,timing,hostCall)
@@ -191,7 +201,8 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
       if (o.limit !== undefined) filtered.sort((a,b) => time(a) - time(b) ||
         (a.updateSequence ?? 0) - (b.updateSequence ?? 0) || a.id.localeCompare(b.id))
       const tasks = latest(filtered)
-      const info = summary(tasks,modeFor(workspace))
+      const {mode,scope,source,collaborationSource} = modeInfo()
+      const info = {...summary(tasks,mode),scope,source,collaborationSource}
       const errors = result.errors.length ? {errors:result.errors} : {}
       return o.full || o.active || o.limit !== undefined ?
         {...info,...state,tasks,audit:latest(state.audit),...errors} : {...info,...errors}

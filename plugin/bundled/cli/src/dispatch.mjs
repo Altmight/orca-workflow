@@ -5,9 +5,9 @@ import { workspaceKey } from '../../plugin/src/runtime.mjs'
 import { reviewHeader,                    } from '../../plugin/src/policy.mjs'
 import { collaborators, missingTeamReviewer,                            } from '../../plugin/src/collaboration.mjs'
 
-import { launchModel } from './models.mjs'
+import { dispatchModel, effortAdvice, lowerEfforts } from './models.mjs'
 import { resolveRecipe } from './recipes.mjs'
-import {               AmbiguousRepo, currentWorktree, orca, orcaCli, resolveOrcaRepoForCwd, selectorPath, startWorker, UncertainStart } from './orca-adapter.mjs'
+import {               AmbiguousRepo, currentWorktree, orca, orcaCli, resolveOrcaRepoForCwd, selectorPath, startWorker, UncertainStart, UnsupportedEffort } from './orca-adapter.mjs'
 import { reviewContract } from './finish.mjs'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.mjs'
 import { prepareVerification } from './verification.mjs'
@@ -104,8 +104,9 @@ export function dispatch(input                          , config               ,
   const orcaDeps = o.deps?.length ? resolveDeps(state,id,o.deps) : undefined
   const recipe = dev && o.recipe ? resolveRecipe(o.recipe,cwd) : undefined
   const writable = input.writable.length ? input.writable : recipe?.writable ?? []
-  const { mode, profile: collaboration } = collaborationFor(workspace)
-  if (mode === 'off' || (review && mode !== 'team')) throw new Error('Mode ' + mode + ' does not permit ' + role)
+  const resolved = collaborationFor(workspace)
+  const { mode, profile: collaboration, collaborationSource = resolved.source } = resolved
+  if (mode === 'off' || (review && mode !== 'team')) throw new Error('Mode ' + mode + ' does not permit ' + role + ' (collaborationSource=' + collaborationSource + ')')
   if (dev && collaboration.roles.dev !== 'none' && missingTeamReviewer(collaboration,mode)) {
     throw new Error('Team mode requires an independent reviewer. Assign the disabled review role in Triad Collaboration.')
   }
@@ -116,10 +117,13 @@ export function dispatch(input                          , config               ,
   if (!collaborators.includes(agent)) throw new Error('Invalid agent for ' + role + ': ' + agent)
   const delegation = dev && mode === 'team' ? o.delegation ?? recipe?.delegation ?? collaboration.delegation ?? 'auto' : 'forbidden'
   if (!['auto','required','forbidden'].includes(delegation)) throw new Error('Invalid delegation')
-  const profile = config.profiles[dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research']
+  const profileKey = dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research'
+  const profile = config.profiles[profileKey]
   const roleSel = collaboration.roleModels?.[assignment]
   const selected = o.model ?? recipe?.model ?? roleSel?.model ?? profile?.model
-  const effort = o.effort ?? recipe?.effort ?? roleSel?.effort ?? profile?.effort
+  const effort = (o.effort ?? recipe?.effort ?? roleSel?.effort ?? profile?.effort)?.trim() || undefined
+  const effortSource = o.effort ? 'cli' : recipe?.effort ? 'recipe:' + recipe.name :
+    roleSel?.effort ? collaborationSource : effort ? 'profiles.' + profileKey : undefined
   const item = parent?.item ?? o.item
   if (item && !/^\d+$/.test(item)) throw new Error('Invalid --item')
   if (o['goal-file']) {
@@ -169,8 +173,21 @@ export function dispatch(input                          , config               ,
       // Older or offline hosts can still infer the repository from their context.
     }
   }
-  const model = launchModel(agent,selected,effort,hostCall,cwd)
-  preflight(agent,call,model,hostCall)
+  let model                     = selected
+  let supported
+  const description = (level        ) => 'collaborationSource=' + collaborationSource + ' agent=' + agent +
+    ' model=' + (model || 'default') + ' effort=' + (level || 'default') + ' effortSource=' + (effortSource ?? 'default')
+  try {
+    const choice = dispatchModel(agent,selected,effort,hostCall,cwd,!!o.model)
+    model = choice.model
+    supported = choice.supported
+    if (o.effort && effort && supported.length && !supported.includes(effort)) {
+      throw new Error('Orca catalog does not support effort ' + effort + '.' + effortAdvice(effort,supported))
+    }
+    preflight(agent,call,model,hostCall)
+  } catch (error) {
+    throw new Error((error instanceof Error ? error.message : String(error)) + ' (' + description(effort) + ')',{cause:error})
+  }
   let criteria = dev ? o.criteria ?? recipe?.criteria : undefined
   let reviewScope = ''
   let snapshot, changedPaths           = []
@@ -201,13 +218,12 @@ export function dispatch(input                          , config               ,
   if (sub) args.push('--parent',parent .orcaTaskId)
   if (item) args.push('--item',item)
   if (model) args.push('--model',model)
-  if (effort?.trim()) args.push('--effort',effort.trim())
 
   const record       = {
     id, role, agent, mode, delegation, goal, writable: dev ? writable : [], item, workspace, cwd,
     worktree: selector, dispatchId: '', orcaTaskId: '', verifyCmd:o['verify-cmd'] ?? recipe?.verifyCmd,
     deps:o.deps,orcaDeps,recipe:recipe?.name,escalate:dev && o.escalate ? true : recipe?.escalate,
-    model,effort,criteria,reviewCriteria:dev ? criteria : undefined,
+    model,effort,effortSource,collaborationSource,criteria,reviewCriteria:dev ? criteria : undefined,
     status:'active', parent:parent?.id, children:[], baseline:snapshot, rev:1, reworkUsed:0,
     maxRework:dev ? Number(o['max-rework'] ?? recipe?.maxRework ?? 2) : 2
   }
@@ -226,7 +242,7 @@ export function dispatch(input                          , config               ,
   } else if (dev) captured = snapshotDev(requested ?? cwd)
   // Reserve task and writer before leaving the lock. A competing dispatcher
   // sees the lease even when Orca has not returned an ID yet.
-  const reservation = transaction(s => {
+  let reservation = transaction(s => {
     if (id in s.tasks) throw new Error('Task ID already used: ' + id)
     checkFrozen(s,workspace,cwd,requested ?? cwd,root ?? cwd)
     if (parent) activeDev(s,parent.id,sub ? undefined : parent)
@@ -239,8 +255,44 @@ export function dispatch(input                          , config               ,
     return s.tasks[id] = reserve({...record,cwd:dev && requested ? requested : cwd},'worker-start')
   })
   record.createdAt = reservation.createdAt
+  function downgrade(reason       , useDefault = false) {
+    const next = useDefault ? undefined : lowerEfforts(record.effort ,supported)[0]
+    const effortFallback = {requested:effort ,applied:next ?? null,reason,source:effortSource }
+    // Keep the same lease throughout. Persist the actual launch options even
+    // if the next attempt loses its receipt or the CLI exits unexpectedly.
+    reservation = transaction(s => {
+      const pending = task(s,id)
+      assertUnchanged(pending,reservation)
+      checkFrozen(s,workspace,cwd,requested ?? cwd,root ?? cwd)
+      if (dev && !root && s.locks[cwd] !== id) throw new Error('Lost write lock during launch')
+      if (parent) activeDev(s,parent.id,sub ? undefined : parent,id)
+      pending.effort = next
+      pending.effortFallback = effortFallback
+      s.audit.push({at:new Date().toISOString(),task:id,action:'effort-fallback',reason,effortFallback})
+      return pending
+    })
+    record.effort = next
+    record.effortFallback = effortFallback
+  }
   try {
-    const started = startWorker(call,args,cwd)
+    if (effort && supported.length && !supported.includes(effort)) {
+      downgrade('Orca catalog does not support effort ' + effort + ' for ' + model)
+    }
+    let started
+    for (let attempt = 0; ; attempt++) {
+      try {
+        started = startWorker(call,record.effort ? [...args,'--effort',record.effort] : args,cwd)
+        break
+      } catch (error) {
+        if (!(error instanceof UnsupportedEffort) || !record.effort) throw error
+        if (o.effort || attempt >= 2) {
+          const detail = error.cause instanceof Error && 'code' in error.cause && error.cause.code === 'invalid_argument'
+            ? 'invalid_argument: ' + error.message : error.message
+          throw new Error(detail + effortAdvice(record.effort,supported))
+        }
+        downgrade(error.message,attempt === 1)
+      }
+    }
     record.dispatchId = started.dispatchId
     record.orcaTaskId = started.taskId
     const treePath = started.path || selectorPath(started.worktreeId ?? '') || (!creating && requested)
@@ -288,7 +340,13 @@ export function dispatch(input                          , config               ,
     })
   } catch (error) {
     const uncertain = Boolean(record.dispatchId) || error instanceof UncertainStart
-    failReservation(reservation,error,uncertain,{dispatchId:record.dispatchId,taskId:record.orcaTaskId,path:record.cwd})
+    failReservation(reservation,error,uncertain,{dispatchId:record.dispatchId,taskId:record.orcaTaskId,path:record.cwd},
+      description(record.effort))
+  }
+  if (!advancing && !o.json) {
+    const parts = [id,role,record.status,record.dispatchId,description(record.effort)]
+    if (record.effortFallback) parts.push(effort + ' -> ' + (record.effort ?? 'default'),record.effortFallback.reason)
+    return {...record,text:parts.join(' ')}
   }
   return advancing ? {...record,changedPaths} : record
 }

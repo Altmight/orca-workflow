@@ -124,6 +124,25 @@ source, roster, roles and delegation. Select `--workspace path|id` or
 A compatible mode preserves custom roles. A different mode uses its preset.
 Turning collaboration off blocks dispatch.
 
+Choose one scope per invocation. Combining `--bot` and `--workspace` fails
+before changing settings. A bot override applies to that bot across projects.
+An explicit workspace query ignores the bot context.
+
+```sh
+orca-wf mode set team --bot scholar
+orca-wf mode show --bot scholar --json
+orca-wf mode set team --workspace "$PWD"
+orca-wf mode show --workspace "$PWD" --json
+orca-wf status --workspace "$PWD" --json
+```
+
+`mode show` and `status` report the queried `scope` (`bot:scholar`, `bot:lead`
+or `workspace`), mode `source` (override scope, `default` or `environment`)
+and `collaborationSource` (bot, workspace, `global` or `default`).
+The existing `mode show` field `collaboration.source` keeps its storage labels
+of `workspace` and `global`. On `status`, only `--workspace` filters tasks by
+directory. `--bot` selects the mode and profile for the summary.
+
 Team defaults to AGY (Antigravity) as Leader / Planner, Codex for development
 and independent review, and DSH (DeepSeek Harness) for read-only research.
 Duo defaults to AGY leadership and DSH development and research with review
@@ -144,6 +163,23 @@ DuoDev). Sub-research uses the research selection. DSH preflight reads the provi
 from `provider/model` or a JSON ID such as `["deepseek-account","deepseek-flash"]`.
 For `deepseek-official`, supply a nonblank `DEEPSEEK_API_KEY` or a populated
 `refs.DEEPSEEK_API_KEY` in `.credentials.yaml`. Empty and null references fail preflight.
+
+Dispatch JSON and launch errors include `collaborationSource`, agent, model,
+effort and `effortSource`. Saved efforts are checked against the workspace
+catalog when available. A missing saved model in a populated catalog requires
+selecting another model. An empty effort list leaves validation to the host.
+When a saved effort is unsupported, dispatch selects the next available lower
+level in `persistent → ultra → max → xhigh → high → medium → low`, or omits
+`--effort` for the model default if no lower level is available.
+
+Orca can advertise an effort and still reject it at launch. Only an exact
+pre-launch refusal for the requested agent, model and effort permits a retry.
+Dispatch keeps the reservation and tries at most one lower level, then the
+model default. A missing receipt, conflicting worker evidence or transport
+loss freezes ownership. Explicit `--effort` fails with diagnostic guidance
+and never triggers a downgrade. The task and `state.json` audit record
+`effortFallback` with `requested`, `applied` (`null` for the default), `reason`
+and `source`, such as `bot:scholar` or `recipe:custom`. Saved settings stay intact.
 
 ```sh
 orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]

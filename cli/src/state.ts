@@ -20,6 +20,8 @@ export function atomicWrite(file: string, text: string) {
   }
 }
 
+export type EffortFallback = { requested:string; applied:string | null; reason:string; source:string }
+
 export type Task = {
   id: string
   role: 'dev' | 'research' | 'sub-research' | 'review'
@@ -49,6 +51,9 @@ export type Task = {
   completedAt?: string
   model?: string
   effort?: string
+  collaborationSource?: string
+  effortSource?: string
+  effortFallback?: EffortFallback
   criteria?: string
   reviewCriteria?: string
   pendingGateId?: string
@@ -81,7 +86,7 @@ export type State = {
   tasks: Record<string,Task>
   locks: Record<string,string>
   frozen: Record<string,string[]>
-  audit: {at:string; action:string; task:string; reason:string; gateId?:string;
+  audit: {at:string; action:string; task:string; reason:string; gateId?:string; effortFallback?:EffortFallback;
     orcaGateId?:string; orcaGateResolved?:boolean; orcaGateError?:string}[]
 }
 
@@ -332,14 +337,15 @@ function applyRecovery(state: State, t: Task, recovery: Recovery) {
 // budget, leave the receipt beside state.json for the next holder of this
 // exact reservation. A stale receipt cannot be applied to another operation.
 export function failReservation(reserved: Task, error: unknown, uncertain: boolean,
-  started?: {dispatchId?:string; taskId?:string; path?:string; paths?:string[]}): never {
+  started?: {dispatchId?:string; taskId?:string; path?:string; paths?:string[]}, context?:string): never {
   // Only an initial dispatch reserves worker-start. A rework can send or
   // launch, so only its explicit launch receipt can supply replacement IDs.
   const launchError = reserved.operation === 'worker-start' ? error as typeof started : undefined
   const dispatchId = started?.dispatchId || launchError?.dispatchId
   const dispatch = dispatchId || reserved.dispatchId
   const taskId = started?.taskId || launchError?.taskId
-  const reason = String(error) + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') +
+  const detail = context ? (error instanceof Error ? error.message : String(error)) + ' (' + context + ')' : String(error)
+  const reason = detail + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') +
     (taskId ? ' taskId ' + taskId : '') + ')' + (uncertain ? ' Check orca orchestration worker-list before orca-wf unfreeze ' + reserved.id : '')
   // A conflicting owner could be pruned before recovery acquires the lock.
   // Once rejected, these IDs are audit evidence only.
@@ -360,6 +366,7 @@ export function failReservation(reserved: Task, error: unknown, uncertain: boole
     saveRecovery(reserved,recovery)
   }
   if (uncertain) throw new Error('FROZEN: ' + reason)
+  if (context) throw new Error(detail,{cause:error})
   throw error
 }
 

@@ -54,6 +54,12 @@ a role. Saving a custom assignment updates the status bar to `CUSTOM` with
 the agents holding roles. Moving research from DSH to Codex in Team leaves
 `Triad: CUSTOM · AGY+Codex`. Check the effective assignments with `orca-wf mode show --json`.
 
+Choose one scope per command. `orca-wf mode set team --bot scholar` sets
+Scholar's override. To enable Team in a directory, run
+`orca-wf mode set team --workspace "$PWD"`. Use the same selector with
+`mode show --json` or `status --json` to see the queried `scope`, the mode's
+`source` and the effective `collaborationSource`.
+
 `orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]` previews each bot's
 agent against its Leader / Planner. Only `--apply` updates differing bots via
 `orca bot set`. Switching a bot's agent clears its previous options
@@ -168,6 +174,11 @@ After a failed review use `orca-wf rework parser --feedback "…"` and review
 again. Add `--escalate` to rework or to `finish` / `advance` with `--auto-rework`
 to raise effort up to high. Explicit `--effort` wins. When effort is set
 without a model, dispatch and fresh rework look up the agent's default model.
+For saved effort settings, dispatch checks the model catalog. If Orca advertises
+`xhigh` but explicitly rejects it before launch, dispatch can step down to
+`high`. The task and audit log record the change in `effortFallback`.
+Explicit `--effort` values are never downgraded. A lost launch receipt still
+freezes the workspace. See the [CLI guide](cli/README.md#roles-and-orca-settings).
 At the default 2/2 limit, the Leader either escalates scope, risk or diminishing
 returns to the owner or authorizes a new revision with
 `orca-wf authorize-rework` in the coordinating session. The command

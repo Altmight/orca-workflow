@@ -85,7 +85,8 @@ test('legacy modes and custom workspace aliases reconcile against authoritative 
     config.workspacePaths.ws = cwd
     config.collaboration = {version:1,global:presetProfile('team'),workspaces:{ws:custom}}
   })
-  assert.deepEqual(show(),{workspace:cwd,mode:'team',collaboration:{...custom,source:'workspace'}})
+  assert.deepEqual(show(),{workspace:cwd,mode:'team',scope:'workspace',source:'workspace',
+    collaborationSource:'workspace',collaboration:{...custom,source:'workspace'}})
   mode('off')
   assert.deepEqual(show().collaboration,{...custom,enabled:false,source:'workspace'})
   mode('duo')
@@ -919,6 +920,65 @@ test('sync-orca skips disabled global collaboration even with a remembered leade
   assert.equal(result.globalDefaultAgent.writable,false)
 })
 
+test('mode and status reject mixed scopes without writes and resolve bot and workspace independently', t => {
+  const {bin,cwd} = setup(t)
+  process.env.ORCA_BOT_NAME = 'scholar'
+  const workspace = ['--workspace',cwd], bot = ['--bot','scholar']
+  for (const args of [['mode','set','team'],['mode','show'],['status']]) {
+    const result = bin(...args,...workspace,...bot)
+    assert.equal(result.status,1)
+    assert.match(JSON.parse(result.stdout).error,/--bot .*bot-level override.*--workspace .*workspace override/)
+  }
+  assert.equal(existsSync(runtimePaths().config),false)
+  const run = (...args:string[]) => JSON.parse(bin(...args).stdout)
+  assert.equal(run('mode','show',...workspace).source,'default')
+  assert.equal(run('mode','set','duo',...bot).scope,'bot:scholar')
+  assert.equal(run('mode','show',...workspace).mode,'off')
+  assert.equal(run('mode','set','team',...workspace).source,'workspace')
+  for (const args of [['mode','show'],['status','--full']]) {
+    const ws = run(...args,...workspace)
+    assert.deepEqual([ws.mode,ws.scope,ws.source],['team','workspace','workspace'])
+    const target = run(...args,...bot)
+    assert.deepEqual([target.mode,target.scope,target.source],['duo','bot:scholar','bot:scholar'])
+  }
+})
+
+test('CLI reports scholar profile and audits exactly one successful launch after an Orca JSON refusal', t => {
+  const {bin,cwd,state} = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const model = 'gemini-helium'
+  const message = 'Agent antigravity model gemini-helium does not support effort xhigh.'
+  updateConfig(config => {
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{
+      'bot:scholar':{...custom,roleModels:{dev:{model,effort:'xhigh'}}}
+    }}
+  })
+  const catalog = [{agent:'antigravity',models:[{id:model,efforts:['low','high','xhigh']}]}]
+  writeFileSync(join(cwd,'agent'),'console.log(JSON.stringify(' + JSON.stringify({ok:true,result:catalog}) + '))')
+  writeFileSync(join(cwd,'orchestration'),[
+    "const effort = process.argv[process.argv.indexOf('--effort')+1]",
+    "import {appendFileSync} from 'node:fs'",
+    "appendFileSync('starts',effort + '\\n')",
+    "if (effort === 'xhigh') {",
+    '  console.log(JSON.stringify(' + JSON.stringify({ok:false,error:{code:'invalid_argument',message}}) + '))',
+    '  process.exitCode = 1',
+    "} else console.log(JSON.stringify({ok:true,result:{dispatchId:'d1',taskId:'t1'}}))"
+  ].join('\n'))
+  const args = ['dispatch','dev','--task','dev','--cwd',cwd,'--bot','scholar','--goal','work','--writable','src']
+  const explicit = bin(...args,'--effort','xhigh')
+  assert.equal(explicit.status,1)
+  assert.match(JSON.parse(explicit.stdout).error,/invalid_argument.*does not support effort xhigh.*--effort low or high.*bot:scholar/)
+  assert.deepEqual(state().locks,{})
+  const saved = bin(...args)
+  assert.equal(saved.status,0,saved.stdout)
+  const result = JSON.parse(saved.stdout)
+  assert.equal(result.collaborationSource,'bot:scholar')
+  assert.equal(result.effort,'high')
+  assert.deepEqual(result.effortFallback,{requested:'xhigh',applied:'high',reason:message,source:'bot:scholar'})
+  assert.deepEqual(state().audit.map(row=>row.effortFallback),[result.effortFallback])
+  assert.equal(readFileSync(join(cwd,'starts'),'utf8'),'xhigh\nxhigh\nhigh\n')
+})
+
 test('mode defaults, overrides, config profiles and explicit flags', t => {
   const {cwd,run,mode,start,calls,bin} = setup(t)
   for (const bot of ['lead','scholar']) {
@@ -934,6 +994,7 @@ test('mode defaults, overrides, config profiles and explicit flags', t => {
   })
   assert.equal((run('mode','show','--workspace','ws') as any).mode,'team')
   const research = start('research','r','--model','test-override','--item','2')
+  assert.equal(research.effortSource,'profiles.research')
   assert.equal(research.agent,'dsh')
   assert.equal(flag(calls[0],'--model'),'test-override')
   assert.equal(flag(calls[0],'--effort'),'high')
@@ -2246,6 +2307,7 @@ test('dispatch uses per-role selections ahead of legacy defaults and below expli
     }},workspaces:{}}
   })
   const verify = (task: Task, model: string, effort: string) => {
+    assert.equal(task.collaborationSource,'global')
     assert.deepEqual([task.model,task.effort],[model,effort])
     const args = f.calls.filter(c => c[0] === 'worker-start').at(-1)!
     assert.deepEqual([flag(args,'--model'),flag(args,'--effort')],[model,effort])
@@ -2450,6 +2512,7 @@ for (const override of [false,true]) test('dev recipe and review criteria · ' +
   const result = f.start('dev','dev','--recipe','custom',...(override ? ['--writable','tests','--criteria','override',
     '--verify-cmd','node -v','--delegation','forbidden','--max-rework','0','--model','explicit','--effort','high'] : []))
   assert.equal(result.recipe,'custom')
+  assert.equal(result.effortSource,override ? 'cli' : 'recipe:custom')
   assert.equal(f.state().tasks.dev.escalate,true)
   assert.deepEqual(result.writable,override ? ['tests'] : ['src'])
   assert.equal(result.verifyCmd,override ? 'node -v' : recipe.verifyCmd)

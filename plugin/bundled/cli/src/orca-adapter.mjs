@@ -1166,6 +1166,39 @@ export class UncertainStart extends Error {
   paths
 }
 
+export class UnsupportedEffort extends Error {}
+
+// Match the complete diagnostic against this invocation. Never search serialized
+// errors, prompts or argv for wording that could authorize a second launch.
+function effortRefusal(error         , args          ) {
+  if (!error || typeof error !== 'object') return
+  const failure = error
+  const response = failure.payload ?? failure
+  const option = (key       ) => args.includes(key) ? args[args.indexOf(key)+1] : undefined
+  const agent = option('--agent'), model = option('--model'), effort = option('--effort')
+  if (!agent || !model || !effort) return
+  const expected = 'Agent ' + agent + ' model ' + model + ' does not support effort ' + effort
+  const stderrOnly = failure.exitCode > 0 && !failure.stdout?.trim() && !Object.keys(response).length
+  const message = stderrOnly ? failure.stderr : typeof response.error === 'string' ? response.error :
+    response.error?.message ?? response.message
+  if (typeof message !== 'string') return
+  const detail = message.trim().replace(/^(?:error:\s*)?(?:invalid_argument:\s*)?/i,'')
+  if (detail !== expected && detail !== expected + '.') return
+  return message.trim()
+}
+
+function cleanEffortRefusal(error         ) {
+  // A positive or conflicting receipt outweighs even an exact refusal.
+  return scanOrcaValues(error,()=>{},(_owner,key,value) => {
+    if (value == null) return true
+    if (/^(?:dispatch|worker|task|dispatchId|workerId|taskId|orcaTaskId|launch|receipt|terminal|liveness|activity|terminalState)$/i.test(key)) return false
+    if (/^(?:ok|success|succeeded|accepted|started|launched|active|running|spawned|exited)$/i.test(key) && value !== false) return false
+    if (key === 'failedStage') return value === 'validation' || value === 'preflight'
+    if (OUTCOME_FIELDS.has(key)) return typeof value === 'string' && /^(?:validation|preflight|failed|error|refused|rejected)$/i.test(value)
+    return key !== 'code' || value === 'invalid_argument'
+  })
+}
+
 const PRELAUNCH_DIAGNOSTIC = /^(?:(?:invalid (?:argument|option|flag)|unknown (?:option|flag))\b|usage:|(?:validation|preflight) failed\b)/i
 function prelaunchCode(code        ) {
   return /^(?:invalid[_ -]?(?:arg(?:ument)?|option|flag|request|input)|unknown[_ -](?:option|flag))$/i.test(code) ||
@@ -1218,7 +1251,12 @@ export function startWorker(call         , args          , cwd        ) {
       const task = ids.taskId ?? record.orcaTaskId
       if (nativeId(task)) taskId ??= task
     },(_owner,key) => !key || WORKER_METADATA.has(key) || ERROR_WRAPPERS.has(key) ? true : 'skip',true)
-    if (complete && !reply && !dispatchId && !uncertainStart(error) && prelaunchRefusal(error)) throw error
+    if (complete && !reply && !dispatchId && !taskId && !uncertainStart(error)) {
+      const refusal = effortRefusal(error,args)
+      if (refusal) {
+        if (cleanEffortRefusal(error)) throw new UnsupportedEffort(refusal,{cause:error})
+      } else if (prelaunchRefusal(error)) throw error
+    }
     const failure = new UncertainStart('Uncertain worker-start outcome: ' + String(error),{cause:error})
     failure.dispatchId = dispatchId
     failure.taskId = taskId

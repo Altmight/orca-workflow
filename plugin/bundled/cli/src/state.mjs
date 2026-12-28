@@ -85,6 +85,11 @@ export function atomicWrite(file        , text        ) {
 
 
 
+
+
+
+
+
 export function task(state       , id        ) {
   if (!Object.hasOwn(state.tasks, id)) throw new Error('Unknown task: ' + id)
   return state.tasks[id]
@@ -332,14 +337,15 @@ function applyRecovery(state       , t      , recovery          ) {
 // budget, leave the receipt beside state.json for the next holder of this
 // exact reservation. A stale receipt cannot be applied to another operation.
 export function failReservation(reserved      , error         , uncertain         ,
-  started                                                                      )        {
+  started                                                                      , context        )        {
   // Only an initial dispatch reserves worker-start. A rework can send or
   // launch, so only its explicit launch receipt can supply replacement IDs.
   const launchError = reserved.operation === 'worker-start' ? error                   : undefined
   const dispatchId = started?.dispatchId || launchError?.dispatchId
   const dispatch = dispatchId || reserved.dispatchId
   const taskId = started?.taskId || launchError?.taskId
-  const reason = String(error) + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') +
+  const detail = context ? (error instanceof Error ? error.message : String(error)) + ' (' + context + ')' : String(error)
+  const reason = detail + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') +
     (taskId ? ' taskId ' + taskId : '') + ')' + (uncertain ? ' Check orca orchestration worker-list before orca-wf unfreeze ' + reserved.id : '')
   // A conflicting owner could be pruned before recovery acquires the lock.
   // Once rejected, these IDs are audit evidence only.
@@ -360,6 +366,7 @@ export function failReservation(reserved      , error         , uncertain       
     saveRecovery(reserved,recovery)
   }
   if (uncertain) throw new Error('FROZEN: ' + reason)
+  if (context) throw new Error(detail,{cause:error})
   throw error
 }
 

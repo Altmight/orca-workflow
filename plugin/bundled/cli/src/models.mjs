@@ -67,24 +67,59 @@ export function probeModels(agent         , workspace         , runCli          
   return { agents, fetchedAt: new Date().toISOString() }
 }
 
-export function resolveDefaultModel(agent                , hostCall          = orcaCli, workspace         )                     {
-  const catalog = probeModels(agent, workspace, hostCall).agents[agent]
+function defaultModel(catalog                   ) {
   if (catalog.error) throw new Error(catalog.error)
   return (catalog.models.find(m => m.isDefault) ?? catalog.models[0])?.id
+}
+
+export function resolveDefaultModel(agent                , hostCall          = orcaCli, workspace         )                     {
+  return defaultModel(probeModels(agent,workspace,hostCall).agents[agent])
 }
 
 // A failed read-only lookup cannot create an uncertain worker launch.
 export class ModelLookupError extends Error {}
 
 export function launchModel(agent                , model                    , effort                    ,
-  hostCall         , cwd        ) {
+  hostCall         , cwd        , catalog                    ) {
   if (model?.trim() || !effort?.trim()) return model?.trim() || undefined
   try {
-    const id = resolveDefaultModel(agent,hostCall,cwd)
+    const id = catalog ? defaultModel(catalog) : resolveDefaultModel(agent,hostCall,cwd)
     if (id) return id
     throw new Error('empty model catalog')
   } catch (error) {
     throw new ModelLookupError('Cannot use --effort "' + effort + '" for agent "' + agent +
       '" without --model: could not resolve a default model from Orca (' + String(error) + ')')
   }
+}
+
+const ladder = ['persistent','ultra','max','xhigh','high','medium','low']
+
+export function lowerEfforts(effort        , supported          ) {
+  const index = ladder.indexOf(effort)
+  return index < 0 ? [] : ladder.slice(index+1).filter(level => !supported.length || supported.includes(level))
+}
+
+export function effortAdvice(effort        , supported          ) {
+  const alternatives = supported.length ? supported.filter(level => level !== effort) : lowerEfforts(effort,[])
+  return (alternatives.length ? ' Try --effort ' + alternatives.join(' or ') + '.' : '') +
+    ' Check orca-wf models or clear the effort to use the model default.'
+}
+
+export function dispatchModel(agent                , selected                    , effort                    ,
+  hostCall         , cwd        , explicitModel         ) {
+  let catalog
+  if (effort) {
+    try { catalog = probeModels(agent,cwd,hostCall).agents[agent] }
+    catch (error) {
+      // Named models can still be launched on hosts without catalog support.
+      catalog = {agent,models:[],error:String(error)}
+    }
+  }
+  const model = launchModel(agent,selected,effort,hostCall,cwd,catalog)
+  const choices = catalog && !catalog.error ? catalog.models : []
+  const match = choices.find(entry => entry.id === model)
+  if (!explicitModel && choices.length && !match) {
+    throw new ModelLookupError('Saved model ' + model + ' is missing from the Orca catalog. Check orca-wf models or pass --model.')
+  }
+  return {model,supported:match?.efforts.map(entry => entry.value) ?? []}
 }

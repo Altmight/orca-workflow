@@ -31,9 +31,10 @@ export function modelCatalog(agent                , row         )               
     if (nonempty(entry.description)) option.description = entry.description
     const values = new Set        ()
     for (const e of Array.isArray(entry.efforts) ? entry.efforts : []) {
-      if (!isRecord(e) || !nonempty(e.value) || values.has(e.value)) continue
-      values.add(e.value)
-      option.efforts.push({ value: e.value, label: nonempty(e.label) ? e.label : e.value })
+      const value = isRecord(e) ? e.value : e
+      if (!nonempty(value) || values.has(value)) continue
+      values.add(value)
+      option.efforts.push({ value, label: isRecord(e) && nonempty(e.label) ? e.label : value })
     }
     if (nonempty(entry.defaultEffort) && values.has(entry.defaultEffort)) option.defaultEffort = entry.defaultEffort
     catalog.models.push(option)

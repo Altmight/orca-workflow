@@ -14,7 +14,8 @@ import type { State, Task } from '../src/state.ts'
 import { authorize, escalatedEffort } from '../src/rework.ts'
 import { runnerResult } from '../src/verification.ts'
 import { baseline } from '../src/workspace.ts'
-import { workspaceKey } from '../../plugin/src/runtime.ts'
+import { updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
+import { presetProfile } from '../../plugin/src/collaboration.ts'
 
 const idle = {state:'succeeded',stage:'settled',activity:'idle',terminalState:'reclaimable',liveness:'live'}
 const flag = (args:string[],key:string) => args[args.indexOf(key)+1]
@@ -2652,6 +2653,147 @@ for (const negative of [
   assert.deepEqual([tasks.dev.status,tasks.dev.dispatchId,tasks.dev.orcaTaskId],['FROZEN','candidate','task'])
   assert.throws(()=>f.run('dispatch','dev','--cwd',f.cwd,'--task','next','--goal','work','--writable','src'),/FROZEN/)
   assert.equal(f.calls.length,1)
+})
+
+const helium = 'gemini-helium'
+const refusalFor = (effort:string) => 'Agent antigravity model gemini-helium does not support effort ' + effort + '.'
+const unsupported = (level='xhigh') => ({ok:false,error:{code:'invalid_argument',message:refusalFor(level)}})
+
+function scholar(t:TestContext, levels = ['low','medium','high','xhigh']) {
+  const f = setup(t)
+  const team = presetProfile('team')
+  updateConfig(config => {
+    config.botOverrides.scholar = 'team'
+    config.collaboration = {version:1,global:team,workspaces:{'bot:scholar':{
+      ...team,preset:'custom',roles:{...team.roles,dev:'antigravity'},roleModels:{dev:{model:helium,effort:'xhigh'}}
+    }}}
+  })
+  const probes:string[][] = []
+  const launch = (...extra:string[]) => execute(['dispatch','dev','--bot','scholar','--cwd',f.cwd,
+    '--task','dev','--goal','check','--writable','src',...extra],f.adapter,{},args => {
+    probes.push(args)
+    return {agent:'antigravity',models:[{id:helium,efforts:levels.map(value=>({value}))}]}
+  }) as Task
+  const efforts = () => f.calls.map(args => args.includes('--effort') ? flag(args,'--effort') : null)
+  return {...f,launch,probes,efforts}
+}
+
+test('scholar falls back after an over-advertised effort while retaining one reservation',t => {
+  const f = scholar(t)
+  const leases:string[] = []
+  f.mock['worker-start'] = () => {
+    const {tasks,locks} = f.state()
+    assert.equal(locks[f.cwd],'dev')
+    leases.push(tasks.dev.operationId!)
+    assert.equal(tasks.dev.effort,f.efforts().at(-1))
+    return leases.length === 1 ? unsupported() : {dispatchId:'launched',taskId:'task'}
+  }
+  const result = f.launch('--json')
+  assert.deepEqual(f.probes,[['agent','models','--agent','antigravity','--worktree','path:' + f.cwd]])
+  assert.deepEqual(f.efforts(),['xhigh','high'])
+  assert.equal(new Set(leases).size,1)
+  assert.deepEqual([result.collaborationSource,result.agent,result.model,result.effort],['bot:scholar','antigravity',helium,'high'])
+  assert.deepEqual(result.effortFallback,{requested:'xhigh',applied:'high',reason:refusalFor('xhigh'),source:'bot:scholar'})
+  const {tasks,frozen,audit} = f.state()
+  assert.deepEqual(tasks.dev.effortFallback,result.effortFallback)
+  assert.equal(tasks.dev.status,'active')
+  assert.equal(tasks.dev.operation,undefined)
+  assert.deepEqual(frozen,{})
+  assert.deepEqual(audit.map(row=>row.effortFallback),[result.effortFallback])
+})
+
+test('stderr-only explicit effort rejection reports the selection and releases the task without retry',t => {
+  const f = scholar(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const message = 'error: invalid_argument: ' + refusalFor('xhigh')
+  f.write('orchestration','console.error(' + JSON.stringify(message) + ');process.exitCode=1')
+  f.mock['worker-start'] = () => orca(f.calls.at(-1)!,f.cwd)
+  assert.throws(()=>f.launch('--effort','xhigh'),(error:Error) => {
+    assert.ok(error.message.includes(message))
+    assert.match(error.message,/--effort .*high.*collaborationSource=bot:scholar agent=antigravity model=gemini-helium effort=xhigh effortSource=cli/)
+    return true
+  })
+  assert.deepEqual(f.efforts(),['xhigh'])
+  assert.deepEqual(f.state(),{tasks:{},locks:{},frozen:{},audit:[]})
+  delete f.mock['worker-start']
+  assert.equal(f.launch('--effort','high').status,'active')
+})
+
+test('catalog validation rejects explicit effort before launch and picks the next advertised saved level',t => {
+  const f = scholar(t,['low','medium'])
+  assert.throws(()=>f.launch('--effort','xhigh'),/catalog.*--effort low or medium.*bot:scholar/)
+  assert.deepEqual(f.calls,[])
+  const result = f.launch()
+  assert.deepEqual(f.efforts(),['medium'])
+  assert.equal(result.effortFallback?.applied,'medium')
+  assert.match(result.effortFallback!.reason,/catalog/)
+})
+
+test('a stale recipe model fails before reservation and can be overridden without losing effort provenance',t => {
+  const f = scholar(t,['low','medium'])
+  writeFileSync(join(f.home,'recipes.json'),JSON.stringify({recipes:{legacy:{
+    description:'legacy profile',model:'retired',effort:'persistent'
+  }}}))
+  assert.throws(()=>f.launch('--recipe','legacy'),/Saved model retired.*collaborationSource=bot:scholar.*effortSource=recipe:legacy/)
+  assert.deepEqual(f.calls,[])
+  const result = f.launch('--recipe','legacy','--model',helium)
+  assert.deepEqual(f.efforts(),['medium'])
+  assert.equal(result.effortFallback?.source,'recipe:legacy')
+})
+
+test('an unavailable catalog still permits a named model and an exact refusal of its legacy effort',t => {
+  const f = setup(t)
+  updateConfig(config => { config.profiles.dev = {model:'custom',effort:'ultra'} })
+  f.mock['worker-start'] = () => {
+    if (f.calls.length === 1) throw new Error('error: invalid_argument: Agent codex model custom does not support effort ultra.')
+    return {dispatchId:'d',taskId:'t'}
+  }
+  const result = execute(['dispatch','dev','--cwd',f.cwd,'--task','dev','--goal','work','--writable','src'],
+    f.adapter,{},()=>{throw new Error('offline')}) as Task
+  assert.equal(result.effort,'max')
+  assert.equal(result.effortFallback?.source,'profiles.dev')
+})
+
+test('saved effort has at most two retries with the last using the model default',t => {
+  const f = scholar(t)
+  f.mock['worker-start'] = () => {
+    const effort = f.efforts().at(-1)
+    if (effort) throw new Error(refusalFor(effort))
+    return {dispatchId:'launched',taskId:'task'}
+  }
+  const result = f.launch()
+  assert.deepEqual(f.efforts(),['xhigh','high',null])
+  assert.equal(result.effort,undefined)
+  assert.equal(result.effortFallback?.applied,null)
+  assert.deepEqual(f.state().audit.map(row=>row.effortFallback?.applied),['high',null])
+})
+
+for (const extra of [{cause:{errors:['EPIPE']}},{dispatchId:'candidate'},{taskId:'native'},{liveness:'live'},
+  {result:{accepted:true}},{status:'running'}]) {
+  test('unsupported effort cannot override contradictory launch evidence ' + JSON.stringify(extra),t => {
+    const f = scholar(t)
+    f.mock['worker-start'] = () => ({...unsupported(),...extra})
+    assert.throws(()=>f.launch(),/FROZEN.*collaborationSource=bot:scholar/)
+    assert.deepEqual(f.efforts(),['xhigh'])
+    assert.equal(f.state().locks[f.cwd],'dev')
+  })
+}
+
+test('unrelated validation and echoed diagnostics never trigger an effort retry',t => {
+  const f = scholar(t)
+  f.mock['worker-start'] = () => ({...unsupported('medium'),spec:refusalFor('xhigh')})
+  assert.throws(()=>f.launch(),/invalid_argument/)
+  assert.deepEqual(f.efforts(),['xhigh'])
+  assert.deepEqual(f.state().tasks,{})
+})
+
+test('transport loss after a downgrade freezes the attempted effort and reservation',t => {
+  const f = scholar(t)
+  f.mock['worker-start'] = () => f.calls.length === 1 ? unsupported() : {ok:false,error:'EPIPE'}
+  assert.throws(()=>f.launch(),/FROZEN.*effort=high/)
+  assert.deepEqual(f.efforts(),['xhigh','high'])
+  assert.equal(f.state().tasks.dev.effortFallback?.applied,'high')
+  assert.equal(f.state().locks[f.cwd],'dev')
 })
 
 test('definite refusal releases the reservation and negative receipts never launch',t => {

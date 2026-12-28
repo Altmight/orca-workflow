@@ -4,7 +4,7 @@ export const help = [
   'orca-wf <command> [--json]',
   '  models [--agent antigravity|codex|dsh] [--workspace path] [--json]',
   '  recipes [--cwd path] [--json]',
-  '  mode [show|set team|duo|off] [--workspace path|id] [--bot lead|scholar]',
+  '  mode [show|set team|duo|off] [--workspace path|id OR --bot lead|scholar]',
   '  dispatch research --cwd abs --task id --goal text [--item n] [--worktree selector]',
   '  dispatch dev --cwd abs --task id --goal text [--recipe name] [--writable paths...] [--delegation auto|required|forbidden]',
   '    [--max-rework n] [--criteria text]',
@@ -24,7 +24,7 @@ export const help = [
   '  Rework, finish and advance accept [--fresh] [--escalate] [--model id] [--effort level].',
   '  authorize-rework id --gate id --reason text',
   '  stop id [--reason text] | unfreeze id --reason text',
-  '  status [--full] [--workspace path] [--active] [--limit n]',
+  '  status [--full] [--workspace path OR --bot lead|scholar] [--active] [--limit n]',
   '  prune [--older-than 7d|24h|30m] [--all] [--dry-run] [--keep-audit n]',
   '  sync [--workspace path]',
   '  sync-orca [--bot lead|scholar] [--apply] [--json] (read-only unless --apply)',
@@ -97,7 +97,6 @@ export function parse(args: string[]) {
   }
   if (positionals[0] === 'sync-orca') {
     if (positionals.length !== 1) throw new Error('Unexpected argument')
-    if (options.bot && !['lead','scholar'].includes(options.bot)) throw new Error('Unknown bot')
     if (writable.length || Object.keys(options).some(key => !['bot','apply','json',...guards].includes(key))) {
       throw new Error('Expected sync-orca [--bot lead|scholar] [--apply] [--json]')
     }
@@ -127,11 +126,15 @@ export function parse(args: string[]) {
     finish:'review-task auto-rework note report-file fresh escalate model effort criteria',
     accept:'note manual-override reason workspace bot',resume:'',reconcile:'reason',
     rework:'feedback feedback-file criteria fresh escalate model effort',
-    'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason',status:'full workspace active limit',
+    'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason',status:'full workspace bot active limit',
     prune:'older-than all dry-run keep-audit',sync:'workspace',
     'sync-orca':'bot apply expected-current expected-desired expected-model expected-effort',checkpoint:'cwd summary next'
   }
   const command = positionals[0] === 'dispatch' ? positionals.slice(0,2).join(' ') : positionals[0]
+  if (options.bot && options.workspace) {
+    throw new Error('Choose one scope. Use --bot <name> for a bot-level override or --workspace <path> for a workspace override.')
+  }
+  if (options.bot && !['lead','scholar'].includes(options.bot)) throw new Error('Unknown bot')
   if (command === 'dispatch review' && options['goal-file']) throw new Error('Unsupported option --goal-file for review. Use --criteria')
   if (Object.hasOwn(allowed,command)) {
     const keys = new Set(['json',...allowed[command].split(' ')])
