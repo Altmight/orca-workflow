@@ -393,7 +393,7 @@ function replacementEvidence(reserved: Task, candidate: Candidate) {
 // budget, leave the receipt beside state.json for the next holder of this
 // exact reservation. A stale receipt cannot be applied to another operation.
 export function failReservation(reserved: Task, error: unknown, uncertain: boolean,
-  started?: Candidate, context?:string): never {
+  started?: Candidate, context?:string, audit?: { action: string; reason: string }): never {
   // Only an initial dispatch reserves worker-start. A rework can send or
   // launch, so only its explicit launch receipt can supply replacement IDs.
   const launchError = reserved.operation === 'worker-start' ? error as typeof started : undefined
@@ -417,10 +417,13 @@ export function failReservation(reserved: Task, error: unknown, uncertain: boole
       const t = task(state,reserved.id)
       if (t.operationId !== reserved.operationId) throw new Error('Reservation replaced')
       if (uncertain) applyRecovery(state,t,recovery)
-      else if (reserved.operation === 'worker-start') {
-        delete state.tasks[t.id]
-        release(state,t)
-      } else clearReservation(t)
+      else {
+        if (reserved.operation === 'worker-start') {
+          delete state.tasks[t.id]
+          release(state,t)
+        } else clearReservation(t)
+        if (audit) state.audit.push({at:new Date().toISOString(),task:reserved.id,action:audit.action,reason:audit.reason})
+      }
     })
   } catch (commitError) {
     recovery.reason += '. Could not commit: ' + String(commitError)

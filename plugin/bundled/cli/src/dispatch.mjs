@@ -7,7 +7,7 @@ import { collaborators, missingTeamReviewer,                            } from '
 
 import { dispatchModel, effortAdvice, lowerEfforts } from './models.mjs'
 import { resolveRecipe } from './recipes.mjs'
-import {               AmbiguousRepo, currentWorktree, orca, orcaCli, resolveOrcaRepoForCwd, selectorPath, startWorker, UncertainStart, UnsupportedEffort } from './orca-adapter.mjs'
+import {               AmbiguousRepo, ConfirmedStartFailure, currentWorktree, orca, orcaCli, resolveOrcaRepoForCwd, selectorPath, startWorker, UncertainStart, UnsupportedEffort } from './orca-adapter.mjs'
 import { reviewContract } from './finish.mjs'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.mjs'
 import { prepareVerification } from './verification.mjs'
@@ -363,6 +363,11 @@ export function dispatch(input                          , config               ,
       s.tasks[id] = record
     })
   } catch (error) {
+    if (!record.dispatchId && error instanceof ConfirmedStartFailure) {
+      const detail = error.message + ' (' + description(record.effort) + ')'
+      failReservation(reservation,new Error(detail,{cause:error}),false,undefined,undefined,
+        {action:'start-failed-clean',reason:detail})
+    }
     const uncertain = Boolean(record.dispatchId) || error instanceof UncertainStart
     failReservation(reservation,error,uncertain,{dispatchId:record.dispatchId,taskId:record.orcaTaskId,path:record.cwd},
       description(record.effort))

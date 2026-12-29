@@ -38,7 +38,9 @@ export function parseReviewVerdict(text        )                            {
   if (!last) return
   const trailing = text.slice(last.index + last[0].length)
   if (opening.test(trailing)) throw new Error('Malformed ORCA_WF_REVIEW_JSON fence')
-  if (trailing.trim()) throw new Error('Superseded or retracted ORCA_WF_REVIEW_JSON verdict')
+  if (trailing.trim()) {
+    throw new Error('Superseded or retracted ORCA_WF_REVIEW_JSON verdict (trailing text after the closing fence is disallowed; put only the fenced ORCA_WF_REVIEW_JSON block at the end of the reply or --report-file)')
+  }
   let data
   try { data = JSON.parse(last[1]) }
   catch { throw new Error('Invalid JSON in ORCA_WF_REVIEW_JSON block') }

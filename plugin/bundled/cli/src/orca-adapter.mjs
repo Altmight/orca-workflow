@@ -1431,6 +1431,27 @@ export class UncertainStart extends Error {
 
 export class RetryWorktreeConflict extends UncertainStart {}
 
+export class ConfirmedStartFailure extends Error {
+  dispatchId
+  taskId
+  attempts
+  released
+  detail
+  constructor(info                                                                                               , options               ) {
+    const message = 'Confirmed startFailed at dispatch_input after ' + info.attempts + ' attempt' + (info.attempts === 1 ? '' : 's') +
+      ' (released=' + info.released + ', no workspace lock frozen' +
+      (info.dispatchId ? ', dispatchId=' + info.dispatchId : '') +
+      (info.taskId ? ', taskId=' + info.taskId : '') + '): ' + info.detail
+    super(message, options)
+    this.name = 'ConfirmedStartFailure'
+    this.dispatchId = info.dispatchId
+    this.taskId = info.taskId
+    this.attempts = info.attempts
+    this.released = info.released
+    this.detail = info.detail
+  }
+}
+
 export class UnsupportedEffort extends Error {}
 
 // Match the complete diagnostic against this invocation. Never search serialized
@@ -1544,13 +1565,45 @@ function startOnce(call         , args          , cwd        ) {
 
 
 const MAX_START_RETRIES = 2
-const START_RETRY_BACKOFF_MS = [1500, 3000]
+const START_RETRY_BACKOFF_MS = [6000, 15000]
 
-function startRetryDelayMs(retryIndex        ) {
+function startFailureDetail(payload         )                     {
+  let detail
+  scanOrcaValues(payload,(value,key) => {
+    if (detail) return
+    if (['lastError','message','reason','error'].includes(key) && typeof value === 'string' && value.trim()) {
+      detail = value.trim()
+    }
+  },(owner,key,value) => {
+    if (owner instanceof Error && key === 'message' && getOuterEnvelope(owner)) return 'skip'
+    return value && typeof value === 'object' && !START_BRANCHES.has(key) ? 'skip' : true
+  },true)
+  return detail
+}
+
+function confirmedReleasedPayload(payload         )          {
+  let released = false
+  scanOrcaValues(payload,(value,key) => {
+    if ((key === 'terminalState' && normalizeLifecycle(value) === 'released') ||
+        (key === 'released' && value === true)) released = true
+  },(owner,key,value) => {
+    if (owner instanceof Error && key === 'message' && getOuterEnvelope(owner)) return 'skip'
+    return value && typeof value === 'object' && !START_BRANCHES.has(key) ? 'skip' : true
+  },true)
+  return released
+}
+
+export function startRetryDelayMs(retryIndex        ) {
+  const listRaw = process.env.ORCA_WF_START_RETRY_DELAYS_MS
+  if (listRaw !== undefined) {
+    const parsed = listRaw.split(',').map(part => Number(part.trim()))
+      .filter(n => Number.isFinite(n) && n >= 0).map(n => Math.min(n, 30000))
+    if (parsed.length) return parsed[retryIndex] ?? parsed.at(-1)
+  }
   const raw = process.env.ORCA_WF_START_RETRY_DELAY_MS
   if (raw !== undefined) {
     const parsed = Number(raw)
-    if (Number.isFinite(parsed) && parsed >= 0) return Math.min(parsed, 15000) * (retryIndex + 1)
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.min(parsed, 30000) * (retryIndex + 1)
   }
   return START_RETRY_BACKOFF_MS[retryIndex] ?? START_RETRY_BACKOFF_MS.at(-1)
 }
@@ -1582,7 +1635,7 @@ export function startWorker(call         , args          , cwd        , beforeRe
     try {
       started = startOnce(call,currentArgs,cwd)
     } catch (error) {
-      if (retryCount >= MAX_START_RETRIES || !beforeRetry || !(error instanceof UncertainStart)) {
+      if (!beforeRetry || !(error instanceof UncertainStart)) {
         if (retryCount === 0 || error instanceof UncertainStart) throw error
         throw new UncertainStart('Startup retry failed: ' + String(error),{cause:error})
       }
@@ -1689,6 +1742,12 @@ export function startWorker(call         , args          , cwd        , beforeRe
         }
       }
 
+      if (retryCount >= MAX_START_RETRIES) {
+        const detail = startFailureDetail(report) ?? error.message
+        const released = residual || !dispatchId || confirmedReleasedPayload(report)
+        throw new ConfirmedStartFailure({dispatchId,taskId,attempts:retryCount + 1,released,detail},{cause:error})
+      }
+
       if (dispatchId && taskId) {
         seenDispatches.add(dispatchId)
         lockedTaskId ??= taskId
@@ -1706,6 +1765,10 @@ export function startWorker(call         , args          , cwd        , beforeRe
         if (call === orca) {
           const delay = startRetryDelayMs(retryCount)
           if (delay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,delay)
+          if (option('--agent') === 'antigravity') {
+            try { orcaCli(['agent','models','--agent','antigravity'],cwd,{singleAttempt:true}) }
+            catch { /* Best-effort catalog warm-up before retry. */ }
+          }
         }
         beforeRetry(dispatchId,taskId)
       } catch { throw error }

@@ -1,4 +1,4 @@
-import { checkWorkerWorktree, retryConfirmed, nativeId, selectorPath, settlement, showWorker, startWorker, UncertainStart, workerWorktree,              } from './orca-adapter.mjs'
+import { checkWorkerWorktree, ConfirmedStartFailure, retryConfirmed, nativeId, selectorPath, settlement, showWorker, startWorker, UncertainStart, workerWorktree,              } from './orca-adapter.mjs'
 import { activeDev, assertUnchanged, available, checkFrozen, clearReservation, failReservation, invalidateReviews, isFrozen, reserve, rotateWorker, startRetry, task, transaction, WorkerConflict,                       } from './state.mjs'
 import { assertWritableScope, baseline, directory, gitRoot, overlaps } from './workspace.mjs'
 import { dispatchModel } from './models.mjs'
@@ -114,6 +114,9 @@ export function resume(id        , call         , hostCall         ) {
       return current
     })
   } catch (error) {
+    if (!started && error instanceof ConfirmedStartFailure) {
+      failReservation(worker,error,false,undefined,undefined,{action:'start-failed-clean',reason:error.message})
+    }
     const candidate = started ?? (error instanceof UncertainStart ? error : undefined)
     failReservation(worker,error,Boolean(candidate),candidate && {...candidate,verifiedId})
   }

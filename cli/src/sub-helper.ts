@@ -10,7 +10,7 @@ import type { parse } from './arguments.ts'
 import { preflight, type CollaborationFor } from './dispatch.ts'
 import { lastHelperReply, readReviewPages } from './finish.ts'
 import { effortAdvice, helperCatalog, lowerEfforts } from './models.ts'
-import { type Adapter, checkWorkerIdentity, checkWorkerWorktree, delivery, orca, selectorPath, settlement, showWorker,
+import { type Adapter, checkWorkerIdentity, checkWorkerWorktree, ConfirmedStartFailure, delivery, orca, selectorPath, settlement, showWorker,
   startWorker, UncertainStart, UnsupportedEffort, workerFailureExit, workerWorktree } from './orca-adapter.ts'
 import { checkHelperInstalled } from './preflight.ts'
 import { assertNoHelperWriter, assertUnchanged, assertWorkerAvailable, available, checkFrozen, clearReservation,
@@ -195,14 +195,16 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
     checkingAgent = true
     const live = (call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1'
     if (live && t.agent !== 'antigravity') checkHelperInstalled(t.agent,host)
+    const bareAntigravity = t.agent === 'antigravity' && !t.model && !t.effort
     let choice: ReturnType<typeof helperCatalog>
     try { choice = helperCatalog(t.agent,t.model,!!t.fallbackUsed,host,t.cwd) }
     catch (error) {
-      if (!t.model || t.fallbackUsed || t.effort || (t.agent === 'dsh' && unavailable(error))) throw error
+      if ((!t.model && !bareAntigravity) || t.fallbackUsed || t.effort || (t.agent === 'dsh' && unavailable(error))) throw error
       choice = {model:t.model,supported:[],safeEffort:undefined}
     }
-    const {model,supported,safeEffort} = choice
-    if (t.model && !t.effort && safeEffort) {
+    const {supported,safeEffort} = choice
+    const model = bareAntigravity && !supported.length ? undefined : choice.model
+    if ((t.model || (bareAntigravity && model && supported.length)) && !t.effort && safeEffort) {
       t.effort = safeEffort
       t.effortSource = 'model-default'
     }
@@ -260,7 +262,7 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
       let started
       try { started = launch() }
       catch (error) {
-        if (!checkingAgent || t.agent !== 'dsh' || error instanceof UncertainStart || error instanceof UnsupportedEffort || !unavailable(error)) throw error
+        if (!checkingAgent || t.agent !== 'dsh' || error instanceof UncertainStart || error instanceof ConfirmedStartFailure || error instanceof UnsupportedEffort || !unavailable(error)) throw error
         t.fallbackUsed = true
         t.fallbackReason = compact(errorSignals(error),180)
         t.agent = 'codex'
@@ -300,6 +302,7 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
         return {...t,status:'FROZEN' as const,note:compact(failure)}
       }
     }
+    const action = error instanceof ConfirmedStartFailure ? 'start-failed-clean' : 'helper-failure'
     t.note = reason
     t.status = 'stopped'
     delete t.manifest
@@ -310,7 +313,7 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
       assertUnchanged(current,lease)
       clearReservation(current)
       Object.assign(current,t,route(t))
-      s.audit.push({at:at(),task:t.id,action:'helper-failure',reason,...route(t)})
+      s.audit.push({at:at(),task:t.id,action,reason,...route(t)})
     })
     return t
   }

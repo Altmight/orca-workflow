@@ -170,7 +170,7 @@ orca-wf status
 
 在五张角色卡分别选代理和模型。模型支持时还可选思考深度（effort）。例如，在「轻量执行协作者」卡选择 DSH 并让模型跟随默认，即优先使用 Flash。用「刷新模型」重新获取目录，用「跟随默认」清除对应覆盖。切换代理会清空该角色原有模型选择。点「保存当前工作区覆盖」或「保存全局默认」，回到「分工与状态」检查。需要撤销本地覆盖时选「恢复继承全局默认」。
 
-指定模型但未设置 effort 时，CLI 会显式传入模型目录的安全默认值，避免继承桌面端的全局 `xhigh`。默认值缺失或过高时优先选 `high`，不支持时用目录中的首个档位，任务记录为 `effortSource: "model-default"`。目录不可用或没有可选档位时省略 `--effort`。
+指定模型但未设置 effort，或以默认设置启动 `antigravity`（模型与 effort 均未指定）时，CLI 会先探测并预热模型目录：对裸 `antigravity` 自动锁定默认模型并显式传入安全默认 effort（优先 `high`，避免继承桌面端的全局 `xhigh`），任务记录为 `effortSource: "model-default"`。目录不可用、返回空列表或默认模型无可选档位时优雅降级并省略对应参数；Codex/DSH 默认模型行为保持不变。
 
 CLI 的 `mode set` 仅接受 `team`、`duo`、`off`。**CUSTOM 在侧栏设置**。下例把当前目录的绝对路径作为工作区，请在目标项目根目录执行。`"$PWD"` 在 PowerShell、Bash 和 Zsh 中均可使用。
 
@@ -316,7 +316,7 @@ orca plugin list
 | 已保存的模型不支持某个 effort | 派工会尝试较低的可用档位或模型默认值。显式传入不支持的 `--effort` 会报错。用 `orca-wf models` 查询可选项。模型本身已下架时请重新选择。 |
 | PowerShell 找不到命令或路径被拆开 | 检查 `PATH`，可直接用 `orca-wf.cmd`。含空格的路径加双引号，长目标可用 `--goal-file` 指向 UTF-8 文件。若侧栏找不到 Node，可将 `ORCA_WF_NODE` 设为 Node 可执行文件的绝对路径。 |
 | 代理崩溃或连接中断 | 运行 `orca-wf status --full --json`，用其中的 `dispatchId` 查询 `orca orchestration worker-show --dispatch <dispatchId> --json`。核对工作树、变更和写入归属。对已确认退出且失败或仅有退出证据的活跃 Dev、Research、Sub-research、Review 任务使用 `orca-wf resume <task-id>`。审阅快照变更后，先停止旧审阅再重新派审。仍在运行、用户取消或退出不明时不要重启。冻结任务先按[恢复指南](cli/README.md#recover-a-worker-or-reservation)核查。 |
-| `dispatch_input` 阶段出现 `startFailed` | 启动时若能确认输入尚未送达且没有存活的代理，CLI 最多自动重试两次（审计记录为 `startRetry`）；若 Orca 仅残留匹配的失败终端（`residualResources`），CLI 会先核验工作区绑定并执行 `worker-release` 与 `worker-show` 确认退出后再退避重试。释放失败、状态矛盾或重试耗尽会立即冻结并保留归属。若派工返回后才发现失败，请按上行核实后恢复。 |
+| `dispatch_input` 阶段出现 `startFailed` | 启动时若能确认输入尚未送达且没有存活的代理，CLI 最多自动重试两次（审计记录为 `startRetry`，live 默认退避 `[6000, 15000]` ms，并对 `antigravity` 做最佳努力目录预热）；若 Orca 仅残留匹配的失败终端（`residualResources`），CLI 会先核验工作区绑定并执行 `worker-release` 与 `worker-show` 确认退出后再退避重试。若三次均确认为 `dispatch_input` `startFailed` 且最终残留终端已确认释放并校验无残留，CLI 会清理预约与写锁并记录 `start-failed-clean`，不再冻结工作区；仅当释放失败、`worker-show` 矛盾、非终端残留或状态不明时仍 fail-closed 冻结并保留归属。若派工返回后才发现失败，请按上行核实后恢复。 |
 
 ## 仓库导航
 

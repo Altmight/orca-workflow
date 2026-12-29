@@ -93,15 +93,22 @@ retry and keeps the workspace locked until the conflict is resolved.
 
 If Orca reports a definite pre-input `startFailed` at `dispatch_input` during
 launch, the CLI retries up to twice under the same reservation with bounded
-backoff and logs `startRetry`. When Orca leaves only a matching failed terminal
-in `residualResources`, the CLI verifies the worktree or `folder:<id>` workspace
+backoff (`[6000, 15000]` ms live default, overridable via
+`ORCA_WF_START_RETRY_DELAYS_MS` or `ORCA_WF_START_RETRY_DELAY_MS`, plus a
+best-effort `antigravity` catalog warm-up between live retries) and logs
+`startRetry`. When Orca leaves only a matching failed terminal in
+`residualResources`, the CLI verifies the worktree or `folder:<id>` workspace
 binding first, runs `worker-release` and `worker-show` to confirm exited
 `failed`/`dispatch_input` state with no remaining residuals, and only then
 retries via `worker-start --task <native-task> --retry-of <dispatch>`.
-Conflicting liveness, transport errors, non-terminal or mismatched residuals,
-uncertain cleanup, release failures or exhausted retries freeze ownership for
-inspection. Cancellation always blocks resume, even when Orca also reports a
-failed startup stage.
+If all retries are exhausted on confirmed `dispatch_input` `startFailed`, the
+CLI still releases and `worker-show`-verifies any final matching residual
+terminal; once zero live workers and zero residuals are confirmed, it cleans up
+the pending reservation and write lock without freezing the workspace and logs
+`start-failed-clean`. Conflicting liveness, transport errors, non-terminal or
+mismatched residuals, uncertain cleanup, release failures or contradictory
+`worker-show` evidence still freeze ownership for inspection. Cancellation
+always blocks resume, even when Orca also reports a failed startup stage.
 
 Before a native retry, the CLI checks the original worker's workspace against
 the recorded worktree. A known worktree ID must match. For a path-based
@@ -190,12 +197,16 @@ from `provider/model` or a JSON ID such as `["deepseek-account","deepseek-flash"
 For `deepseek-official`, supply a nonblank `DEEPSEEK_API_KEY` or a populated
 `refs.DEEPSEEK_API_KEY` in `.credentials.yaml`. Empty and null references fail preflight.
 
-When a named model has no configured effort, dispatch explicitly supplies
-the catalog's safe default to prevent inheritance of the desktop's global
-`xhigh`. A missing or excessive default (`xhigh`, `ultra`, `max`, `persistent`)
-selects `high` when supported, then the first advertised level otherwise.
-The task records `effortSource: "model-default"`. With no usable catalog
-entry or no effort options, the CLI omits `--effort`. Agent defaults are unchanged.
+When a named model has no configured effort—or when `antigravity` is launched
+with both model and effort left unset—dispatch probes the catalog (also warming
+up Orca's Antigravity catalog) and explicitly pins the default model (for bare
+`antigravity`) and the catalog's safe default effort to prevent inheritance of
+the desktop's global `xhigh`. A missing or excessive default (`xhigh`, `ultra`,
+`max`, `persistent`) selects `high` when supported, then the first advertised
+level otherwise. The task records `effortSource: "model-default"`. With no
+usable catalog entry or no effort options, the CLI degrades gracefully and omits
+`--model` (for bare `antigravity`) and `--effort`. Non-Antigravity agent
+defaults are unchanged.
 
 Dispatch JSON and launch errors include `collaborationSource`, agent, model,
 effort and `effortSource`. Saved efforts are checked against the workspace

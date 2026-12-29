@@ -83,8 +83,9 @@ function modelOptions(model                    , options                        
   const entry = options.find(m => m.id === model)
   const supported = entry?.efforts.map(e => e.value) ?? []
   const preferred = entry?.defaultEffort
-  const safeEffort = preferred && !['xhigh','ultra','max','persistent'].includes(preferred)
-    ? preferred : supported.includes('high') ? 'high' : supported.at(0)
+  const safeEffort = !supported.length ? undefined
+    : preferred && !['xhigh','ultra','max','persistent'].includes(preferred) && supported.includes(preferred)
+      ? preferred : supported.includes('high') ? 'high' : supported.at(0)
   return {model,supported,safeEffort}
 }
 
@@ -151,20 +152,26 @@ export function dispatchModel(agent                , selected                   
   hostCall         , cwd        , explicitModel         ) {
   let catalog
   let lookupFailed = false
-  if (effort || selected?.trim()) {
+  const bareAntigravity = agent === 'antigravity' && !selected?.trim() && !effort?.trim()
+  if (effort || selected?.trim() || bareAntigravity) {
     try { catalog = probeModels(agent,cwd,hostCall).agents[agent] }
     catch (error) {
-      // Named models can still be launched on hosts without catalog support.
+      // Named models and bare Antigravity defaults can still be launched on hosts without catalog support.
       lookupFailed = true
       catalog = {agent,models:[],error:String(error)}
     }
   }
-  const model = launchModel(agent,selected,effort,hostCall,cwd,catalog)
   const choices = catalog && !catalog.error ? catalog.models : []
+  let model = launchModel(agent,selected,effort,hostCall,cwd,catalog)
+  if (bareAntigravity && choices.length) {
+    const fallbackId = defaultModel(catalog )
+    const entry = choices.find(m => m.id === fallbackId)
+    if (fallbackId && entry?.efforts.length) model = fallbackId
+  }
   if (effort && !explicitModel && choices.length && !choices.some(entry => entry.id === model)) {
     throw new ModelLookupError('Saved model ' + model + ' is missing from the Orca catalog. Check orca-wf models --agent ' + agent + ' --json or pass --model.')
   }
-  const catalogWarning = catalog && !choices.length && (!lookupFailed || transient(catalog.error, 'model-row'))
+  const catalogWarning = !bareAntigravity && catalog && !choices.length && (!lookupFailed || transient(catalog.error, 'model-row'))
     ? catalogDiagnostic(agent, catalog) : undefined
   return {...modelOptions(model,choices), catalogWarning}
 }

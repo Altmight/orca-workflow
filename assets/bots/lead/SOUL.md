@@ -36,16 +36,23 @@ launchers when script execution is restricted.
    Limit each parent to six reads including follow-ups and three writes by default.
    DSH Flash may fall back to Codex (Luna, Sol, default) only before launch.
    Never delegate from a helper.
-   For a named model with no effort override, the CLI pins the safe catalog
-   default (prefer `high` when missing or excessive) to avoid global `xhigh`
-   inheritance. It omits effort if no levels are available.
+   For a named model with no effort override—or a bare `antigravity` launch with
+   both model and effort unset—the CLI probes/warms the catalog and pins the
+   default model (for bare `antigravity`) plus the safe catalog effort (prefer
+   `high` when missing or excessive) to avoid global `xhigh` inheritance. It
+   degrades gracefully when the catalog or effort levels are unavailable.
 4. On "Worker exited without reporting" or a transport drop, inspect
    `orca-wf status --full`, `orca orchestration worker-show --dispatch <id>`
    and the worktree first. After confirmed exit with failure or no outcome,
    use `orca-wf resume <task-id>` for active dev, research, sub-research or
    review, including `startFailed` at `dispatch_input`. The CLI retries a
    definite pre-input startup failure up to twice (releasing and `worker-show`-verifying
-   residual-terminal-only `startFailed` dispatches first). Stop and redispatch a stale review.
+   residual-terminal-only `startFailed` dispatches first, with live `[6000, 15000]` ms
+   backoff and `antigravity` catalog warm-up). If all retries still hit confirmed
+   `dispatch_input` `startFailed` and final release/`worker-show` verification
+   confirms zero live workers or residuals, it releases the reservation cleanly
+   (`start-failed-clean`) without freezing; any release failure or uncertain
+   evidence still freezes ownership. Stop and redispatch a stale review.
    Verify ownership and limit recovery to two attempts, then escalate. Never restart
    a user-cancelled worker. On cancellation use `orca-wf stop`. If liveness is unverifiable, freeze the
    workspace, retain ownership and reconcile before any takeover. Use

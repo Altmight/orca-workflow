@@ -8,8 +8,8 @@ import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, r
 import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { execute } from '../src/commands.ts'
-import { extractReviewVerdict, readReviewPages } from '../src/finish.ts'
-import { delivery, exitConfirmed, getOuterEnvelope, isReleasableStartFailed, isRetryableStartFailed, isSettledReclaimable, orca, receipt, requireRelease, retryConfirmed, reviewSettled, settlement, type Adapter, type orcaCli } from '../src/orca-adapter.ts'
+import { extractReviewVerdict, parseReviewVerdict, readReviewPages } from '../src/finish.ts'
+import { ConfirmedStartFailure, delivery, exitConfirmed, getOuterEnvelope, isReleasableStartFailed, isRetryableStartFailed, isSettledReclaimable, orca, receipt, requireRelease, retryConfirmed, reviewSettled, settlement, startRetryDelayMs, type Adapter, type orcaCli } from '../src/orca-adapter.ts'
 import type { State, Task } from '../src/state.ts'
 import { authorize, escalatedEffort } from '../src/rework.ts'
 import { runnerResult } from '../src/verification.ts'
@@ -3095,8 +3095,18 @@ for (const repeated of [false,true]) test('synchronous startFailed retries up to
       {taskId:'native',dispatchId:'launched',worktreePath:f.cwd}
   }
   if (repeated) {
-    assert.throws(()=>f.dev(),/FROZEN/)
-    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.throws(()=>f.dev(),(error:unknown) => {
+      assert.ok(error instanceof Error)
+      assert.match(error.message,/Confirmed startFailed at dispatch_input after 3 attempts \(released=true, no workspace lock frozen/)
+      assert.ok(error.cause instanceof ConfirmedStartFailure)
+      assert.equal(error.cause.attempts,3)
+      assert.equal(error.cause.released,true)
+      return true
+    })
+    assert.equal(f.state().tasks.dev,undefined)
+    assert.equal(f.state().locks[f.cwd],undefined)
+    assert.deepEqual(f.state().frozen,{})
+    assert.equal(f.state().audit.filter(a=>a.action==='start-failed-clean').length,1)
   } else assert.equal(f.dev().dispatchId,'launched')
   assert.equal(leases.length,repeated ? 3 : 2)
   assert.equal(new Set(leases).size,1)
@@ -4863,7 +4873,7 @@ for (const kind of ['folder','repo'] as const) test('residual-terminal startFail
   assert.equal(f.state().audit.filter(a=>a.action==='startRetry').length,2)
 })
 
-test('residual-terminal startFailed freezes after exhausting 2 retries and via real adapter nonzero exit',t => {
+test('residual-terminal startFailed releases 3rd residual cleanly without freezing and warms up live antigravity retries',t => {
   const f = setup(t)
   const workspace = 'folder:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
   let starts = 0
@@ -4877,16 +4887,41 @@ test('residual-terminal startFailed freezes after exhausting 2 retries and via r
     const n = id.split('_').at(-1)
     return realPostReleaseShow(id,'task_cap','structworker_' + n,workspace)
   }
-  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.throws(()=>f.dev(),(error:unknown) => {
+    assert.ok(error instanceof Error)
+    assert.match(error.message,/Confirmed startFailed at dispatch_input after 3 attempts \(released=true, no workspace lock frozen, dispatchId=ctx_fail_3, taskId=task_cap\)/)
+    assert.ok(error.cause instanceof ConfirmedStartFailure)
+    assert.equal(error.cause.dispatchId,'ctx_fail_3')
+    assert.equal(error.cause.taskId,'task_cap')
+    assert.equal(error.cause.attempts,3)
+    assert.equal(error.cause.released,true)
+    return true
+  })
   assert.equal(starts,3)
-  assert.equal(f.state().tasks.dev.status,'FROZEN')
-  assert.equal(f.state().tasks.dev.dispatchId,'ctx_fail_3')
+  assert.deepEqual(f.calls.map(c=>c[0]),[
+    'worker-start','worker-release','worker-show',
+    'worker-start','worker-release','worker-show',
+    'worker-start','worker-release','worker-show'
+  ])
+  assert.equal(flag(f.calls[7],'--dispatch'),'ctx_fail_3')
+  assert.equal(flag(f.calls[8],'--dispatch'),'ctx_fail_3')
+  assert.equal(f.state().tasks.dev,undefined)
+  assert.equal(f.state().locks[f.cwd],undefined)
+  assert.deepEqual(f.state().frozen,{})
   assert.equal(f.state().audit.filter(a=>a.action==='startRetry').length,2)
+  assert.equal(f.state().audit.filter(a=>a.action==='start-failed-clean').length,1)
+  assert.equal(startRetryDelayMs(0),6000)
+  assert.equal(startRetryDelayMs(1),15000)
 
-  // Also exercise real orca adapter with nonzero exit code on startFailed.
+  // Also exercise real orca adapter with nonzero exit code on startFailed, ORCA_WF_START_RETRY_DELAYS_MS, and live antigravity catalog warm-up.
   f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+  const team = presetProfile('team')
+  updateConfig(config => {
+    config.collaboration = {version:1,global:{...team,preset:'custom',roles:{...team.roles,dev:'antigravity'}},workspaces:{}}
+  })
+  const warmupMarker = join(f.cwd,'warmup.log')
   process.env.ORCA_CLI_COMMAND = process.execPath
-  process.env.ORCA_WF_START_RETRY_DELAY_MS = '0'
+  process.env.ORCA_WF_START_RETRY_DELAYS_MS = '0,0'
   f.write('orchestration',[
     'const op = process.argv[2]',
     'const retry = process.argv.includes("--retry-of")',
@@ -4899,11 +4934,20 @@ test('residual-terminal startFailed freezes after exhausting 2 retries and via r
     'else if (op === "worker-start" && retry) console.log(JSON.stringify({ok:true,result:{dispatchId:"ctx_live2",taskId:"task_live",workspace:ws}}))',
     'else process.exit(2)'
   ].join('\n'))
+  f.write('agent',[
+    'const fs = process.getBuiltinModule("node:fs")',
+    'fs.appendFileSync(' + JSON.stringify(warmupMarker) + ', process.argv.slice(2).join(" ") + "\\n")',
+    'console.log(JSON.stringify({ok:true,result:{agent:"antigravity",models:[{id:"gemini-4-neon",isDefault:true,efforts:["low","medium","high","xhigh"]}]}}))'
+  ].join('\n'))
   const launched = execute(['dispatch','dev','--cwd',f.cwd,'--task','dev','--goal','live residual','--writable','src'],
-    orca,{},()=>({agent:'codex',models:[{id:'fixture-model',isDefault:true}]})) as Task
+    orca,{},()=>({agent:'antigravity',models:[{id:'gemini-4-neon',isDefault:true,efforts:['low','medium','high','xhigh']}]})) as Task
   assert.equal(launched.dispatchId,'ctx_live2')
   assert.equal(launched.orcaTaskId,'task_live')
   assert.equal(launched.worktree,'id:' + workspace)
+  assert.equal(launched.model,'gemini-4-neon')
+  assert.equal(launched.effort,'high')
+  assert.equal(launched.effortSource,'model-default')
+  assert.match(readFileSync(warmupMarker,'utf8'),/models --agent antigravity/)
 })
 
 test('residual-terminal startFailed fails closed without retry on release failure, worker-show contradiction or non-terminal residuals',t => {
@@ -4964,4 +5008,184 @@ test('residual-terminal startFailed fails closed without retry on release failur
   f.mock['worker-start'] = () => realResidualStartFailed('ctx_iso','task_iso','structworker_1',workspace)
   assert.throws(()=>f.dev('--worktree','new-child','--repo','id:repo'),/FROZEN.*worktree/i)
   assert.deepEqual(f.calls.map(c=>c[0]),['worker-start'])
+})
+
+test('bare antigravity dispatch auto-pins default model and safe high effort and degrades gracefully without catalog',t => {
+  const f = setup(t)
+  const team = presetProfile('team')
+  updateConfig(config => {
+    config.collaboration = {version:1,global:{...team,preset:'custom',roles:{...team.roles,dev:'antigravity',research:'antigravity'}},workspaces:{}}
+  })
+  const live = execute(['dispatch','research','--task','live','--cwd',f.cwd,'--goal','inspect'],f.adapter,{},args => ({
+    agent:args[3],
+    models:[{id:'gemini-4-neon',isDefault:true,efforts:['low','medium','high','xhigh'],defaultEffort:'xhigh'}]
+  })) as Task
+  const liveArgs = f.calls.at(-1)!
+  assert.equal(flag(liveArgs,'--model'),'gemini-4-neon')
+  assert.equal(flag(liveArgs,'--effort'),'high')
+  assert.equal(live.model,'gemini-4-neon')
+  assert.equal(live.effort,'high')
+  assert.equal(live.effortSource,'model-default')
+
+  // Degrade gracefully when catalog throws, returns error, returns models:[], or default model has efforts:[].
+  for (const [id,host] of [
+    ['throws',()=>{ throw new Error('offline') }],
+    ['error',(args:string[])=>({agent:args[3],error:'catalog unavailable',models:[]})],
+    ['empty',(args:string[])=>({agent:args[3],models:[]})],
+    ['noefforts',(args:string[])=>({agent:args[3],models:[{id:'gemini-4-neon',isDefault:true,efforts:[]}]})]
+  ] as const) {
+    const task = execute(['dispatch','research','--task',id,'--cwd',f.cwd,'--goal','inspect'],f.adapter,{},host) as Task
+    const args = f.calls.at(-1)!
+    assert.equal(args.includes('--model'),false,id)
+    assert.equal(args.includes('--effort'),false,id)
+    assert.equal(task.model,undefined,id)
+    assert.equal(task.effort,undefined,id)
+    assert.equal(task.effortSource,undefined,id)
+  }
+
+  // Non-antigravity (codex/dsh) defaults remain unchanged when unset.
+  updateConfig(config => {
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{}}
+  })
+  const codexDev = execute(['dispatch','dev','--cwd',f.cwd,'--task','codexdev','--goal','code','--writable','src'],f.adapter,{},args => ({
+    agent:args[3],models:[{id:'gpt-6.3-astra',isDefault:true,efforts:['low','medium','high','xhigh']}]
+  })) as Task
+  const codexArgs = f.calls.at(-1)!
+  assert.equal(codexArgs.includes('--model'),false)
+  assert.equal(codexArgs.includes('--effort'),false)
+  assert.equal(codexDev.model,undefined)
+  assert.equal(codexDev.effort,undefined)
+})
+
+test('exhausted 3rd residual startFailed freezes fail-closed when 3rd worker-release fails or 3rd worker-show contradicts',t => {
+  const f = setup(t)
+  const workspace = 'folder:11111111-2222-3333-4444-555555555555'
+  const reset = () => { f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]}); f.calls.length = 0 }
+
+  // 3rd worker-release fails -> must FREEZE!
+  let starts = 0
+  f.mock['worker-start'] = () => {
+    starts++
+    return realResidualStartFailed('ctx_rel_' + starts,'task_rel','structworker_' + starts,workspace)
+  }
+  f.mock['worker-release'] = () => {
+    const id = flag(f.calls.at(-1)!,'--dispatch')
+    if (id === 'ctx_rel_3') return {ok:false,error:'release denied on final attempt'}
+    return realReleasedReply(id)
+  }
+  f.mock['worker-show'] = () => {
+    const id = flag(f.calls.at(-1)!,'--dispatch')
+    return realPostReleaseShow(id,'task_rel','structworker_' + id.split('_').at(-1),workspace)
+  }
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(starts,3)
+  assert.equal(f.state().tasks.dev.status,'FROZEN')
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.equal(f.state().audit.some(a=>a.action==='start-failed-clean'),false)
+  reset()
+
+  // 3rd worker-show contradicts (live, stage!=dispatch_input, worktree conflict) -> must FREEZE!
+  for (const contradiction of [
+    {liveness:'live'},
+    {stage:'running'},
+    {workspace:'folder:99999999-9999-9999-9999-999999999999'}
+  ]) {
+    starts = 0
+    f.mock['worker-start'] = () => {
+      starts++
+      return realResidualStartFailed('ctx_sh_' + starts,'task_sh','structworker_' + starts,workspace)
+    }
+    f.mock['worker-release'] = () => realReleasedReply(flag(f.calls.at(-1)!,'--dispatch'))
+    f.mock['worker-show'] = () => {
+      const id = flag(f.calls.at(-1)!,'--dispatch')
+      const base = realPostReleaseShow(id,'task_sh','structworker_' + id.split('_').at(-1),workspace)
+      return id === 'ctx_sh_3' ? {...base,result:{...base.result,...contradiction}} : base
+    }
+    assert.throws(()=>f.dev(),/FROZEN/,JSON.stringify(contradiction))
+    assert.equal(starts,3)
+    assert.equal(f.state().tasks.dev.status,'FROZEN')
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().audit.some(a=>a.action==='start-failed-clean'),false)
+    reset()
+  }
+})
+
+test('resume and rework clear reservations cleanly without freezing or mutating IDs on exhausted confirmed startFailed',t => {
+  const f = setup(t)
+  const workspace = 'folder:22222222-3333-4444-5555-666666666666'
+  f.mock['worker-start'] = () => ({ok:true,result:{dispatchId:'ctx_orig',taskId:'task_orig',workspace}})
+  const dev = f.dev()
+  assert.equal(dev.dispatchId,'ctx_orig')
+  assert.equal(dev.worktree,'id:' + workspace)
+
+  // 1. resume hits 3x residual startFailed -> releases 3rd, clears reservation, keeps original IDs/worktree, NO freeze
+  let resumeStarts = 0
+  f.mock['worker-show'] = () => {
+    const id = flag(f.calls.at(-1)!,'--dispatch')
+    if (id === 'ctx_orig') return realPostReleaseShow('ctx_orig','task_orig','structworker_0',workspace)
+    return realPostReleaseShow(id,'task_orig','structworker_' + id.split('_').at(-1),workspace)
+  }
+  f.mock['worker-release'] = () => realReleasedReply(flag(f.calls.at(-1)!,'--dispatch'))
+  f.mock['worker-start'] = () => {
+    resumeStarts++
+    return realResidualStartFailed('ctx_res_' + resumeStarts,'task_orig','structworker_' + resumeStarts,workspace)
+  }
+  assert.throws(()=>f.run('resume','dev'),/Confirmed startFailed at dispatch_input after 3 attempts \(released=true, no workspace lock frozen/)
+  assert.equal(resumeStarts,3)
+  const afterResume = f.state().tasks.dev
+  assert.equal(afterResume.status,'active')
+  assert.equal(afterResume.operation,undefined)
+  assert.equal(afterResume.dispatchId,'ctx_orig')
+  assert.equal(afterResume.orcaTaskId,'task_orig')
+  assert.equal(afterResume.worktree,'id:' + workspace)
+  assert.deepEqual(f.state().frozen,{})
+  assert.equal(f.state().audit.filter(a=>a.action==='start-failed-clean').length,1)
+
+  // 2. rework (--fresh, with prior settled worker needing release first) hits 3x residual startFailed -> clean release, NO freeze, unchanged IDs/reworkUsed
+  let reworkStarts = 0
+  let origReleased = false
+  f.mock['worker-show'] = () => {
+    const id = flag(f.calls.at(-1)!,'--dispatch')
+    if (id === 'ctx_orig') {
+      return origReleased
+        ? {ok:true,result:{dispatchId:'ctx_orig',taskId:'task_orig',workspace,state:'succeeded',stage:'settled',liveness:'exited',terminalState:'released'}}
+        : {ok:true,result:{dispatchId:'ctx_orig',taskId:'task_orig',workspace,...idle}}
+    }
+    return realPostReleaseShow(id,'task_rw','structworker_' + id.split('_').at(-1),workspace)
+  }
+  f.mock['worker-release'] = () => {
+    const id = flag(f.calls.at(-1)!,'--dispatch')
+    if (id === 'ctx_orig') origReleased = true
+    return realReleasedReply(id)
+  }
+  f.mock['worker-start'] = () => {
+    reworkStarts++
+    return realResidualStartFailed('ctx_rw_' + reworkStarts,'task_rw','structworker_' + reworkStarts,workspace)
+  }
+  assert.throws(()=>f.run('rework','dev','--fresh','--feedback','retry clean'),/Confirmed startFailed at dispatch_input after 3 attempts \(released=true, no workspace lock frozen/)
+  assert.equal(reworkStarts,3)
+  assert.equal(origReleased,true)
+  const afterRework = f.state().tasks.dev
+  assert.equal(afterRework.status,'active')
+  assert.equal(afterRework.operation,undefined)
+  assert.equal(afterRework.dispatchId,'ctx_orig')
+  assert.equal(afterRework.orcaTaskId,'task_orig')
+  assert.equal(afterRework.worktree,'id:' + workspace)
+  assert.equal(afterRework.reworkUsed,0)
+  assert.deepEqual(f.state().frozen,{})
+  assert.equal(f.state().audit.filter(a=>a.action==='start-failed-clean').length,2)
+})
+
+test('parseReviewVerdict and --report-file reject trailing markdown with explicit fence-at-end guidance',t => {
+  const f = setup(t)
+  f.dev()
+  f.write()
+  f.review()
+  const trailing = fence('pass') + '\n\nExtra summary prose after closing fence.'
+  assert.throws(() => parseReviewVerdict(trailing),
+    /Superseded or retracted ORCA_WF_REVIEW_JSON verdict \(trailing text after the closing fence is disallowed; put only the fenced ORCA_WF_REVIEW_JSON block at the end of the reply or --report-file\)/)
+  const report = join(f.cwd,'review-trailing.md')
+  writeFileSync(report,trailing)
+  assert.throws(() => f.run('finish','dev','--report-file',report),
+    /Superseded or retracted ORCA_WF_REVIEW_JSON verdict \(trailing text after the closing fence is disallowed; put only the fenced ORCA_WF_REVIEW_JSON block at the end of the reply or --report-file\)/)
 })

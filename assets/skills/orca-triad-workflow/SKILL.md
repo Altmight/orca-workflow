@@ -43,15 +43,22 @@ After verified exit with failure or no outcome, use `orca-wf resume <task-id>`
 for active dev, research, sub-research or review, including `startFailed`
 at `dispatch_input`. A definite pre-input launch failure gets up to two
 automatic retries (after `worker-release` and `worker-show` verification when
-only a matching residual terminal remains). Stop and redispatch stale reviews. Resume at most twice before
+only a matching residual terminal remains, with live `[6000, 15000]` ms backoff
+and `antigravity` catalog warm-up). If all retries are exhausted on confirmed
+`dispatch_input` `startFailed` and final release/`worker-show` verification
+confirms zero live workers or residuals, the CLI cleans up the reservation and
+lock without freezing (`start-failed-clean`); any release failure, contradiction
+or uncertain evidence still freezes ownership. Stop and redispatch stale reviews. Resume at most twice before
 escalating. Never restart a user-cancelled worker or duplicate a live worker.
 On stop use `orca-wf stop <id>`. Unverifiable exit freezes ownership. Reconcile
 with `orca orchestration worker-list` before unfreezing. Once settled use
 `orca-wf checkpoint --cwd <abs> --summary <state> --next <checks>`.
 
-When selecting a model without effort, the CLI pins the safe catalog default
-(prefer `high` when missing or excessive) to prevent global `xhigh` inheritance.
-It omits `--effort` when no levels are available.
+When selecting a model without effort—or launching bare `antigravity` with both
+model and effort unset—the CLI probes/warms the catalog and pins the default
+model (for bare `antigravity`) and the safe catalog effort (prefer `high` when
+missing or excessive) to prevent global `xhigh` inheritance. It degrades
+gracefully when the catalog or effort levels are unavailable.
 
 ## Bot collaboration (`lead` <-> `scholar`)
 

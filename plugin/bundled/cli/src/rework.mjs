@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { preflight } from './dispatch.mjs'
 import { dispatchModel, launchModel } from './models.mjs'
-import { checkWorkerWorktree, delivery, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isSystemErrorCode, isUncertainSendText, orca, orcaCli, requireRelease,
+import { checkWorkerWorktree, ConfirmedStartFailure, delivery, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isSystemErrorCode, isUncertainSendText, orca, orcaCli, requireRelease,
   reviewSettled, scanOrcaValues, selectorPath, sendRecoveryPaths, showWorker, startWorker, UNRESUMABLE_MESSAGE,
   UncertainStart, workerWorktree,              } from './orca-adapter.mjs'
 import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, reserve, rotateWorker, startRetry, task, transaction,                       } from './state.mjs'
@@ -450,6 +450,9 @@ export function rework(dev      , advice              , o         , call        
     })
     return {...current,reworkMode,freshReason,reworkRemaining:current.maxRework - current.reworkUsed}
   } catch (error) {
+    if (!started && error instanceof ConfirmedStartFailure) {
+      failReservation(reserved,error,false,undefined,undefined,{action:'start-failed-clean',reason:error.message})
+    }
     const frozen = mutation || error instanceof UncertainStart
     const launch = started ?? (launchAttempted && error instanceof UncertainStart ? error : undefined)
     const recovery = launch ? {...launch,verifiedId} : freshReason ? undefined : {paths:sendRecoveryPaths(response,error)}

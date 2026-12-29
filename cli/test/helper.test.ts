@@ -511,3 +511,110 @@ test('real reopened ready receipt requires replacement identity and the original
     assert.throws(() => delivery(receipt(fields),'ctx_old'))
   }
 })
+
+test('bare antigravity sub-helper auto-pins default model and safe high effort and degrades gracefully without catalog', t => {
+  const {helper,mock,calls,state} = fixture(t)
+  mock.models = ['gemini-4-neon']
+  mock.efforts = ['low','medium','high','xhigh']
+  const pinned = helper('dev','--agent','antigravity','--readonly')
+  const pinnedArgs = calls.at(-1)!
+  assert.equal(flag(pinnedArgs,'--model'),'gemini-4-neon')
+  assert.equal(flag(pinnedArgs,'--effort'),'high')
+  assert.equal(pinned.model,'gemini-4-neon')
+  assert.equal(state().tasks[pinned.helperTaskId].effortSource,'model-default')
+
+  // Degrade gracefully when default model has no efforts.
+  const {helper:helperEmpty,mock:mockEmpty,calls:callsEmpty,state:stateEmpty} = fixture(t)
+  mockEmpty.models = ['gemini-4-neon']
+  mockEmpty.efforts = []
+  const empty = helperEmpty('dev','--agent','antigravity','--readonly')
+  const emptyArgs = callsEmpty.at(-1)!
+  assert.equal(emptyArgs.includes('--model'),false)
+  assert.equal(emptyArgs.includes('--effort'),false)
+  assert.equal(empty.model,null)
+  assert.equal(stateEmpty().tasks[empty.helperTaskId].model,undefined)
+  assert.equal(stateEmpty().tasks[empty.helperTaskId].effortSource,undefined)
+})
+
+test('writable sub-helper cleans up without freezing parent dev on exhausted confirmed residual startFailed', t => {
+  const root = mkdtempSync(join(tmpdir(),'wf-helper-clean-'))
+  const original = process.env
+  process.env = {...original,ORCA_WF_HOME:join(root,'home'),ORCA_WF_SKIP_PREFLIGHT:'1',GIT_CEILING_DIRECTORIES:root}
+  for (const name of ['ORCA_BOT_NAME','TRIAD_WF_MODE','TRIAD_WF_WORKSPACE','ORCA_WF_WORKSPACE','ORCA_WF_MODE',
+    'GIT_DIR','GIT_INDEX_FILE','GIT_WORK_TREE']) delete process.env[name]
+  t.after(() => {
+    process.env = original
+    rmSync(root,{recursive:true,force:true,maxRetries:3})
+  })
+  const cwd = workspaceKey(join(root,'work'))
+  mkdirSync(join(cwd,'src','a'),{recursive:true})
+  const workspace = 'repo::' + cwd
+  const calls: string[][] = []
+  let helperStarts = 0
+  let failThirdRelease = false
+  const call: Adapter = args => {
+    calls.push(args)
+    if (args[0] === 'worker-start') {
+      if (calls.length === 1) return {dispatchId:'ctx_dev',taskId:'task_dev',worktree:{path:cwd,id:workspace}}
+      if (helperStarts >= 3 && !failThirdRelease) return {dispatchId:'ctx_ok',taskId:'task_ok',worktree:{path:cwd,id:workspace}}
+      helperStarts++
+      return {
+        ok:false,
+        result:{
+          dispatchId:'ctx_h_' + helperStarts,
+          taskId:'task_h',
+          workspace,
+          state:'failed',
+          failedStage:'dispatch_input',
+          terminal:'structworker_h_' + helperStarts,
+          residualResources:['terminal structworker_h_' + helperStarts],
+          lastError:"The dispatch preamble was not delivered (startFailed): Antigravity couldn't start."
+        }
+      }
+    }
+    if (args[0] === 'worker-release') {
+      const id = flag(args,'--dispatch')
+      if (failThirdRelease && id === 'ctx_h_3') return {ok:false,error:'release refused'}
+      return {ok:true,result:{dispatchId:id,released:true,state:'released',terminalState:'released'}}
+    }
+    if (args[0] === 'worker-show') {
+      const id = flag(args,'--dispatch')
+      return {
+        ok:true,
+        result:{
+          dispatchId:id,taskId:'task_h',workspace,state:'failed',stage:'dispatch_input',
+          liveness:'exited',terminalState:'released',residualResources:[]
+        }
+      }
+    }
+    throw new Error('Unexpected call: ' + args.join(' '))
+  }
+  const host = (args: string[]) => ({agent:flag(args,'--agent'),models:[{id:'gemini-4-neon',isDefault:true,efforts:['low','medium','high','xhigh']}]})
+  const run = (...args:string[]):any => execute(args,call,{},host)
+  const state = ():State => JSON.parse(readFileSync(runtimePaths().state,'utf8'))
+  run('mode','set','team','--workspace',cwd)
+  run('dispatch','dev','--cwd',cwd,'--task','dev','--goal','implement','--writable','src')
+
+  const failed = run('dispatch','sub-helper','--parent-task','dev','--agent','antigravity','--writable','src/a','--goal','edit','--json')
+  assert.equal(failed.ok,false)
+  assert.match(failed.reason,/Confirmed startFailed at dispatch_input after 3 attempts \(released=true, no workspace lock frozen/)
+  assert.equal(helperStarts,3)
+  assert.equal(state().tasks[failed.helperTaskId].status,'stopped')
+  assert.equal(state().tasks[failed.helperTaskId].operation,undefined)
+  assert.equal(state().tasks.dev.status,'active')
+  assert.deepEqual(state().frozen,{})
+  assert.equal(state().audit.filter(a=>a.action==='start-failed-clean').length,1)
+
+  // Write slot was cleanly released: a follow-up writable helper succeeds immediately.
+  const next = run('dispatch','sub-helper','--parent-task','dev','--agent','antigravity','--writable','src/a','--goal','retry','--json')
+  assert.equal(next.dispatchId,'ctx_ok')
+
+  // If 3rd worker-release fails, the helper STILL freezes fail-closed (while keeping parent dev intact).
+  helperStarts = 0
+  failThirdRelease = true
+  // Stop previous active writable helper first
+  transaction(s => { s.tasks[next.helperTaskId].status = 'stopped' })
+  const frozen = run('dispatch','sub-helper','--parent-task','dev','--agent','antigravity','--writable','src/a','--goal','freeze-case','--json')
+  assert.equal(frozen.ok,false)
+  assert.equal(state().tasks[frozen.helperTaskId].status,'FROZEN')
+})
