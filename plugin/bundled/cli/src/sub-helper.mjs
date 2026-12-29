@@ -14,7 +14,7 @@ import {               checkWorkerIdentity, checkWorkerWorktree, ConfirmedStartF
   startWorker, UncertainStart, UnsupportedEffort, workerFailureExit, workerWorktree } from './orca-adapter.mjs'
 import { checkHelperInstalled } from './preflight.mjs'
 import { assertNoHelperWriter, assertUnchanged, assertWorkerAvailable, available, checkFrozen, clearReservation,
-  failReservation, inWorkspace, isFrozen, reserve, rotateWorker, startRetry, task, transaction,                       } from './state.mjs'
+  failReservation, inWorkspace, isFrozen, reserve, rotateWorker, startGuards, task, transaction,                       } from './state.mjs'
 import { allowedTargets, baselineManifest, contains, gitHead, gitRoot, writableScope } from './workspace.mjs'
 
 
@@ -235,7 +235,7 @@ function run(lease      , parent      , reused         , input       , call     
       try {
         checkingAgent = true
         return startWorker(call,t.effort ? [...args,'--effort',t.effort] : args,t.cwd,
-          startRetry(lease,s=>assertUnchanged(available(task(s,parent.id)),parent)))
+          startGuards(lease,s=>assertUnchanged(available(task(s,parent.id)),parent)))
       } catch (error) {
         if (!(error instanceof UnsupportedEffort) || !t.effort || attempt >= 2) throw error
         checkingAgent = false

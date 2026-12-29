@@ -95,17 +95,32 @@ If Orca reports a definite pre-input `startFailed` at `dispatch_input` during
 launch, the CLI retries up to twice under the same reservation with bounded
 backoff (`[6000, 15000]` ms live default, overridable via
 `ORCA_WF_START_RETRY_DELAYS_MS` or `ORCA_WF_START_RETRY_DELAY_MS`, plus a
-best-effort `antigravity` catalog warm-up between live retries) and logs
+workspace catalog warm-up before each live `antigravity` launch) and logs
 `startRetry`. When Orca leaves only a matching failed terminal in
 `residualResources`, the CLI verifies the worktree or `folder:<id>` workspace
-binding first, runs `worker-release` and `worker-show` to confirm exited
-`failed`/`dispatch_input` state with no remaining residuals, and only then
-retries via `worker-start --task <native-task> --retry-of <dispatch>`.
+binding and the task lease before every release, including the final attempt.
+Current and retired worker IDs belonging to other tasks are off limits.
+Fresh rework and stop recheck both IDs against other tasks immediately before
+release. Even a terminal handle buried in error details requires explicit exit
+and release evidence from the current launch. All reported handles must agree.
+An `invalid_argument` response cannot clear the lock or trigger an effort retry
+if it also reports execution, delivery or an open worker session.
+`worker-release` must explicitly confirm release. A fresh `worker-show` must
+identify the same terminal and dispatch, report a failed `dispatch_input`,
+release and exit, and show no input delivery, execution or residual resources.
+If Orca says a session is still running or suggests `worker-release`, the CLI
+cannot treat the failure as clean, even if the hint omits `--dispatch` and
+Orca reports `started: false`. If the release receipt or follow-up read says the session
+was left open or the terminal could not be released, the CLI freezes the task
+and keeps the lock even when the reported state is `released`.
+A failed or unrecognized `processAction` also blocks cleanup. The release
+operation can succeed, but a nested worker success flag or a diagnostic
+saying the worker executed the input contradicts a pre-delivery failure.
 If all retries are exhausted on confirmed `dispatch_input` `startFailed`, the
 CLI still releases and `worker-show`-verifies any final matching residual
-terminal; once zero live workers and zero residuals are confirmed, it cleans up
-the pending reservation and write lock without freezing the workspace and logs
-`start-failed-clean`. Conflicting liveness, transport errors, non-terminal or
+terminal. After confirmed cleanup the CLI logs `start-failed-clean` and clears
+the reservation. An unsuccessful initial dispatch releases its new write lock.
+Resume and rework preserve the existing developer's lock and worker IDs. Conflicting liveness, transport errors, non-terminal or
 mismatched residuals, uncertain cleanup, release failures or contradictory
 `worker-show` evidence still freeze ownership for inspection. Cancellation
 always blocks resume, even when Orca also reports a failed startup stage.
@@ -114,12 +129,15 @@ Before a native retry, the CLI checks the original worker's workspace against
 the recorded worktree. A known worktree ID must match. For a path-based
 binding, Orca must confirm the original directory or Git root. The new receipt
 must confirm the same binding. Missing or conflicting evidence after launch
-freezes ownership for reconciliation.
+freezes ownership for reconciliation. A folder ID must match an explicit
+`id:folder:…` binding or refer to `current` outside Git. Adding a matching path
+cannot override a conflicting folder ID.
 
 - For an active dev task with confirmed exit and a failed or missing outcome,
   use `orca-wf resume parser`. The CLI checks ownership, scope, gates and
   active reviews, then runs `worker-start --task <native-task> --retry-of <dispatch>`
-  in the original workspace. A confirmed retry replaces both IDs and invalidates
+  in the original workspace. Every retry keeps the native task ID, requires
+  a new dispatch ID and invalidates
   prior reviews and verification. The rework count stays unchanged.
   After an interrupted `current` launch and explicit `unfreeze`, `worker-show`
   must confirm the original directory or Git root before retry. If the retry
@@ -129,6 +147,7 @@ freezes ownership for reconciliation.
   For active review, use `orca-wf resume <review-id>`. These commands require
   a confirmed exit with failure or no success report, including a later
   `startFailed` at `dispatch_input`. They reuse the native task and workspace.
+  Sub-research requires an active, unfrozen dev parent.
   Review also requires an active, ungated dev parent and an unchanged snapshot.
   If the snapshot changed, run `orca-wf stop <review-id>`.
   If `review-result` already marked it completed,
@@ -202,8 +221,11 @@ with both model and effort left unset—dispatch probes the catalog (also warmin
 up Orca's Antigravity catalog) and explicitly pins the default model (for bare
 `antigravity`) and the catalog's safe default effort to prevent inheritance of
 the desktop's global `xhigh`. A missing or excessive default (`xhigh`, `ultra`,
-`max`, `persistent`) selects `high` when supported, then the first advertised
-level otherwise. The task records `effortSource: "model-default"`. With no
+`max`, `persistent`) prefers `high`, then `medium`, then `low` before excessive
+levels. Explicit supported effort choices are preserved. A live Antigravity launch
+refreshes the workspace catalog after verification and before the first attempt,
+including resume and fresh rework. This single probe has an eight-second limit.
+Failure to refresh does not block launch. The CLI rechecks the lease afterward. The task records `effortSource: "model-default"`. With no
 usable catalog entry or no effort options, the CLI degrades gracefully and omits
 `--model` (for bare `antigravity`) and `--effort`. Non-Antigravity agent
 defaults are unchanged.
@@ -353,7 +375,25 @@ requires both replacement IDs. They must agree with all nested worker
 projections in the receipt. Dispatch, rework and resume check ownership
 under the state lock, including when replaying a saved receipt. A worker
 cannot claim another task's current or recorded previous IDs. A native
-retry may keep its own Task ID with a new dispatch.
+retry must keep its own Task ID with a new dispatch.
+
+If a reopened session fails before input delivery, the CLI verifies the fresh
+worker IDs, original `followUpOf`, workspace and failed stage with `worker-show`
+before releasing that terminal. A live terminal can still need cleanup, but
+`settled: false` on the dispatch blocks release. A second read must confirm
+release and exit.
+Only then does `start-failed-clean` leave the original IDs, write lock and rework
+budget intact. Retry explicitly with `orca-wf rework parser --fresh --feedback "…"`.
+A release hint alone cannot authorize cleanup. The CLI checks flags such as
+`isCancelled` and `dispatchInputDelivered`, timestamps such as `inputAcceptedAt`
+and `cancelledAt`, nested results such as `send.result`, and diagnostic text.
+An `inputDelivery` value of `confirmed`, a nested `cancellation.requested` flag
+set to true, or a diagnostic saying “Input delivery succeeded” overrides a
+reported startup failure. If the send or first read reports cancellation, delivery or the start of input
+execution, the CLI freezes the task before calling `worker-release`.
+Evidence of delivery, execution, cancellation or a conflicting
+failure kind, stop reason or stage in any of the four responses freezes the
+task, even when release succeeded.
 
 If a follow-up reports a conflicting worktree ID or path, the CLI freezes
 the developer's workspace and any other reported paths. The original IDs
@@ -450,7 +490,8 @@ only the fence with a single line of JSON.
 
 Use exactly one of `pass`, `fail` or `blocked`. Supply a nonempty summary of
 up to 4000 characters. Optional `checks` and `violations` contain nonempty
-strings. A pass must omit violations or use an empty array.
+strings. A pass must omit violations or use an empty array. Duplicate JSON keys
+at any depth invalidate the report, including escaped spellings of the same key.
 
 After `worker-show` confirms settlement without conflicting activity, `finish`
 reads assistant text via `worker-read`. Every page, including an empty final
@@ -468,7 +509,10 @@ supply a verdict. Non-text assistant blocks (`tool-call`, `tool-result`,
 `image-ref`, `image`, `file`, `reasoning`, `thinking`) are skipped when
 extracting assistant prose while malformed blocks still fail closed. When
 non-text blocks accompany assistant prose in the same reply, the CLI checks
-flat text and text blocks for conflicts. Clipping on the final assistant turn
+flat text and text blocks for conflicts. A tool-only block array paired with
+flat text is invalid. Errors, cancellation and incomplete generation on the final
+assistant message or its blocks invalidate even a complete-looking fence.
+Clipping on the final assistant turn
 (message/block `clipped`/`truncated` flags, message-level clipping warnings, or
 `… (truncated)` / `... (truncated)` text) or hard page clipping invalidates the
 verdict. Page-level `Oversized transcript text was clipped.` or

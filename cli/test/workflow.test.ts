@@ -1447,7 +1447,7 @@ for (const released of [true,false]) test('settled reclaimable stop requires fre
     if (args[0] === 'worker-release') {
       calls.push(args)
       mock.showReport = {state:'released',terminalState:'released'}
-      return released ? {ok:true,worker:{state:'failed'},release:{released:true,exitCode:0}} : {status:'release_unknown'}
+      return released ? {ok:true,release:{released:true,exitCode:0}} : {status:'release_unknown'}
     }
     return adapter(args,dir)
   })

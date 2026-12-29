@@ -347,6 +347,14 @@ test('bare folder:<id> cannot spoof a Git repo worktree in checkWorkerWorktree o
   // Non-Git folder allows bare folder:<id>
   assert.doesNotThrow(() => checkWorkerWorktree(folderTree, { cwd: nonGitDir, worktree: 'current' }, 'Worker', true))
 
+  for (const cwd of [gitDir,nonGitDir]) {
+    const mixed = workerWorktree({workspace:folderId,worktreePath:cwd})
+    for (const tree of [folderTree,mixed]) {
+      assert.throws(()=>checkWorkerWorktree(tree,{cwd,worktree:'path:'+cwd}),/worktree mismatch/)
+    }
+    if (cwd === gitDir) assert.throws(()=>checkWorkerWorktree(mixed,{cwd,worktree:'current'}),/worktree mismatch/)
+  }
+
   // Git repo rejects bare folder:<id> unless explicit id:folder:... selector was given
   assert.throws(() => checkWorkerWorktree(folderTree, { cwd: gitDir, worktree: 'current' }, 'Worker', false), /worktree mismatch/i)
   assert.throws(() => checkWorkerWorktree(folderTree, { cwd: gitDir, worktree: 'current' }, 'Worker', true), /worktree mismatch/i)

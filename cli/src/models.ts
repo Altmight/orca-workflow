@@ -85,7 +85,8 @@ function modelOptions(model: string | undefined, options: AgentModelCatalog['mod
   const preferred = entry?.defaultEffort
   const safeEffort = !supported.length ? undefined
     : preferred && !['xhigh','ultra','max','persistent'].includes(preferred) && supported.includes(preferred)
-      ? preferred : supported.includes('high') ? 'high' : supported.at(0)
+      ? preferred : ['high','medium','low'].find(level => supported.includes(level)) ??
+        supported.find(level => !['xhigh','ultra','max','persistent'].includes(level)) ?? supported.at(0)
   return {model,supported,safeEffort}
 }
 

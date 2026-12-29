@@ -14,7 +14,7 @@ import { dispatchHelper, helperDiff, recordHelperResult, retireHelpers, settleHe
 import { resume } from './resume.ts'
 import { advance, type Timing } from './advance.ts'
 import { checkWorkerIdentity, exitConfirmed, isSettledReclaimable, orca, orcaCli, requireRelease, researchSettlement, showWorker, type Adapter } from './orca-adapter.ts'
-import { assertNoHelperWriter, assertUnchanged, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, reconcile, release, reserve, task, transaction, type Task } from './state.ts'
+import { assertNoHelperWriter, assertWorkerLease, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, reconcile, release, reserve, task, transaction, type Task } from './state.ts'
 import { authorize, confirmResolution, manualRework } from './rework.ts'
 import { accept, finish, recordVerdict } from './review.ts'
 import { prune } from './prune.ts'
@@ -30,6 +30,8 @@ function stop(id: string, call: Adapter, reason: string) {
   let failure
   const args = ['--dispatch', t.dispatchId]
   let stopped, shown
+  try { transaction(state => assertWorkerLease(state,t)) }
+  catch (error) { failReservation(t,error,true) }
   try {
     stopped = call(['worker-stop',...args],t.cwd)
     checkWorkerIdentity(stopped,t.dispatchId,t.orcaTaskId)
@@ -41,6 +43,7 @@ function stop(id: string, call: Adapter, reason: string) {
   let confirmed = exitConfirmed(stopped,shown)
   if (!failure && !confirmed && isSettledReclaimable(stopped,shown)) {
     try {
+      transaction(state => assertWorkerLease(state,t))
       const released = requireRelease(call(['worker-release',...args],t.cwd),t)
       confirmed = exitConfirmed(released,showWorker(call,t))
     } catch (error) {
@@ -60,7 +63,7 @@ function stop(id: string, call: Adapter, reason: string) {
   try {
     return transaction(state => {
       const current = task(state,id)
-      assertUnchanged(current,t)
+      assertWorkerLease(state,t)
       clearReservation(current)
       if (diff) return recordHelperResult(state,current,{...diff,ok:false,reason:reason || 'Stopped',exitCode:null,summary:'',evidence:[]})
       current.status = 'stopped'

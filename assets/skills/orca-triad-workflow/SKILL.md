@@ -44,11 +44,15 @@ for active dev, research, sub-research or review, including `startFailed`
 at `dispatch_input`. A definite pre-input launch failure gets up to two
 automatic retries (after `worker-release` and `worker-show` verification when
 only a matching residual terminal remains, with live `[6000, 15000]` ms backoff
-and `antigravity` catalog warm-up). If all retries are exhausted on confirmed
+and an ownership check before each release). Resume requires the same native
+task ID and a new dispatch ID. Sub-research also needs an active, unfrozen
+dev parent. If all retries are exhausted on confirmed
 `dispatch_input` `startFailed` and final release/`worker-show` verification
-confirms zero live workers or residuals, the CLI cleans up the reservation and
-lock without freezing (`start-failed-clean`); any release failure, contradiction
-or uncertain evidence still freezes ownership. Stop and redispatch stale reviews. Resume at most twice before
+confirms exit and no residuals, the CLI clears the reservation and logs
+`start-failed-clean`. Existing dev locks and rework budgets stay intact.
+For a failed reopen, wait for matching worker reads before and after release.
+After confirmed cleanup retry with `orca-wf rework <id> --fresh --feedback "..."`.
+Ambiguous evidence freezes ownership. Stop and redispatch stale reviews. Resume at most twice before
 escalating. Never restart a user-cancelled worker or duplicate a live worker.
 On stop use `orca-wf stop <id>`. Unverifiable exit freezes ownership. Reconcile
 with `orca orchestration worker-list` before unfreezing. Once settled use
@@ -56,9 +60,10 @@ with `orca orchestration worker-list` before unfreezing. Once settled use
 
 When selecting a model without effort—or launching bare `antigravity` with both
 model and effort unset—the CLI probes/warms the catalog and pins the default
-model (for bare `antigravity`) and the safe catalog effort (prefer `high` when
+model (for bare `antigravity`) and the safe catalog effort (prefer `high`, then `medium`, then `low` when
 missing or excessive) to prevent global `xhigh` inheritance. It degrades
-gracefully when the catalog or effort levels are unavailable.
+gracefully when the catalog or effort levels are unavailable. Live Antigravity
+refreshes the catalog after verification just before launch and on retries.
 
 ## Bot collaboration (`lead` <-> `scholar`)
 
@@ -92,7 +97,8 @@ Helpers never delegate. Return a compact `ORCA_WF_HELPER_JSON` brief as requeste
 A fresh review is READ-ONLY. Inspect the changes and report remaining risk.
 Return only this fenced block with one line of JSON. Keep the entire reply
 under 900 characters to avoid clipping. Choose one verdict, give concise
-file:line evidence and checks, and omit violations when empty.
+file:line evidence and checks, and omit violations when empty. Use unique JSON
+keys. Tool echoes and incomplete or failed final turns cannot establish a pass.
 
 ```ORCA_WF_REVIEW_JSON
 {"verdict":"pass|fail|blocked","summary":"<evidence>","checks":["<check>"],"violations":["<defect>"]}

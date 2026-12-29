@@ -11,7 +11,7 @@ import {               AmbiguousRepo, ConfirmedStartFailure, currentWorktree, or
 import { reviewContract } from './finish.mjs'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.mjs'
 import { prepareVerification } from './verification.mjs'
-import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, startRetry, task, transaction,                       } from './state.mjs'
+import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, startGuards, task, transaction,                       } from './state.mjs'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.mjs'
 
 function resolveDeps(state       , id        , refs          ) {
@@ -304,7 +304,7 @@ export function dispatch(input                          , config               ,
     for (let attempt = 0; ; attempt++) {
       try {
         started = startWorker(call,record.effort ? [...args,'--effort',record.effort] : args,cwd,
-          startRetry(reservation,validateLaunch))
+          startGuards(reservation,validateLaunch))
         break
       } catch (error) {
         if (!(error instanceof UnsupportedEffort) || !record.effort) throw error

@@ -14,7 +14,7 @@ import { type Adapter, checkWorkerIdentity, checkWorkerWorktree, ConfirmedStartF
   startWorker, UncertainStart, UnsupportedEffort, workerFailureExit, workerWorktree } from './orca-adapter.ts'
 import { checkHelperInstalled } from './preflight.ts'
 import { assertNoHelperWriter, assertUnchanged, assertWorkerAvailable, available, checkFrozen, clearReservation,
-  failReservation, inWorkspace, isFrozen, reserve, rotateWorker, startRetry, task, transaction, type State, type Task } from './state.ts'
+  failReservation, inWorkspace, isFrozen, reserve, rotateWorker, startGuards, task, transaction, type State, type Task } from './state.ts'
 import { allowedTargets, baselineManifest, contains, gitHead, gitRoot, writableScope } from './workspace.ts'
 
 type Input = ReturnType<typeof parse>
@@ -235,7 +235,7 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
       try {
         checkingAgent = true
         return startWorker(call,t.effort ? [...args,'--effort',t.effort] : args,t.cwd,
-          startRetry(lease,s=>assertUnchanged(available(task(s,parent.id)),parent)))
+          startGuards(lease,s=>assertUnchanged(available(task(s,parent.id)),parent)))
       } catch (error) {
         if (!(error instanceof UnsupportedEffort) || !t.effort || attempt >= 2) throw error
         checkingAgent = false

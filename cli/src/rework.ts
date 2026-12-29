@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs'
 import { preflight } from './dispatch.ts'
 import { dispatchModel, launchModel } from './models.ts'
 import { checkWorkerWorktree, ConfirmedStartFailure, delivery, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isSystemErrorCode, isUncertainSendText, orca, orcaCli, requireRelease,
-  reviewSettled, scanOrcaValues, selectorPath, sendRecoveryPaths, showWorker, startWorker, UNRESUMABLE_MESSAGE,
+  recoverReopenedStart, reviewSettled, scanOrcaValues, selectorPath, sendRecoveryPaths, showWorker, startWorker, UNRESUMABLE_MESSAGE,
   UncertainStart, workerWorktree, type Adapter } from './orca-adapter.ts'
-import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, reserve, rotateWorker, startRetry, task, transaction, type State, type Task } from './state.ts'
-import { changedPathsSinceDev, directory } from './workspace.ts'
+import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, reserve, rotateWorker, startGuards, task, transaction, type State, type Task } from './state.ts'
+import { changedPathsSinceDev, directory, gitRoot, overlaps } from './workspace.ts'
 import { excerpt } from './verification.ts'
 
 type Options = Record<string,string>
@@ -346,6 +346,14 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
   const body = ['Inspect existing incremental changes. Fix all listed issues strictly within writable paths and rerun checks.',
     JSON.stringify(advice),fullFeedback && fullFeedback.length > 800 ? fullFeedback : '',
     o.criteria && 'Criteria: ' + o.criteria].filter(Boolean).join('\n')
+  const guards = startGuards(reserved,state => {
+    noReview(state,dev)
+    const root = gitRoot(dev.cwd)
+    if ((!root && state.locks[dev.cwd] !== id) ||
+        Object.entries(state.locks).some(([path,owner]) => owner !== id && overlaps(path,root ?? dev.cwd))) {
+      throw new Error('Lost write lock during rework')
+    }
+  })
   let mutation = false
   let launchAttempted = false
   let defaulted = false
@@ -363,12 +371,16 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       try {
         response = call(['send','--to','dispatch:' + dev.dispatchId,'--type','handoff','--subject',subject,'--body',body],dev.cwd)
       } catch (error) {
+        recoverReopenedStart(call,error,dev,guards.verify)
         if (!unresumable(error,dev)) throw error
         freshReason = 'session_unresumable'
       }
       // Injected adapters may return an explicit rejection. Validation of a
       // resolved send must never turn an uncertain outcome into a fresh start.
-      if (response?.ok === false && unresumable(response,dev)) freshReason = 'session_unresumable'
+      if (response?.ok === false) {
+        recoverReopenedStart(call,response,dev,guards.verify)
+        if (unresumable(response,dev)) freshReason = 'session_unresumable'
+      }
       if (!freshReason) {
         const tree = workerWorktree(response ?? {},true)
         const sent = delivery(response,dev.dispatchId)
@@ -394,6 +406,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
         if (!reviewSettled(show)) throw new Error('Prior worker is still active or unverifiable: ' + dev.dispatchId)
         if (!exitConfirmed(show,show)) {
           mutation = true
+          guards.verify()
           const released = requireRelease(call(['worker-release','--dispatch',dev.dispatchId],dev.cwd),dev)
           const after = showWorker(call,dev)
           verifyPriorTree(released)
@@ -409,13 +422,9 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       if (model) args.push('--model',model)
       if (effort) args.push('--effort',effort)
       if (dev.item) args.push('--item',dev.item)
-      transaction(state => {
-        assertUnchanged(task(state,id),reserved)
-        checkFrozen(state,dev.cwd,dev.workspace)
-        noReview(state,dev)
-      })
+      guards.verify()
       launchAttempted = true
-      started = startWorker(call,args,dev.cwd,startRetry(reserved,state=>noReview(state,dev)),
+      started = startWorker(call,args,dev.cwd,guards,
         verifiedId ? 'id:' + verifiedId : dev.worktree)
       mutation = true
       const path = started.path ?? selectorPath(started.worktreeId ?? '')

@@ -4,7 +4,7 @@ import { hostname } from 'node:os'
 import { unlinkSync } from 'node:fs'
 
 import { overlaps,               } from './workspace.mjs'
-import { checkWorkerWorktree, RetryWorktreeConflict,                     } from './orca-adapter.mjs'
+import { checkWorkerWorktree, RetryIdentityConflict, RetryWorktreeConflict,                     } from './orca-adapter.mjs'
 
 
 // Windows readers can briefly prevent replacement. Retry only the same
@@ -238,15 +238,30 @@ export function assertWorkerAvailable(state       , owner      , dispatchId     
   if (conflict) throw new WorkerConflict(conflict)
 }
 
-export function startRetry(lease      , validate                        ) {
-  return (dispatchId         , taskId         ) => transaction(state => {
-    assertUnchanged(task(state,lease.id),lease)
-    checkFrozen(state,lease.workspace,lease.cwd)
-    if (dispatchId && taskId) assertWorkerAvailable(state,lease,dispatchId,taskId)
-    validate(state)
-    state.audit.push({task:lease.id,at:new Date().toISOString(),action:'startRetry',
-      reason:JSON.stringify({failure:'startFailed',dispatchId,taskId})})
-  })
+// An unchanged reservation does not rule out another task claiming these
+// IDs since the last host read. Recheck both in the same transaction.
+export function assertWorkerLease(state       , lease      ) {
+  assertUnchanged(task(state,lease.id),lease)
+  assertWorkerAvailable(state,lease,lease.dispatchId,lease.orcaTaskId)
+}
+
+export function startGuards(lease      , validate                        ) {
+  function verify(dispatchId         , taskId         , retry = false) {
+    transaction(state => {
+      assertWorkerLease(state,lease)
+      checkFrozen(state,lease.workspace,lease.cwd)
+      if (dispatchId && taskId) {
+        if (dispatchId === lease.dispatchId || (lease.operation !== 'resume' && taskId === lease.orcaTaskId)) {
+          throw new WorkerConflict('Startup candidate reuses the current worker')
+        }
+        assertWorkerAvailable(state,lease,dispatchId,taskId)
+      }
+      validate(state)
+      if (retry) state.audit.push({task:lease.id,at:new Date().toISOString(),action:'startRetry',
+        reason:JSON.stringify({failure:'startFailed',dispatchId,taskId})})
+    })
+  }
+  return {verify,beforeRetry:(dispatchId        ,taskId        ) => verify(dispatchId,taskId,true)}
 }
 
 export function rotateWorker(state       , dev      , dispatchId        , taskId        ) {
@@ -402,7 +417,7 @@ export function failReservation(reserved      , error         , uncertain       
   const taskId = started?.taskId || launchError?.taskId
   const replacement = started && (reserved.operation === 'resume' || reserved.operation === 'rework')
     ? replacementEvidence(reserved,started) : undefined
-  const auditOnly = error instanceof WorkerConflict || replacement?.conflict ||
+  const auditOnly = error instanceof WorkerConflict || error instanceof RetryIdentityConflict || replacement?.conflict ||
     (replacement && error instanceof RetryWorktreeConflict)
   const detail = context ? (error instanceof Error ? error.message : String(error)) + ' (' + context + ')' : String(error)
   const reason = detail + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') +

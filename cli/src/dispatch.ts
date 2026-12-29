@@ -11,7 +11,7 @@ import { type Adapter, AmbiguousRepo, ConfirmedStartFailure, currentWorktree, or
 import { reviewContract } from './finish.ts'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.ts'
 import { prepareVerification } from './verification.ts'
-import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, startRetry, task, transaction, type Task, type State } from './state.ts'
+import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, startGuards, task, transaction, type Task, type State } from './state.ts'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.ts'
 
 function resolveDeps(state: State, id: string, refs: string[]) {
@@ -304,7 +304,7 @@ export function dispatch(input: ReturnType<typeof parse>, config: RuntimeConfig,
     for (let attempt = 0; ; attempt++) {
       try {
         started = startWorker(call,record.effort ? [...args,'--effort',record.effort] : args,cwd,
-          startRetry(reservation,validateLaunch))
+          startGuards(reservation,validateLaunch))
         break
       } catch (error) {
         if (!(error instanceof UnsupportedEffort) || !record.effort) throw error

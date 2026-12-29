@@ -27,7 +27,8 @@ launchers when script execution is restricted.
    It attempts native gate resolution automatically. Check `orcaGateResolved`
    and reconcile any sync error. Escalate product scope, risk or diminishing
    returns to the owner. Never bypass a failed or blocked review. Acceptance
-   requires a fresh pass on unchanged work.
+   requires a fresh pass on unchanged work. Reject duplicate JSON keys, tool
+   echoes and interrupted final turns, even if a pass fence looks complete.
    Use the fifth role `helper` for repetitive tasks via
    `orca-wf dispatch sub-helper --parent-task <id> --readonly --goal "..." --wait --json`.
    Reviewers cite exit codes and file:line evidence and personally verify critical
@@ -39,7 +40,7 @@ launchers when script execution is restricted.
    For a named model with no effort override—or a bare `antigravity` launch with
    both model and effort unset—the CLI probes/warms the catalog and pins the
    default model (for bare `antigravity`) plus the safe catalog effort (prefer
-   `high` when missing or excessive) to avoid global `xhigh` inheritance. It
+   `high`, then `medium`, then `low` when missing or excessive) to avoid global `xhigh` inheritance. It
    degrades gracefully when the catalog or effort levels are unavailable.
 4. On "Worker exited without reporting" or a transport drop, inspect
    `orca-wf status --full`, `orca orchestration worker-show --dispatch <id>`
@@ -48,11 +49,15 @@ launchers when script execution is restricted.
    review, including `startFailed` at `dispatch_input`. The CLI retries a
    definite pre-input startup failure up to twice (releasing and `worker-show`-verifying
    residual-terminal-only `startFailed` dispatches first, with live `[6000, 15000]` ms
-   backoff and `antigravity` catalog warm-up). If all retries still hit confirmed
+   backoff). Live Antigravity refreshes its catalog before the first attempt
+   and each retry. Resume keeps the native task ID and requires a new dispatch.
+   Sub-research needs an active, unfrozen dev parent. Check lease, worktree and
+   worker ownership before releasing any terminal. If all retries still hit confirmed
    `dispatch_input` `startFailed` and final release/`worker-show` verification
-   confirms zero live workers or residuals, it releases the reservation cleanly
-   (`start-failed-clean`) without freezing; any release failure or uncertain
-   evidence still freezes ownership. Stop and redispatch a stale review.
+   confirms exit and no residuals, the CLI logs `start-failed-clean`. A failed
+   rework reopen needs matching worker reads before and after release. Only after
+   confirmed cleanup, retry with `orca-wf rework <id> --fresh --feedback "..."`.
+   The developer keeps its lock and budget. Uncertain cleanup freezes ownership. Stop and redispatch a stale review.
    Verify ownership and limit recovery to two attempts, then escalate. Never restart
    a user-cancelled worker. On cancellation use `orca-wf stop`. If liveness is unverifiable, freeze the
    workspace, retain ownership and reconcile before any takeover. Use

@@ -1,5 +1,5 @@
 import { checkWorkerWorktree, ConfirmedStartFailure, retryConfirmed, nativeId, selectorPath, settlement, showWorker, startWorker, UncertainStart, workerWorktree,              } from './orca-adapter.mjs'
-import { activeDev, assertUnchanged, available, checkFrozen, clearReservation, failReservation, invalidateReviews, isFrozen, reserve, rotateWorker, startRetry, task, transaction, WorkerConflict,                       } from './state.mjs'
+import { activeDev, assertUnchanged, available, checkFrozen, clearReservation, failReservation, invalidateReviews, isFrozen, reserve, rotateWorker, startGuards, task, transaction, WorkerConflict,                       } from './state.mjs'
 import { assertWritableScope, baseline, directory, gitRoot, overlaps } from './workspace.mjs'
 import { dispatchModel } from './models.mjs'
 
@@ -15,6 +15,7 @@ function scope(state       , worker      ) {
     throw new Error('Cannot confirm original worktree and workspace ownership')
   }
   checkFrozen(state,worker.cwd,worker.workspace,root ?? worker.cwd)
+  if (worker.role === 'sub-research') activeDev(state,worker.parent )
   if (worker.role === 'review') {
     const parent = activeDev(state,worker.parent ,undefined,worker.id)
     if (parent.pendingGateId || parent.gateId) throw new Error('Human gate required before resume')
@@ -81,14 +82,14 @@ export function resume(id        , call         , hostCall         ) {
       scope(state,worker)
     })
     // Omitting --worktree reuses the failed dispatch's exact workspace or fails closed.
-    const next = started = startWorker(call,args,worker.cwd,startRetry(worker,state=>scope(state,worker)),
+    const next = started = startWorker(call,args,worker.cwd,startGuards(worker,state=>scope(state,worker)),
       verifiedId ? 'id:' + verifiedId : worker.worktree)
     const path = next.path ?? selectorPath(next.worktreeId ?? '')
     if (verifiedId ? next.worktreeId !== verifiedId : !path) {
       throw new WorkerConflict('Retry worktree mismatch: expected ' + (verifiedId ?? worker.cwd) +
         ', received ' + (next.worktreeId ?? path ?? 'no workspace evidence'))
     }
-    if (next.dispatchId === worker.dispatchId || worker.previousDispatchIds?.includes(next.dispatchId) ||
+    if (next.taskId !== worker.orcaTaskId || next.dispatchId === worker.dispatchId || worker.previousDispatchIds?.includes(next.dispatchId) ||
         (path && directory(path) !== worker.cwd && directory(path) !== gitRoot(worker.cwd))) {
       throw new WorkerConflict('Retry did not confirm a new dispatch in the original worktree')
     }

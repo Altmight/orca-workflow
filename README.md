@@ -170,7 +170,7 @@ orca-wf status
 
 在五张角色卡分别选代理和模型。模型支持时还可选思考深度（effort）。例如，在「轻量执行协作者」卡选择 DSH 并让模型跟随默认，即优先使用 Flash。用「刷新模型」重新获取目录，用「跟随默认」清除对应覆盖。切换代理会清空该角色原有模型选择。点「保存当前工作区覆盖」或「保存全局默认」，回到「分工与状态」检查。需要撤销本地覆盖时选「恢复继承全局默认」。
 
-指定模型但未设置 effort，或以默认设置启动 `antigravity`（模型与 effort 均未指定）时，CLI 会先探测并预热模型目录：对裸 `antigravity` 自动锁定默认模型并显式传入安全默认 effort（优先 `high`，避免继承桌面端的全局 `xhigh`），任务记录为 `effortSource: "model-default"`。目录不可用、返回空列表或默认模型无可选档位时优雅降级并省略对应参数；Codex/DSH 默认模型行为保持不变。
+指定模型但未设置 effort，或以默认设置启动 `antigravity`（模型与 effort 均未指定）时，CLI 会先探测并预热模型目录：对裸 `antigravity` 自动锁定默认模型并显式传入安全默认 effort（依次优先 `high`、`medium`、`low`，保留显式指定且受支持的 `xhigh`），任务记录为 `effortSource: "model-default"`。目录不可用、返回空列表或默认模型无可选档位时优雅降级并省略对应参数；Codex/DSH 默认模型行为保持不变。
 
 CLI 的 `mode set` 仅接受 `team`、`duo`、`off`。**CUSTOM 在侧栏设置**。下例把当前目录的绝对路径作为工作区，请在目标项目根目录执行。`"$PWD"` 在 PowerShell、Bash 和 Zsh 中均可使用。
 
@@ -247,12 +247,12 @@ orca-wf dispatch review --dev-task demo-doc --delegation helper-readonly --crite
 orca-wf finish demo-doc --json
 ```
 
-确认 `action` 为 `accepted`。只有检查通过、最新审阅为 `pass` 且快照仍一致时才验收。验收只更新工作流状态，不会替你提交或推送 Git 变更。
+最终审阅消息必须完整。JSON 键重复、工具输出与正文冲突、生成被截断或报错时，即使看见 `pass` 也不能验收。确认 `action` 为 `accepted`。只有检查通过、最新审阅为 `pass` 且快照仍一致时才验收。验收只更新工作流状态，不会替你提交或推送 Git 变更。
 
 ### 5. 按结果选择下一步
 
 - **想逐阶段自动推进**时，可用 `orca-wf advance demo-doc --wait --json` 代替上面的手动审阅与验收。每次只推进一个阶段。看到 `review_dispatched` 后再运行一次等待审阅并处理结论。不要重复派审。
-- **审阅失败**时，根据实际反馈返工，例如 `orca-wf rework demo-doc --feedback "补充插件测试的检查范围" --json`。返工后重新独立审阅。若结果为 `blocked`，先解决阻塞原因。
+- **审阅失败**时，根据实际反馈返工，例如 `orca-wf rework demo-doc --feedback "补充插件测试的检查范围" --json`。若重开会话时输入未送达，CLI 会在释放终端前后分别核验。仅在看到 `start-failed-clean` 后，才用原反馈加 `--fresh` 重试。此时原 Dev 身份、写锁和返工额度均保留。返工后重新独立审阅。若结果为 `blocked`，先解决阻塞原因。
 - **Dev 崩溃或传输中断**时，先按下文核实退出状态，符合条件再运行 `orca-wf resume demo-doc --json`。已验收的任务无需执行这些命令。
 
 更多示例见 [CLI 手册](cli/README.md)，包括[任务模板与依赖](cli/README.md#task-recipes-and-dependencies)、[返工授权](cli/README.md#rework-and-authorization)和[审阅结果格式](cli/README.md#finish-a-team-review)。
@@ -315,8 +315,8 @@ orca plugin list
 | 显示的模式与预期不同 | 分开使用 `--workspace "$PWD"` 和 `--bot lead` 查询 `mode show --json`。检查生效范围和覆盖来源，必要时在侧栏恢复继承。 |
 | 已保存的模型不支持某个 effort | 派工会尝试较低的可用档位或模型默认值。显式传入不支持的 `--effort` 会报错。用 `orca-wf models` 查询可选项。模型本身已下架时请重新选择。 |
 | PowerShell 找不到命令或路径被拆开 | 检查 `PATH`，可直接用 `orca-wf.cmd`。含空格的路径加双引号，长目标可用 `--goal-file` 指向 UTF-8 文件。若侧栏找不到 Node，可将 `ORCA_WF_NODE` 设为 Node 可执行文件的绝对路径。 |
-| 代理崩溃或连接中断 | 运行 `orca-wf status --full --json`，用其中的 `dispatchId` 查询 `orca orchestration worker-show --dispatch <dispatchId> --json`。核对工作树、变更和写入归属。对已确认退出且失败或仅有退出证据的活跃 Dev、Research、Sub-research、Review 任务使用 `orca-wf resume <task-id>`。审阅快照变更后，先停止旧审阅再重新派审。仍在运行、用户取消或退出不明时不要重启。冻结任务先按[恢复指南](cli/README.md#recover-a-worker-or-reservation)核查。 |
-| `dispatch_input` 阶段出现 `startFailed` | 启动时若能确认输入尚未送达且没有存活的代理，CLI 最多自动重试两次（审计记录为 `startRetry`，live 默认退避 `[6000, 15000]` ms，并对 `antigravity` 做最佳努力目录预热）；若 Orca 仅残留匹配的失败终端（`residualResources`），CLI 会先核验工作区绑定并执行 `worker-release` 与 `worker-show` 确认退出后再退避重试。若三次均确认为 `dispatch_input` `startFailed` 且最终残留终端已确认释放并校验无残留，CLI 会清理预约与写锁并记录 `start-failed-clean`，不再冻结工作区；仅当释放失败、`worker-show` 矛盾、非终端残留或状态不明时仍 fail-closed 冻结并保留归属。若派工返回后才发现失败，请按上行核实后恢复。 |
+| 代理崩溃或连接中断 | 运行 `orca-wf status --full --json`，用其中的 `dispatchId` 查询 `orca orchestration worker-show --dispatch <dispatchId> --json`。核对工作树、变更和写入归属。对已确认退出且失败或仅有退出证据的活跃 Dev、Research、Sub-research、Review 任务使用 `orca-wf resume <task-id>`。恢复必须沿用原生任务 ID，并返回新的派发 ID。Sub-research 的父 Dev 必须活跃且未冻结。审阅快照变更后，先停止旧审阅再重新派审。仍在运行、用户取消或退出不明时不要重启。冻结任务先按[恢复指南](cli/README.md#recover-a-worker-or-reservation)核查。 |
+| `dispatch_input` 阶段出现 `startFailed` | CLI 最多自动重试两次。Antigravity 在验证结束后、首次启动前及每次重试前预热当前工作区模型目录，单次最多 8 秒。每次释放残留终端前都会核对预约、工作树和派发归属。释放须有明确回执，再由 `worker-show` 确认同一终端已释放、已退出且没有输入送达或执行记录。三次启动均失败且清理确认后，CLI 记录 `start-failed-clean` 并撤销本次预约。只有首次派工失败才释放新建的写锁。证据矛盾或不明时保留归属并冻结。 |
 
 ## 仓库导航
 

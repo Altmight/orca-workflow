@@ -582,7 +582,7 @@ test('writable sub-helper cleans up without freezing parent dev on exhausted con
       return {
         ok:true,
         result:{
-          dispatchId:id,taskId:'task_h',workspace,state:'failed',stage:'dispatch_input',
+          dispatchId:id,taskId:'task_h',workspace,state:'failed',stage:'dispatch_input',terminal:'structworker_h_' + helperStarts,
           liveness:'exited',terminalState:'released',residualResources:[]
         }
       }

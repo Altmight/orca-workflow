@@ -88,7 +88,8 @@ function setup(t: TestContext, send?: SendOutput) {
       {stage:'settled',terminalState:'released',liveness:'exited'} : idle
     if (op === 'send') return {messageId:'msg_1'}
     if (op === 'worker-read') return {messages:[{role:'assistant',text:fence('pass')}]}
-    if (op === 'worker-start') return {dispatchId:'d' + calls.length,taskId:'t' + calls.length,worktree:{path:dir,id:'repo::' + dir}}
+    if (op === 'worker-release') return {state:'released'}
+    if (op === 'worker-start') return {dispatchId:'d' + calls.length,taskId:args.includes('--task') ? flag(args,'--task') : 't' + calls.length,worktree:{path:dir,id:'repo::' + dir}}
     return {ok:true}
   }
   const delays:number[] = []
@@ -2506,7 +2507,7 @@ test('real launch refusal ignores echoed transport text but retains unrelated di
   process.env.ORCA_CLI_COMMAND = process.execPath
   const launch = () => execute(['dispatch','dev','--task','dev','--cwd',f.cwd,'--goal','fix EPIPE','--writable','src'],
     (args,cwd)=>args[0] === 'worker-start' ? orca(args,cwd) : f.adapter(args,cwd))
-  const refusal = {ok:false,error:{code:'invalid_argument'},argv:['--spec','fix EPIPE'],spec:'fix EPIPE'}
+  const refusal = {ok:false,error:{code:'invalid_argument'},argv:['--spec','fix EPIPE'],spec:'fix EPIPE in worker-release'}
   for (const extra of [{},{vendor:{trace:'ECONNRESET'}}]) {
     f.write('orchestration','console.log(JSON.stringify('+JSON.stringify({...refusal,...extra})+'));process.exitCode=1')
     if ('vendor' in extra) {
@@ -2675,7 +2676,8 @@ test('named research pins safe defaults and lowers a rejected model-default effo
     }) as Task
   for (const [id,levelsForModel,preferred,expected] of [
     ['safe',levels,undefined,'high'],['over',levels,'xhigh','high'],['lower',levels,'medium','medium'],
-    ['first',['low','medium'],undefined,'low'],['empty',[],undefined,undefined],['offline',undefined,undefined,undefined]
+    ['safe-medium',['xhigh','medium'],undefined,'medium'],['safe-low',['max','low'],'max','low'],
+    ['first',['low','medium'],undefined,'medium'],['empty',[],undefined,undefined],['offline',undefined,undefined,undefined]
   ] as const) {
     const result = launch(id,levelsForModel && [...levelsForModel],preferred)
     const args = f.calls.at(-1)!
@@ -2970,6 +2972,7 @@ test('startup failure cannot mask cancellation or user stop in any current worke
   const f = setup(t)
   const dev = f.dev()
   for (const conflict of [{state:'cancelled'},{state:'canceled'},{worker:{status:'stopped'}},
+    {cancellation:{requested:true}},{worker:{cancellation:{requested:true}}},
     {cleanup:{worker:{phase:{kind:'cancelled'}}}},
     {task:{outcome:'cancelled'}},{stopReason:'user_cancelled'},{userStopped:true},{cancelled:true},
     {stop:{reason:'user-cancelled'}},{userStop:true},{cancelledByUser:true},{stopReason:'user_requested_stop'},
@@ -3242,6 +3245,7 @@ test('saved effort has at most two retries with the last using the model default
 })
 
 for (const extra of [{cause:{errors:['EPIPE']}},{dispatchId:'candidate'},{taskId:'native'},{liveness:'live'},
+  {executed:true},{messageSent:true},{details:{next:'worker-release --dispatch d'}},
   {result:{accepted:true}},{status:'running'}]) {
   test('unsupported effort cannot override contradictory launch evidence ' + JSON.stringify(extra),t => {
     const f = scholar(t)
@@ -3868,7 +3872,7 @@ test('resume freezes a path-based retry when the opaque worktree ID changes afte
   const dev = f.dev()
   assert.equal(dev.worktree,'path:' + f.cwd)
   f.mock['worker-show'] = () => ({...deadWorker,worker:{worktree:{path:f.cwd,id:'tree-A'}}})
-  f.mock['worker-start'] = () => ({dispatchId:'misplaced',taskId:'other-task',worktreeId:'tree-B'})
+  f.mock['worker-start'] = () => ({dispatchId:'misplaced',taskId:dev.orcaTaskId,worktreeId:'tree-B'})
   assert.throws(()=>f.run('resume','dev'),/FROZEN.*worktree.*misplaced/)
   const {tasks,locks,audit} = f.state()
   assert.equal(tasks.dev.status,'FROZEN')
@@ -3936,11 +3940,11 @@ test('resume reserves once, retries exact native worker and invalidates stale pa
   f.mock['worker-show'] = () => ({...deadWorker,worktree:dev.worktree})
   f.mock['worker-start'] = () => {
     assert.throws(()=>f.run('resume','dev'),/busy/)
-    return {dispatchId:'next',taskId:'next-task',worktree:dev.worktree}
+    return {dispatchId:'next',taskId:dev.orcaTaskId,worktree:dev.worktree}
   }
   const updated = f.run('resume','dev')
   assert.deepEqual(f.calls.at(-1),['worker-start','--task',dev.orcaTaskId,'--retry-of',dev.dispatchId,'--agent',dev.agent])
-  assert.deepEqual([updated.dispatchId,updated.orcaTaskId,updated.reworkUsed],['next','next-task',0])
+  assert.deepEqual([updated.dispatchId,updated.orcaTaskId,updated.reworkUsed],['next',dev.orcaTaskId,0])
   assert.equal(f.state().tasks[r.id].status,'stale')
   assert.equal(f.state().tasks[r.id].verdict,undefined)
   assert.equal(f.state().locks[f.cwd],'dev')
@@ -4028,7 +4032,9 @@ test('tool blocks cannot hide assistant retractions or conflicting text represen
     assert.equal(f.state().tasks[review.id].verdict,undefined)
   }
   const final = {role:'assistant',blocks:tools,text:fence('fail')}
-  assert.equal(extractReviewVerdict([{messages:[prior,final]}]).verdict,'fail')
+  assert.throws(()=>extractReviewVerdict([{messages:[prior,final]}]),/malformed review/)
+  const mixed = {...final,blocks:[...tools,{type:'text',text:final.text}]}
+  assert.equal(extractReviewVerdict([{messages:[prior,mixed]}]).verdict,'fail')
   assert.throws(()=>extractReviewVerdict([{messages:[{...prior,blocks:pass},{role:'assistant',blocks:tools}]}]),/superseded.*--report-file/)
 })
 
@@ -4947,7 +4953,7 @@ test('residual-terminal startFailed releases 3rd residual cleanly without freezi
   assert.equal(launched.model,'gemini-4-neon')
   assert.equal(launched.effort,'high')
   assert.equal(launched.effortSource,'model-default')
-  assert.match(readFileSync(warmupMarker,'utf8'),/models --agent antigravity/)
+  assert.equal(readFileSync(warmupMarker,'utf8').match(/models --agent antigravity --worktree path:/g)?.length,2)
 })
 
 test('residual-terminal startFailed fails closed without retry on release failure, worker-show contradiction or non-terminal residuals',t => {
@@ -5057,6 +5063,50 @@ test('bare antigravity dispatch auto-pins default model and safe high effort and
   assert.equal(codexDev.effort,undefined)
 })
 
+const openSession = {next:'The worker session was left open.'}
+const releaseFailure = {lastError:'Failed to release terminal'}
+const conflictingStartSignals = [
+  {inputDelivery:'confirmed'}, {cancellation:{requested:true}}, {diagnostics:['Input delivery succeeded.']},
+  {isCancelled:true}, {dispatchInputDelivered:true}, {diagnostics:['Worker started executing the input.']}
+]
+const preInputContradictions = [
+  ...conflictingStartSignals,
+  {dispatch_input_delivery:'unverified'}, {worker:{messageDeliveryStatus:'confirmed'}},
+  {inputDeliveryAtMs:0}, {inputDelivery:{}}, {inputExecution:'confirmed'}, {cancellation:'requested'},
+  {metadata:{preambleDelivery:{status:'unknown'}}}, {input:{delivery:'confirmed'}},
+  {worker:{cancellation:{requestedAt:0}}}, {metadata:{abort:{requested:true}}},
+  {details:{cancel:{isRequested:true}}}, {cancellation:{status:'requested'}},
+  {warnings:['The dispatch input delivery was confirmed.']}, {details:{reason:'Message delivery has already succeeded.'}},
+  {diagnostics:['Delivery of the preamble completed.']}, {notes:['Input delivery: successful.']},
+  {metadata:{is_canceled:true}}, {worker:{wasAborted:true}}, {projection:{isCancellationRequested:true}},
+  {worker:{dispatch_input_accepted:true}}, {metadata:{dispatchInputDeliveredAtMs:0}},
+  {dispatchInput:{status:'delivered'}}, {details:{isInputDelivered:true}}, {worker:{hasExecuted:true}},
+  {warnings:['The agent has already begun processing your prompt.']},
+  {details:{reason:'The worker started to execute the dispatch input.'}},
+  {diagnostics:['The worker has started executing the input.']},
+  {diagnostics:['The worker executed the input.']}, {details:{warnings:['The agent has already processed your prompt.']}},
+  {metadata:{reason:'The dispatch input was executed.'}}, {notes:['The worker is executing the message.']},
+  {worker:{completed:true}}, {worker:{success:true}}, {projection:{dispatch:{succeeded:true}}},
+  {task:{done:true}}, {worker:{complete:true}}, {worker:{ok:true}}, {release:{result:{worker:{success:true}}}},
+  {diagnostics:['The worker accepted the input.']}, {details:{warnings:['The host already sent your message.']}},
+  {cancelledAt:'2026-12-29T21:30:00Z'}, {metadata:{canceled_at:0}}, {worker:{abortRequestedAtMs:1234}},
+  {reason:'Input was delivered to the worker.'}, {inputAcceptedAt:'2026-12-29T21:30:00Z'},
+  {metadata:{input_accepted_at:1798579800000}}, {input:{acceptedAt:0}}, {messageSentAtMs:1234},
+  {diagnostics:[{note:'The preamble has already been sent.'}]}, {details:{...releaseFailure}},
+  {warnings:['Terminal release failed.']},
+  {handoffVerified:true}, {inputReceived:true}, {notes:['input_accepted']}, {hints:['Cancelled by user']},
+  {subcode:'executing'}, {projection:{execution:{verified:true}}}, {preamble_ack:true}, {turn:{seen:true}},
+  {metadata:{prompt:{processed:true}}}, {execDispatched:true}, {send:{customFlag:true}}, {messagePersisted:true},
+  {meta:[{extra:'Worker input received before timeout'}]}, {notes:['Already handed to terminal.']},
+  {next:{prompt:'Message sent to worker'}}, {diagnostics:[{body:'Preamble delivered earlier'}]},
+  {unexpected:'A turn observed after failure'}, {hints:['success']}, {info:{label:'started_fresh'}},
+  {deliveryConfirmed:true}, {reason:'handed_to_terminal'}, {code:'executing'}, {warnings:['Cancelled by user']},
+  {metadata:{delivery_confirmed:true}}, {send:{confirmed:true}}, {messageConfirmed:true},
+  {projection:{reason:' Input-Accepted '}}, {details:[{resultCode:'EXECUTING'}]}, {reason:'delivery_confirmed'},
+  {warning:'User aborted the dispatch'}, {warnings:[{text:'Canceled by user'}]},
+  {diagnostics:[{reason:'handedToTerminal'}]}, {worker:{executing:true}}
+]
+
 test('exhausted 3rd residual startFailed freezes fail-closed when 3rd worker-release fails or 3rd worker-show contradicts',t => {
   const f = setup(t)
   const workspace = 'folder:11111111-2222-3333-4444-555555555555'
@@ -5086,8 +5136,11 @@ test('exhausted 3rd residual startFailed freezes fail-closed when 3rd worker-rel
 
   // 3rd worker-show contradicts (live, stage!=dispatch_input, worktree conflict) -> must FREEZE!
   for (const contradiction of [
-    {liveness:'live'},
-    {stage:'running'},
+    openSession, releaseFailure, ...preInputContradictions,
+    {liveness:'live'}, {delivery:'reopened'},
+    {stage:'running'}, {inputAccepted:true}, {executed:true}, {started:true}, {inputDelivered:true},
+    {delivered:true}, {metadata:{turnObserved:true}}, {released:false}, {terminal:'other'}, {terminal:undefined},
+    {liveness:undefined}, {terminalState:undefined}, {failedStage:'settled'},
     {workspace:'folder:99999999-9999-9999-9999-999999999999'}
   ]) {
     starts = 0
@@ -5188,4 +5241,719 @@ test('parseReviewVerdict and --report-file reject trailing markdown with explici
   writeFileSync(report,trailing)
   assert.throws(() => f.run('finish','dev','--report-file',report),
     /Superseded or retracted ORCA_WF_REVIEW_JSON verdict \(trailing text after the closing fence is disallowed; put only the fenced ORCA_WF_REVIEW_JSON block at the end of the reply or --report-file\)/)
+})
+
+test('audit: duplicate keys including escaped and nested names never authorize a pass',() => {
+  for (const raw of [
+    '{"verdict":"fail","verdict":"pass","summary":"ok"}',
+    '{"verdict":"pass","summary":"ok","violations":["bad"],"viola\\u0074ions":[]}',
+    '{"verdict":"pass","summary":"ok","checks":[{"k":1,"k":2}]}'
+  ]) assert.throws(()=>parseReviewVerdict(fence('pass').replace(/^\{.*\}$/m,raw)),/Duplicate key/)
+  assert.equal(parseReviewVerdict(fence('pass',{summary:'"verdict": {}, "verdict": ok'}))?.verdict,'pass')
+})
+
+test('audit: tool echoes and incomplete final assistant turns cannot pass',() => {
+  const text = fence('pass'), tool = {type:'tool-result',output:text}, prose = {type:'text',text}
+  const read = (row:object) => extractReviewVerdict([{messages:[{role:'assistant',text,...row}]}])
+  for (const row of [{blocks:[tool]},{content:[tool]},{blocks:[tool],text:undefined,content:text},{blocks:[]}]) {
+    assert.throws(()=>read(row),/malformed review/)
+  }
+  for (const reason of ['length','max_tokens','max_output_tokens','content_filter','error','failed','cancelled',
+    'canceled','aborted','interrupted','incomplete','truncated','clipped']) {
+    for (const key of ['finishReason','finish_reason','stopReason','stop_reason','status','state']) {
+      assert.throws(()=>read({[key]:reason}),/report-file/)
+      assert.throws(()=>read({blocks:[{...prose,[key]:reason}]}),/report-file/)
+    }
+  }
+  for (const row of [{incomplete:true},{error:'failed'},{content:[{...prose,error:{message:'error'}}]}]) {
+    assert.throws(()=>read(row),/report-file/)
+  }
+  for (const reason of ['stop','end_turn','completed','succeeded','done']) {
+    assert.equal(read({blocks:[tool,prose],finishReason:reason}).verdict,'pass')
+  }
+  assert.equal(extractReviewVerdict([{messages:[{role:'assistant',finishReason:'length'}],nextCursor:'more'},
+    {messages:[{role:'assistant',text}]},{messages:[]}]).verdict,'pass')
+})
+
+test('audit: same-worktree foreign native task stays audit-only on resume success and error',t => {
+  const f = setup(t)
+  for (const kind of ['success','error','shadowed','nested-success','nested-error']) {
+    const prior = f.dev()
+    f.mock['worker-show'] = () => ({...deadWorker,worktree:prior.worktree})
+    let n = 0
+    f.mock['worker-start'] = () => {
+      if (++n === 1 && kind.startsWith('nested')) {
+        return {ok:false,result:{...startFailed,dispatchId:'first',taskId:prior.orcaTaskId,worktree:prior.worktree}}
+      }
+      if (kind === 'shadowed') {
+        return {dispatchId:'candidate',taskId:prior.orcaTaskId,worker:{taskId:'foreign_task'},worktree:prior.worktree}
+      }
+      return kind.endsWith('error') ? realResidualStartFailed('candidate','foreign_task','term',prior.worktree)
+        : {dispatchId:'candidate',taskId:'foreign_task',worktree:prior.worktree}
+    }
+    assert.throws(()=>f.run('resume','dev'),/FROZEN.*candidate/)
+    if (kind !== 'shadowed') assert.match(f.state().audit.at(-1)!.reason,/foreign_task/)
+    assert.equal(n,kind.startsWith('nested') ? 2 : 1)
+    const {tasks:{dev},locks,audit} = f.state()
+    assert.deepEqual([dev.dispatchId,dev.orcaTaskId,dev.worktree],[prior.dispatchId,prior.orcaTaskId,prior.worktree])
+    assert.equal(dev.previousDispatchIds,undefined)
+    assert.equal(locks[f.cwd],'dev')
+    assert.equal(audit.at(-1)?.action,'freeze')
+    assert.equal(f.calls.some(a=>a[0]==='worker-release'),false)
+    delete f.mock['worker-start']
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+  }
+})
+
+const releaseWarning = 'The worker terminal remains open. Run orca orchestration worker-release --dispatch d3.'
+
+test('audit: a release process action must confirm closure even alongside a released state',() => {
+  const receipt = realReleasedReply('d')
+  for (const processAction of ['failed','unverified','retained','release_pending','unknown_action',null,{},['closed_agent_terminal']]) {
+    for (const extra of [{processAction},{projection:{processAction}},{release:{result:{process_action:processAction}}}]) {
+      assert.throws(()=>requireRelease({ok:true,result:{...receipt.result,...extra}},{dispatchId:'d'}),/worker-release/,JSON.stringify(extra))
+    }
+  }
+  assert.doesNotThrow(()=>requireRelease(receipt,{dispatchId:'d'},'term'))
+  assert.doesNotThrow(()=>requireRelease({ok:true,result:{state:'already_released',processAction:'already_released'}},{dispatchId:'d'}))
+})
+
+test('audit: final cleanup requires positive release evidence for the exact terminal',t => {
+  const f = setup(t), workspace = 'folder:abc'
+  for (const bad of [{},{state:'failed'},{status:'unverified'},{released:false,state:'released'},
+    {state:'released',worker:{completed:true,success:true}}, {state:'released',processAction:'failed'},
+    {state:'released',phase:'success'}, {state:'released',stage:'completed'},
+    ...preInputContradictions.map(extra=>({state:'released',...extra})),
+    {state:'released',...openSession},{state:'released',...releaseFailure},
+    {released:true,metadata:{warnings:['The terminal has been left open.']}},
+    {released:true,diagnostics:[{message:'Could not release the terminal.'}]},
+    {state:'released',next:releaseWarning},{released:true,diagnostics:[{message:'The terminal is still open.'}]},
+    {state:'released',release:{result:{next:['orca','orchestration','worker-release']}}},
+    {state:'released',delivery:'reopened'},{state:'released',outcome:'failed'},{state:'released',verified:false},{released:true,confirmed:false},
+    {state:'released',outcome:{kind:'denied'}},{released:true,projection:{outcome:'unconfirmed'}},
+    {released:true,outcome:{kind:'success',worker:'failed'}},{state:'released',deliveryStatus:'sent'},
+    {state:'released',completed:false},{state:'released',unverified:true},{released:true,outcome:'unknown_status'},
+    {state:'released',status:'unverified'},{state:'released',terminal:'other'},{worker:{state:'failed'},release:{released:true}}]) {
+    let n = 0
+    f.mock['worker-start'] = () => realResidualStartFailed('d'+ ++n,'native','term',workspace)
+    f.mock['worker-release'] = () => n === 3 ? {ok:true,result:bad} : realReleasedReply('d'+n)
+    f.mock['worker-show'] = () => realPostReleaseShow('d'+n,'native','term',workspace)
+    assert.throws(()=>f.dev(),/FROZEN/,JSON.stringify(bad))
+    assert.equal(n,3)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.calls.at(-1)?.[0],'worker-release')
+    assert.equal(f.state().audit.some(row=>row.action==='start-failed-clean'),false)
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+  }
+  for (const good of [{status:'already_released'},{releaseState:'alreadyreleased'},{terminalState:'cleaned'},{released:true},
+    {state:'released',success:true,completed:true},{state:'released',release:{result:{success:true,completed:true}}},
+    {state:'released',verified:true,outcome:'success'},{released:true,confirmed:true,outcome:{kind:'released'}}]) {
+    assert.doesNotThrow(()=>requireRelease({ok:true,result:good},{dispatchId:'d'},'term'))
+  }
+})
+
+test('audit: conflicting cleanup evidence cannot prove release, exit or a safe retry',() => {
+  for (const bad of [openSession,releaseFailure,{next:releaseWarning},{diagnostics:[{message:'The terminal remains open.'}]},
+    {projection:{next:{command:'orca orchestration worker-release'}}},{settled:false},{worker:{settled:false}}]) {
+    const released = {...bad,ok:true,result:{state:'released',settled:true}}
+    const shown = {...bad,ok:true,result:{...startFailed,settled:true}}
+    assert.throws(()=>requireRelease(released,{dispatchId:'d'}),/worker-release/,JSON.stringify(bad))
+    assert.equal(exitConfirmed(released,startFailed),false)
+    assert.equal(exitConfirmed({},shown),false)
+    assert.equal(retryConfirmed(shown),false)
+    assert.equal(isSettledReclaimable({alreadySettled:true},shown),false)
+    assert.equal(isRetryableStartFailed({...shown,ok:false}),false)
+    assert.equal(reviewSettled(shown),false)
+  }
+  const echo = {spec:'Test worker-release',lastAssistantMessage:releaseWarning,body:releaseFailure.lastError,
+    worktreePath:join(process.cwd(),'failed-to-release-terminal')}
+  assert.doesNotThrow(()=>requireRelease({...echo,state:'released',settled:true},{dispatchId:'d'}))
+  assert.equal(retryConfirmed({...echo,...startFailed,settled:true}),true)
+  assert.equal(isSettledReclaimable({},{...idle,next:releaseWarning}),true)
+  for (const closure of [{released:true},{status:'cleaned'},{releaseState:'already_released'},{release:{released:true}}]) {
+    assert.equal(isSettledReclaimable({alreadySettled:true,next:releaseWarning,...closure},idle),false)
+  }
+})
+
+const openWorkerWarning = 'This worker session is open. Run orca orchestration worker-release to close this terminal.'
+
+test('audit: release command in an echoed request or workspace path is not a cleanup instruction',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const echo = {spec:'Improve worker-release diagnostics',worktreePath:join(f.cwd,'fix-worker-release')}
+  for (const extra of [echo,{...echo,diagnostics:[{command:'orca orchestration worker-release'}]}]) {
+    const response = {ok:false,result:{...startFailed,...extra}}
+    f.write('orchestration','console.log(JSON.stringify('+JSON.stringify(response)+'));process.exitCode=1')
+    assert.throws(()=>orca(['worker-start'],f.cwd),error => {
+      assert.equal(isRetryableStartFailed(error),extra===echo)
+      return true
+    })
+  }
+})
+
+for (const signal of conflictingStartSignals) {
+  test('audit: no launch retry or residual release after ' + JSON.stringify(signal),t => {
+    const f = setup(t)
+    for (const residual of [false,true]) {
+      let starts = 0
+      f.mock['worker-start'] = () => {
+        const dispatchId = 'd' + ++starts
+        const failed = residual ? realResidualStartFailed(dispatchId,'native','term','folder:abc').result
+          : {...startFailed,started:false,dispatchId,taskId:'native',worktreePath:f.cwd}
+        return {ok:false,result:{...failed,...signal}}
+      }
+      f.mock['worker-release'] = () => realReleasedReply('d'+starts)
+      f.mock['worker-show'] = () => realPostReleaseShow('d'+starts,'native','term','folder:abc')
+      assert.throws(()=>f.dev(),/FROZEN/)
+      assert.deepEqual(f.calls.map(a=>a[0]),['worker-start'])
+      assert.equal(f.state().locks[f.cwd],'dev')
+      assert.equal(f.state().audit.some(a=>['startRetry','start-failed-clean'].includes(a.action)),false)
+      f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+      f.calls.length = 0
+    }
+  })
+}
+
+test('audit: started false cannot clear a lock with conflicting stage, missing exit or open session',t => {
+  const f = setup(t)
+  for (const bad of [{stage:'executing'},{stage:'input_accepted'},{next:'worker-release --dispatch later'},
+    {phase:'executing'},{phase:'unrecognized'},{worker:{phase:'input_accepted'}},{projection:{phase:{kind:'processing'}}},
+    {phase:[]},{status:'processing'},{outcome:'unknown_future_value'},{activity:'executing'},
+    {deliveryStatus:'ambiguous'},{sendOutcome:'uncertain'},{message_state:'processing'},
+    {next:'orca orchestration worker-release --environment local --dispatch d'},
+    {next:openWorkerWarning},{next:'Run orca orchestration worker-release to clean up.'},
+    {details:{warnings:['The worker session is still open.']}},{diagnostics:['Worker terminal remains open']},
+    {diagnostics:['The worker session is still running.']},{details:{warnings:['The terminal remains active.']}},
+    {next:'Worker session is still live.'},
+    {next:['orca','orchestration','worker-release','--environment','local','--dispatch','d']},
+    {deliveryStatus:'sent'},{send_status:'handed_to_terminal'},
+    {diagnostics:[{message:'orca orchestration worker-release --json --environment=local\n --dispatch=d'}]},
+    {details:{next:'worker-release --on "my server" --dispatch d --json'}},
+    {diagnostics:['This start left a worker session open']},{released:false},{liveness:undefined},{terminalState:undefined}]) {
+    f.mock['worker-start'] = () => ({ok:false,result:{...startFailed,started:false,dispatchId:'d'+f.calls.length,taskId:'t',worktreePath:f.cwd,...bad}})
+    assert.throws(()=>f.dev(),/FROZEN/,JSON.stringify(bad))
+    assert.equal(f.calls.length,1)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().audit.some(row=>['startRetry','start-failed-clean'].includes(row.action)),false)
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+    f.calls.length = 0
+  }
+})
+
+for (const wrapper of ['details','cause','errors','diagnostics']) {
+  test('audit: hidden terminal in ' + wrapper + ' requires scoped release and exit proof',t => {
+    const f = setup(t)
+    for (const proof of [{},{liveness:'exited'},{terminalState:'released'}]) {
+      const hidden = {terminal:'still-open',...(Object.keys(proof).length ? startFailed : {})}
+      f.mock['worker-start'] = () => ({ok:false,result:{started:false,state:'failed',failedStage:'dispatch_input',
+        ...proof,[wrapper]:wrapper==='errors' ? [hidden] : hidden}})
+      assert.throws(()=>f.dev(),/FROZEN/)
+      assert.deepEqual(f.calls.map(a=>a[0]),['worker-start'])
+      assert.equal(f.state().locks[f.cwd],'dev')
+      assert.equal(f.state().audit.some(a=>['startRetry','start-failed-clean'].includes(a.action)),false)
+      f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+      f.calls.length=0
+    }
+  })
+}
+
+test('audit: preflight refusal cannot erase a hidden worker terminal',t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => ({ok:false,error:{code:'invalid_argument',details:{terminal:'left-open'}}})
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.deepEqual(f.calls.map(a=>a[0]),['worker-start'])
+})
+
+test('audit: real validation errors distinguish preflight from contradictory launch evidence',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.mock['worker-start'] = () => orca(f.calls.at(-1)!,f.cwd)
+  for (const result of [{stage:'preflight',started:false},{stage:'executing',started:false,executed:true},
+    {next:'This start left a worker session open'}, {...startFailed,terminal:'one',worker:{terminal:'two'}}]) {
+    const response = {ok:false,error:{code:'invalid_argument'},result}
+    f.write('orchestration','console.log(JSON.stringify('+JSON.stringify(response)+'));process.exitCode=1')
+    if (result.stage==='preflight') {
+      assert.throws(()=>f.dev(),/invalid_argument/)
+      assert.deepEqual(f.state().locks,{})
+    } else {
+      assert.throws(()=>f.dev(),/FROZEN/)
+      assert.equal(f.state().locks[f.cwd],'dev')
+    }
+    assert.deepEqual(f.calls.map(a=>a[0]),['worker-start'])
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+    f.calls.length=0
+  }
+})
+
+for (const contradiction of [
+  ...conflictingStartSignals,
+  {stage:'executing',executed:true}, {stage:'executing'}, {executed:true},
+  {next:'orca orchestration worker-release --dispatch d'}, {diagnostics:['This start left a worker session open']},
+  {next:openWorkerWarning}, {next:{command:'orca orchestration worker-release'}}, {cause:{aborted:true}}, {projection:{code:'sent'}},
+  {worker:{settled:false}}, {details:{settled:false}}, {next:'The terminal remains open.'},
+  {cause:{next:['worker-release','--dispatch','d']}}, {details:{input_accepted:true}}, {turnObserved:true},
+  {released:false}, {residualResources:['terminal d']}, {messageSent:true}, {send:{result:'sent'}},
+  {failedStage:'input_accepted'}, {state:'executing'}, {phase:'running'}, {deliveryStatus:'unknown_future_value'}
+]) {
+  test('audit: invalid_argument cannot override ' + JSON.stringify(contradiction),t => {
+    const f = setup(t)
+    const result = {started:false,...contradiction}
+    for (const reply of [{ok:false,code:'invalid_argument',...result},
+      {ok:false,error:{code:'invalid_argument'},result}]) {
+      f.mock['worker-start'] = () => reply
+      assert.throws(()=>f.dev(),/FROZEN/)
+      assert.deepEqual(f.calls.map(a=>a[0]),['worker-start'])
+      assert.equal(f.state().locks[f.cwd],'dev')
+      assert.equal(f.state().audit.some(a=>['startRetry','start-failed-clean'].includes(a.action)),false)
+      f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+      f.calls.length=0
+    }
+  })
+}
+
+test('audit: clean failure binds all terminal handles before retry',t => {
+  const f = setup(t)
+  const clean = {...startFailed,started:false,terminal:'one'}
+  assert.equal(isRetryableStartFailed({...clean,worker:{terminal:'one'}}),true)
+  for (const conflict of [{worker:{terminal:'two'}},{cause:{terminal:'two'}},{terminalHandle:'two'},
+    {projection:{terminal_handle:'two'}},{details:[{terminal:'two'}]},{worker:{terminal:' one'}},
+    {worker:{terminal:['one','two']}},{worker:{terminal:{handle:'two'}}}]) {
+    f.mock['worker-start'] = () => ({ok:false,result:{...clean,dispatchId:'d'+f.calls.length,taskId:'native',
+      worktreePath:f.cwd,...conflict}})
+    assert.throws(()=>f.dev(),/FROZEN/,JSON.stringify(conflict))
+    assert.deepEqual(f.calls.map(a=>a[0]),['worker-start'])
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().audit.some(a=>['startRetry','start-failed-clean'].includes(a.action)),false)
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+    f.calls.length=0
+  }
+})
+
+test('audit: startup accepts only consistent pre-input lifecycle and delivery evidence',() => {
+  const residual = realResidualStartFailed('candidate','native','terminal','folder:abc')
+  const clean = {...startFailed,started:false,phase:'dispatch_input',deliveryStatus:'not_delivered'}
+  assert.equal(isRetryableStartFailed(clean),true)
+  const negative = {isCancelled:false,dispatchInputDelivered:false,dispatch_input_accepted_at:null,
+    cancellation:{requested:false,requestedAt:null},inputDelivery:'not_delivered',
+    messageDeliveryStatus:'unsent',lastAssistantMessage:'Input delivery succeeded.',
+    dispatchInput:{delivered:false,status:'not_delivered'},spec:'Worker started executing the input.',
+    diagnostics:['Worker never started executing the input.', 'The agent has not begun processing your prompt.',
+      'Input delivery failed.', 'Input delivery was not confirmed.', 'Delivery of the message never succeeded.']}
+  assert.equal(isRetryableStartFailed({...clean,...negative}),true)
+  assert.equal(isReleasableStartFailed({...residual,...negative}),true)
+  assert.equal(isRetryableStartFailed({...clean,inputAcceptedAt:null,notes:['Input has not been delivered.'],
+    spec:'Input was delivered to the worker.',lastAssistantMessage:releaseFailure.lastError}),true)
+  assert.equal(isRetryableStartFailed({...clean,deliveryConfirmed:false,reason:'not_delivered',
+    warnings:['Input was not delivered'],spec:'Cancelled by user',lastAssistantMessage:'executing'}),true)
+  assert.equal(isRetryableStartFailed({...clean,aborted:false,stop:{result:'stopped'}}),true)
+  assert.equal(isRetryableStartFailed({...clean,cancelledAt:null,canceled_at:null,
+    diagnostics:['The worker never accepted the input.', 'The worker session is no longer running.',
+      'The worker never executed the input.', 'The message was not processed.'],
+    spec:'The worker executed the input.',lastAssistantMessage:'The worker session is still running.'}),true)
+  assert.equal(isRetryableStartFailed({...clean,handoffVerified:false,inputReceived:false,
+    preambleNotDelivered:true,send:{unsent:true},executionFailed:true,promptRejected:true,
+    spec:'Turn observed',lastAssistantMessage:'Cancelled by user',conversationName:'input_accepted',
+    worktreePath:join(process.cwd(),'message-sent'),argv:['executing']}),true)
+  assert.equal(isReleasableStartFailed({...residual,phase:'dispatch_input',sendOutcome:'unsent'}),true)
+  for (const bad of [...preInputContradictions,{phase:'executing'},{phase:'other'},{phase:null},{metadata:{lifecycle:'processing'}},
+    {settled:false},{diagnostics:[{settled:false}]},
+    {code:'sent'},{aborted:true},{metadata:{code:'journaled'}},{details:{abort_requested:true}},
+    {send:{result:'sent'}},{messageSent:true},{message:{code:'recorded'}},{deliveryAccepted:true},
+    {error:'cancelled'},{cause:{message:'User canceled the dispatch'}},{details:{failureKind:'executionFailed'}},
+    {sendOutcome:'in_flight'},{deliveryStatus:'ambiguous'},{message_status:[]},{sendState:{kind:'unknown'}},
+    {delivery_status:false},{projection:{send_outcome:'new_status'}},{turn_observed:true}]) {
+    assert.equal(isRetryableStartFailed({...clean,...bad}),false,JSON.stringify(bad))
+    assert.equal(isReleasableStartFailed({...residual,...bad}),false,JSON.stringify(bad))
+  }
+})
+
+test('audit: review may never release a parent or retired worker, including on attempt three',t => {
+  const f = setup(t)
+  for (const kind of ['parent','native','history','retiredTask','final','lease']) {
+    const dev = f.dev()
+    f.edit(s=>{s.tasks.dev.previousDispatchIds=['old'];s.tasks.dev.previousOrcaTaskIds=['oldTask']})
+    let n = 0
+    f.mock['worker-start'] = () => {
+      n++
+      if (kind==='lease') f.edit(s=>{s.tasks.dev.rev=88})
+      return realResidualStartFailed(kind==='parent'||n===3 ? dev.dispatchId : kind==='history' ? 'old' : 'r'+n,
+        kind==='native' ? dev.orcaTaskId : kind==='retiredTask' ? 'oldTask' : 'review','term',dev.worktree)
+    }
+    f.mock['worker-release'] = () => realReleasedReply('r'+n)
+    f.mock['worker-show'] = () => realPostReleaseShow('r'+n,'review','term',dev.worktree)
+    assert.throws(()=>f.review(),/FROZEN/)
+    assert.deepEqual(f.calls.filter(a=>a[0]==='worker-release').map(a=>flag(a,'--dispatch')),kind==='final'?['r1','r2']:[],kind)
+    delete f.mock['worker-start']
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+    f.calls.length = 0
+  }
+})
+
+test('audit: stop cannot target a worker claimed by another task',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  f.edit(s=>{s.tasks.other = {...dev,id:'other',dispatchId:'other',orcaTaskId:'otherTask',previousDispatchIds:[dev.dispatchId]}})
+  assert.throws(()=>f.run('stop','dev'),/FROZEN.*already belongs/)
+  assert.deepEqual(f.calls.map(a=>a[0]),['worker-start'])
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+for (const action of ['fresh rework','stop']) {
+  test('audit: ' + action + ' rechecks current worker ownership before release',t => {
+    const f = setup(t)
+    for (const field of ['previousDispatchIds','previousOrcaTaskIds','dispatchId','orcaTaskId']) {
+      const dev = f.dev()
+      f.mock['worker-show'] = () => {
+        f.edit(s=>{
+          const other = {...dev,id:'other',role:'research' as const,status:'completed' as const,
+            dispatchId:'otherDispatch',orcaTaskId:'otherTask'}
+          s.tasks.other = {...other,[field]:field.startsWith('previous')
+            ? [field==='previousDispatchIds' ? dev.dispatchId : dev.orcaTaskId]
+            : field==='dispatchId' ? dev.dispatchId : dev.orcaTaskId}
+        })
+        return idle
+      }
+      assert.throws(()=>action==='stop' ? f.run('stop','dev') : f.retry('--fresh'),/FROZEN.*already belongs/,field)
+      assert.equal(f.calls.at(-1)?.[0],'worker-show')
+      assert.equal(f.calls.some(a=>a[0]==='worker-release'),false)
+      assert.equal(f.state().locks[f.cwd],'dev')
+      assert.equal(f.state().tasks.dev.reworkUsed,0)
+      f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+      f.calls.length=0
+    }
+  })
+}
+
+test('audit: a stopped parent prevents sub-research resume before any host call',t => {
+  const f = setup(t)
+  f.dev()
+  const sub = f.run('dispatch','sub-research','--parent-task','dev','--goal','read')
+  f.edit(s=>{s.tasks.dev.status='stopped'})
+  const n = f.calls.length
+  assert.throws(()=>f.run('resume',sub.id),/active dev|parent/)
+  assert.equal(f.calls.length,n)
+})
+
+test('audit: reopen cleanup proves ownership before release and preserves the dev on success or ambiguity',t => {
+  const f = setup(t)
+  for (const kind of ['clean','thrown','hint','foreign','old','sameTask','sameDispatch','wrongTree','conflict','accepted',
+    'sent','handed','recorded','nestedSend','preSent','preHanded','preExited','preNestedExit','preReleased','preStatus','preOutcome',
+    'preTerminal','preParent','preStage','preTree','preOwner','preExecuted','release','releaseSent','postSent',
+    'postTerminal','postExecuted','postLive','postTree','cancelled']) {
+    const dev = f.dev()
+    f.edit(s=>{s.tasks.dev.previousDispatchIds=['old']})
+    const dispatchId = kind==='sameDispatch' ? dev.dispatchId : kind==='old' ? 'old' : 'reopen'
+    const taskId = kind==='sameTask' ? dev.orcaTaskId : 'newTask'
+    const base = realResidualStartFailed(dispatchId,taskId,'reopened-terminal',dev.worktree)
+    const result = {...base.result,delivery:'reopened',followUpOf:dev.dispatchId}
+    const overrides:Record<string,object> = {
+      sent:{deliveryStatus:'sent'},handed:{deliveryStatus:'handed_to_terminal'},
+      recorded:{message_state:'recorded'},nestedSend:{metadata:{sendOutcome:['journaled']}},
+      hint:{failedStage:undefined,state:undefined},foreign:{followUpOf:'other'},wrongTree:{workspace:'folder:wrong'},
+      conflict:{projection:{followUpOf:'other'}},accepted:{inputAccepted:true},cancelled:{cancelled:true}
+    }
+    f.mock.send = () => {
+      const failure = {ok:false,result:{...result,...overrides[kind]}}
+      if (kind==='thrown') throw Object.assign(new Error('startFailed'),{payload:failure})
+      return failure
+    }
+    let released = false
+    f.mock['worker-show'] = () => {
+      if (kind === 'preOwner') f.edit(s=>{s.tasks.dev.previousOrcaTaskIds=[taskId]})
+      const after = realPostReleaseShow(dispatchId,taskId,result.terminal,dev.worktree).result
+      const pre = {dispatchId,taskId,terminal:result.terminal,state:'failed',stage:'dispatch_input',workspace:dev.worktree,liveness:'live'}
+      const changes:Record<string,object> = {
+        preSent:{deliveryStatus:'sent'},preHanded:{projection:{delivery_status:'handed-to-terminal'}},
+        preExited:{exited:true},preNestedExit:{worker:{exited:true}},preReleased:{released:true},preStatus:{status:'exited'},
+        preOutcome:{outcome:{kind:'exited'}},postSent:{deliveryStatus:'sent'},
+        preExecuted:{inputDelivered:true},preTerminal:{terminal:'other'},preParent:{followUpOf:'other'},preStage:{stage:'executing'},preTree:{workspace:'folder:other'},
+        postTerminal:{terminal:'other'},postExecuted:{executed:true},postLive:{liveness:'live'},postTree:{workspace:'folder:other'}
+      }
+      return {ok:true,result:{...(released ? after : pre),followUpOf:dev.dispatchId,...(kind.startsWith(released ? 'post' : 'pre') ? changes[kind] : {})}}
+    }
+    f.mock['worker-release'] = () => {
+      released = true
+      if (kind==='releaseSent') return {...realReleasedReply(dispatchId),deliveryStatus:'sent'}
+      return kind==='release' ? {ok:true,result:{}} : realReleasedReply(dispatchId)
+    }
+    if (kind==='clean'||kind==='thrown') {
+      assert.throws(()=>f.retry(),(error:unknown)=>error instanceof ConfirmedStartFailure && /orca-wf rework dev --fresh/.test(error.message))
+      assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send','worker-show','worker-release','worker-show'])
+      assert.deepEqual(f.state().frozen,{})
+      assert.equal(f.state().audit.at(-1)?.action,'start-failed-clean')
+    } else {
+      assert.throws(()=>f.retry(),/FROZEN/,kind)
+      assert.equal(released,kind.startsWith('release')||kind.startsWith('post'),kind)
+      assert.equal(f.state().audit.some(row=>row.action==='start-failed-clean'),false)
+      assert.equal(f.state().tasks.dev.status,'FROZEN')
+    }
+    const current = f.state().tasks.dev
+    assert.deepEqual([current.operation,current.dispatchId,current.orcaTaskId,current.worktree,current.reworkUsed],
+      [undefined,dev.dispatchId,dev.orcaTaskId,dev.worktree,0])
+    assert.equal(f.state().locks[f.cwd],'dev')
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+    f.calls.length=0
+  }
+})
+
+for (const step of ['send','pre-show','release','post-show'] as const) {
+  test('audit: ambiguous reopen evidence freezes at ' + step,t => {
+    const f = setup(t)
+    const order = ['send','worker-show','worker-release','worker-show']
+    const stop = ['send','pre-show','release','post-show'].indexOf(step) + 1
+    const contradictions = [
+      ...preInputContradictions,
+      ...(step==='release' ? [{processAction:'failed'},{projection:{processAction:'unverified'}}] : []),
+      {settled:false}, {worker:{settled:false}}, {projection:{settled:false}}, {diagnostics:[{settled:false}]},
+      ...(step==='pre-show' ? [{code:'active'},{projection:{reason:'unverifiable'}}] : []),
+      ...(step==='release' || step==='post-show' ? [openSession,releaseFailure,{next:releaseWarning},{details:{next:'Terminal remains open.'}}] : []),
+      {code:'sent'}, {aborted:true}, {metadata:{code:' HANDED_TO_TERMINAL '}}, {code:['failed','queued']},
+      {projection:{resultCode:'recorded'}}, {cause:{aborted:true}}, {interrupt_requested:true}, {sendAborted:true},
+      {send:{result:'sent'}}, {messageSent:true}, {message_sent:true}, {deliveryAccepted:true},
+      {send:{verdict:'recorded'}}, {message:{result:'journaled'}}, {metadata:{send:{code:'accepted'}}},
+      {projection:{message:{result:'unrecognized'}}}, {send:{result:['unsent','sent']}},
+      {messageDelivered:true}, {sendSucceeded:true}, {send:{success:true}}, {terminalHandle:'foreign'},
+      {error:'cancelled'}, {cause:{error:'canceled'}}, {diagnostics:[{message:'User canceled the dispatch'}]},
+      {failureKind:'executionFailed'}, {stopReason:'completed'}, {failedStage:'executing'},
+      {worker:{failure_kind:'execution_failed'}}, {projection:{stop_reason:'completed'}}, {details:{failed_stage:'running'}},
+      {deliveryStatus:'ambiguous'}, {sendOutcome:'unknown'}, {message_state:'new_status'},
+      {metadata:{delivery_outcome:'uncertain'}}, {projection:{sendStatus:['not_delivered','ambiguous']}},
+      {deliveryStatus:null}, {sendOutcome:{}}, {send_result:'not_known'}, {phase:'executing'}, {phase:'new_phase'}
+    ]
+    for (const bad of contradictions) {
+      const dev = f.dev()
+      const failed = realResidualStartFailed('reopen','fresh','term',dev.worktree)
+      const show = realPostReleaseShow('reopen','fresh','term',dev.worktree)
+      const pre = {...show.result,followUpOf:dev.dispatchId,terminalState:'reclaimable',liveness:'live'}
+      const add = (at:string) => step===at ? bad : {}
+      f.mock.send = () => ({ok:false,result:{...failed.result,delivery:'reopened',followUpOf:dev.dispatchId,...add('send')}})
+      f.mock['worker-show'] = () => f.calls.at(-2)?.[0]==='worker-release'
+        ? {...show,...add('post-show')} : {ok:true,result:{...pre,...add('pre-show')}}
+      f.mock['worker-release'] = () => ({...realReleasedReply('reopen'),...add('release')})
+      assert.throws(()=>f.retry(),/FROZEN/,JSON.stringify(bad))
+      assert.deepEqual(f.calls.slice(1).map(a=>a[0]),order.slice(0,stop))
+      const {tasks:{dev:current},locks,audit} = f.state()
+      assert.deepEqual([current.status,current.dispatchId,current.orcaTaskId,current.reworkUsed,locks[f.cwd]],
+        ['FROZEN',dev.dispatchId,dev.orcaTaskId,0,'dev'])
+      assert.equal(audit.some(row=>row.action==='start-failed-clean'),false)
+      f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+      f.calls.length=0
+    }
+  })
+}
+
+test('audit: reopen cannot release a terminal already reported closed by the send',t => {
+  const f = setup(t)
+  for (const claims of [{released:true,exited:true},{exited:true},{released:true},{liveness:'exited'},
+    {terminalState:'released'},{metadata:{releaseState:'released'}},{worker:{exited:true}},{live:false},
+    {terminalReleased:true},{worker:{terminal_exited:true}},
+    {release:{status:'released'}},{cleanup:{result:{released:true}}}]) {
+    const dev = f.dev()
+    const failed = realResidualStartFailed('reopen','fresh','term',dev.worktree)
+    f.mock.send = () => ({ok:false,result:{...failed.result,delivery:'reopened',followUpOf:dev.dispatchId,...claims}})
+    f.mock['worker-show'] = () => f.calls.at(-2)?.[0]==='worker-release'
+      ? realPostReleaseShow('reopen','fresh','term',dev.worktree)
+      : {dispatchId:'reopen',taskId:'fresh',terminal:'term',state:'failed',stage:'dispatch_input',
+        workspace:dev.worktree,followUpOf:dev.dispatchId,liveness:'live'}
+    assert.throws(()=>f.retry(),/FROZEN/,JSON.stringify(claims))
+    assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send'])
+    assert.equal(f.state().locks[f.cwd],'dev')
+    assert.equal(f.state().audit.some(row=>row.action==='start-failed-clean'),false)
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+    f.calls.length=0
+  }
+})
+
+test('audit: real failed send retains outer delivery evidence alongside the reopened result',t => {
+  const send = {stdout:'',status:1}
+  const f = setup(t,send)
+  process.env.ORCA_CLI_COMMAND = 'fixture-orca'
+  for (const outer of [{aborted:true},{code:'sent'},{deliveryStatus:'ambiguous'},{send:{result:'sent'}},{messageSent:true},
+    {deliveryStatus:'not_delivered',send:{result:'unsent'},messageSent:false,aborted:false,code:'start_failed'}]) {
+    const dev = f.dev()
+    const failed = realResidualStartFailed('reopen','fresh','term',dev.worktree)
+    send.stdout = JSON.stringify({ok:false,...outer,result:{...failed.result,
+      delivery:'reopened',followUpOf:dev.dispatchId,deliveryStatus:'not_delivered'}})
+    f.mock.send = () => orca(f.calls.at(-1)!,f.cwd)
+    f.mock['worker-show'] = () => f.calls.at(-2)?.[0]==='worker-release'
+      ? realPostReleaseShow('reopen','fresh','term',dev.worktree)
+      : {dispatchId:'reopen',taskId:'fresh',terminal:'term',state:'failed',stage:'dispatch_input',phase:'dispatch_input',
+        workspace:dev.worktree,followUpOf:dev.dispatchId,delivery:'reopened',liveness:{verdict:'live'},exited:false,settled:true,
+        next:'Run worker-release to close the terminal.',sendOutcome:'unsent'}
+    if (outer.deliveryStatus!=='not_delivered') {
+      assert.throws(()=>f.retry(),/FROZEN/)
+      assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send'])
+    } else {
+      assert.throws(()=>f.retry(),ConfirmedStartFailure)
+      assert.equal(f.state().audit.at(-1)?.action,'start-failed-clean')
+      assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send','worker-show','worker-release','worker-show'])
+    }
+    assert.equal(f.state().locks[f.cwd],'dev')
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+    f.calls.length=0
+  }
+})
+
+test('audit: Antigravity warms once after verification, ignores catalog failure and rechecks the lease',t => {
+  const f = setup(t)
+  const log = join(f.root,'order')
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const record = 'const fs = process.getBuiltinModule("node:fs"); const log = ' + JSON.stringify(log) + ';'
+  f.write('agent',record + ' fs.appendFileSync(log,"warm "); process.exitCode=1')
+  f.write('orchestration',[
+    record,
+    'const op=process.argv[2]; fs.appendFileSync(log,op+" ")',
+    'const reply=op==="worker-show" ? ' + JSON.stringify(idle) + ' : {dispatchId:"review",taskId:"rt",worktreePath:process.cwd()}',
+    'console.log(JSON.stringify({ok:true,result:reply}))'
+  ].join('\n'))
+  const preset = presetProfile('team')
+  updateConfig(config => {
+    config.collaboration = {version:1,global:{...preset,preset:'custom',roles:{...preset.roles,review:'antigravity'}},workspaces:{}}
+  })
+  f.dev('--verify-cmd',f.verify('fs.appendFileSync(' + JSON.stringify(log) + ',"verify ")'))
+  f.write()
+  const host:typeof orcaCli = args=>({agent:args[3],models:[]})
+  execute(['dispatch','review','--dev-task','dev'],orca,{},host)
+  assert.match(readFileSync(log,'utf8'),/verify warm worker-start $/)
+  assert.equal(f.state().audit.some(row=>row.action==='startRetry'),false)
+  f.edit(s=>{s.tasks={};s.locks={}})
+  f.write('agent',record + ' fs.appendFileSync(log,"warm "); const file=' + JSON.stringify(f.file) +
+    '; const state=JSON.parse(fs.readFileSync(file));state.tasks.dev.rev=123;fs.writeFileSync(file,JSON.stringify(state))')
+  const team = presetProfile('team')
+  updateConfig(config => {
+    config.collaboration = {version:1,global:{...team,preset:'custom',roles:{...team.roles,dev:'antigravity'}},workspaces:{}}
+  })
+  assert.throws(()=>execute(['dispatch','dev','--cwd',f.cwd,'--task','dev','--goal','guard','--writable','src'],orca,{},host),/changed/)
+  assert.match(readFileSync(log,'utf8'),/worker-start warm $/)
+})
+
+test('audit: supported explicit xhigh survives safe automatic effort selection',t => {
+  const f = setup(t)
+  const result = execute(['dispatch','dev','--cwd',f.cwd,'--task','dev','--goal','choice','--writable','src',
+    '--model','fixture-model','--effort','xhigh'],f.adapter,{},args =>
+    ({agent:args[3],models:[{id:'fixture-model',efforts:['xhigh','medium']}]})) as Task
+  assert.equal(result.effort,'xhigh')
+  assert.equal(flag(f.calls.at(-1)!,'--effort'),'xhigh')
+})
+
+test('audit: clean ID-less startFailed retries cleanly on resume and retry 1+ while foreign or partial IDs still freeze',t => {
+  const f = setup(t)
+  // 1. resume on a clean ID-less startFailed retries cleanly and succeeds
+  const prior = f.dev()
+  f.mock['worker-show'] = () => ({...startFailed,worktree:prior.worktree})
+  let resumeStarts = 0
+  f.mock['worker-start'] = () => ++resumeStarts === 1
+    ? {ok:false,error:{failureKind:'startFailed',failedStage:'dispatch_input',message:'The dispatch preamble was not delivered'}}
+    : {dispatchId:'resumed-clean',taskId:prior.orcaTaskId,worktree:prior.worktree}
+  const resumed = f.run('resume','dev')
+  assert.equal(resumeStarts,2)
+  assert.equal(resumed.status,'active')
+  assert.equal(resumed.dispatchId,'resumed-clean')
+  assert.equal(resumed.orcaTaskId,prior.orcaTaskId)
+  const resumeStartCalls = f.calls.filter(a=>a[0]==='worker-start').slice(-2)
+  assert.deepEqual(resumeStartCalls[0],resumeStartCalls[1])
+  assert.equal(flag(resumeStartCalls[1],'--task'),prior.orcaTaskId)
+  assert.equal(flag(resumeStartCalls[1],'--retry-of'),prior.dispatchId)
+  assert.deepEqual(f.state().frozen,{})
+
+  // 2. initial dev launch: attempt 0 residual terminal -> attempt 1 clean ID-less startFailed -> attempt 2 succeeds
+  f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+  f.calls.length = 0
+  let devStarts = 0
+  f.mock['worker-start'] = () => {
+    devStarts++
+    if (devStarts === 1) return realResidualStartFailed('d0','t0','term0','path:' + f.cwd)
+    if (devStarts === 2) return {ok:false,error:{failureKind:'startFailed',failedStage:'dispatch_input',message:'The dispatch preamble was not delivered'}}
+    return {dispatchId:'d2',taskId:'t0',worktreePath:f.cwd}
+  }
+  f.mock['worker-release'] = () => realReleasedReply('d0')
+  f.mock['worker-show'] = () => realPostReleaseShow('d0','t0','term0','path:' + f.cwd)
+  const launched = f.dev()
+  assert.equal(devStarts,3)
+  assert.equal(launched.status,'active')
+  assert.equal(launched.dispatchId,'d2')
+  assert.equal(launched.orcaTaskId,'t0')
+  const devStartCalls = f.calls.filter(a=>a[0]==='worker-start')
+  assert.equal(devStartCalls.length,3)
+  assert.equal(flag(devStartCalls[1],'--task'),'t0')
+  assert.equal(flag(devStartCalls[1],'--retry-of'),'d0')
+  assert.equal(flag(devStartCalls[2],'--task'),'t0')
+  assert.equal(flag(devStartCalls[2],'--retry-of'),'d0')
+  assert.equal(devStartCalls[2].includes('--spec'),false)
+  assert.deepEqual(f.state().frozen,{})
+
+  // 3. foreign taskId or dispatchId with missing/wrong taskId on resume or retry 1+ still freezes with RetryIdentityConflict
+  const badReceipts = [
+    {label:'foreign-both',payload:{ok:false,result:{...startFailed,dispatchId:'d_foreign',taskId:'foreign_task',worktreePath:f.cwd}}},
+    {label:'dispatch-only',payload:{ok:false,result:{...startFailed,dispatchId:'d_only',worktreePath:f.cwd}}},
+    {label:'foreign-task-only',payload:{ok:false,result:{...startFailed,taskId:'foreign_task',worktreePath:f.cwd}}}
+  ]
+  for (const mode of ['resume','retry1'] as const) {
+    for (const bad of badReceipts) {
+      f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+      f.calls.length = 0
+      delete f.mock['worker-start']
+      delete f.mock['worker-show']
+      delete f.mock['worker-release']
+      if (mode === 'resume') {
+        const baseDev = f.dev()
+        f.mock['worker-show'] = () => ({...startFailed,worktree:baseDev.worktree})
+        let calls = 0
+        f.mock['worker-start'] = () => (++calls, bad.payload)
+        assert.throws(()=>f.run('resume','dev'),/FROZEN/,mode + ':' + bad.label)
+        assert.equal(calls,1,mode + ':' + bad.label)
+        assert.equal(f.state().tasks.dev.status,'FROZEN')
+        assert.equal(f.state().tasks.dev.dispatchId,baseDev.dispatchId)
+        assert.equal(f.state().tasks.dev.orcaTaskId,baseDev.orcaTaskId)
+      } else {
+        let calls = 0
+        f.mock['worker-start'] = () => ++calls === 1
+          ? realResidualStartFailed('d0','t0','term0','path:' + f.cwd)
+          : bad.payload
+        f.mock['worker-release'] = () => realReleasedReply('d0')
+        f.mock['worker-show'] = () => realPostReleaseShow('d0','t0','term0','path:' + f.cwd)
+        assert.throws(()=>f.dev(),/FROZEN/,mode + ':' + bad.label)
+        assert.equal(calls,2,mode + ':' + bad.label)
+        assert.equal(f.state().tasks.dev.status,'FROZEN')
+        assert.equal(f.state().tasks.dev.dispatchId,'')
+        assert.equal(f.state().tasks.dev.orcaTaskId,'')
+      }
+      assert.equal(f.state().audit.at(-1)?.action,'freeze')
+    }
+  }
+})
+
+test('audit: recoverReopenedStart freezes foreign worktree paths from thrown send, pre-show, release and post-show errors',t => {
+  const f = setup(t)
+  const foreignPath = workspaceKey(join(f.root,'foreign-wt'))
+  for (const kind of ['thrown-send','pre-show','pre-show-error','release','release-thrown','post-show'] as const) {
+    const dev = f.dev()
+    const base = realResidualStartFailed('reopen','fresh','term',kind === 'thrown-send' ? 'path:' + foreignPath : dev.worktree)
+    const sendPayload = {ok:false,result:{...base.result,delivery:'reopened',followUpOf:dev.dispatchId}}
+    f.mock.send = () => { throw Object.assign(new Error('startFailed'),{payload:sendPayload}) }
+    let released = false
+    f.mock['worker-show'] = () => {
+      if (!released) {
+        if (kind === 'pre-show-error') return {ok:false,error:'show failed',worktreePath:foreignPath}
+        return {ok:true,result:{dispatchId:'reopen',taskId:'fresh',terminal:'term',state:'failed',stage:'dispatch_input',
+          workspace:kind === 'pre-show' ? 'path:' + foreignPath : dev.worktree,followUpOf:dev.dispatchId,liveness:'live'}}
+      }
+      const after = realPostReleaseShow('reopen','fresh','term',kind === 'post-show' ? 'path:' + foreignPath : dev.worktree).result
+      return {ok:true,result:{...after,followUpOf:dev.dispatchId}}
+    }
+    f.mock['worker-release'] = () => {
+      released = true
+      if (kind === 'release-thrown') throw Object.assign(new Error('release failed'),{payload:{worktreePath:foreignPath}})
+      return kind === 'release' ? {...realReleasedReply('reopen'),worktreePath:foreignPath} : realReleasedReply('reopen')
+    }
+    assert.throws(()=>f.retry(),/FROZEN/,kind)
+    const state = f.state()
+    assert.equal(state.tasks.dev.status,'FROZEN',kind)
+    assert.ok(state.frozen[f.cwd]?.includes('dev'),kind + ': dev.cwd must be frozen')
+    assert.ok(state.frozen[foreignPath]?.includes('dev'),kind + ': foreign worktree must be frozen')
+    assert.equal(state.audit.some(row=>row.action==='start-failed-clean'),false,kind)
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+    f.calls.length = 0
+  }
 })

@@ -31,6 +31,22 @@ type ReviewVerdict = {
   violations: string[]
 }
 
+// JSON.parse validates the grammar. Tokenize the same source before using its
+// result, since parsing alone discards shadowed object properties.
+function rejectDuplicateKeys(raw: string) {
+  const objects: Set<string>[] = []
+  for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+    if (token === '{') objects.push(new Set())
+    else if (token === '}') objects.pop()
+    else if (token.endsWith(':')) {
+      const key = JSON.parse(token.slice(0,-1))
+      const keys = objects.at(-1)!
+      if (keys.has(key)) throw new Error('Duplicate key in ORCA_WF_REVIEW_JSON')
+      keys.add(key)
+    }
+  }
+}
+
 export function parseReviewVerdict(text: string): ReviewVerdict | undefined {
   const fences = new RegExp('^' + marker + String.raw`[ \t]*\r?\n([\s\S]*?)\r?\n` + '```[ \t]*$', 'gm')
   let last
@@ -44,6 +60,7 @@ export function parseReviewVerdict(text: string): ReviewVerdict | undefined {
   let data
   try { data = JSON.parse(last[1]) }
   catch { throw new Error('Invalid JSON in ORCA_WF_REVIEW_JSON block') }
+  rejectDuplicateKeys(last[1])
   if (!data || typeof data !== 'object' || Array.isArray(data) ||
       Object.keys(data).some(key => !Object.hasOwn(schema,key))) {
     throw new Error('Invalid review object')
@@ -124,13 +141,19 @@ function scanPageClipping(source?: Page) {
   return {hard:hard || !complete, item}
 }
 
-function indicatesClipping(source?: Page) {
+const interrupted = /^(?:length|max_tokens|max_output_tokens|content_filter|error|failed|cancelled|canceled|aborted|interrupted|incomplete|truncated|clipped)$/i
+
+function interruptedTurn(source?: Page) {
+  if (source?.incomplete === true || source?.error) return true
+  if (['finishReason','finish_reason','stopReason','stop_reason','status','state'].some(key => {
+    const value = source?.[key]
+    return typeof value === 'string' && interrupted.test(value.trim().replace(/[ -]/g,'_'))
+  })) return true
   const result = scanPageClipping(source)
   return result.hard || result.item
 }
 
-// Blocks and flat text can coexist. Non-text blocks have no opinion
-// about the assistant's prose, and two text views must agree.
+// Every representation must agree, including a block list with no prose.
 function assistantText(message: Page): string {
   const views = new Set<string>()
   const add = (text: string) => views.add(text.replace(/\r\n/g,'\n').trimEnd())
@@ -151,7 +174,7 @@ function assistantText(message: Page): string {
       if (block.type !== 'text' || typeof block.text !== 'string') throw new Error(invalidPage)
       parts.push(block.text)
     }
-    if (parts.length) add(parts.join('\n'))
+    add(parts.join('\n'))
   }
   if (views.size > 1) throw new Error(invalidPage)
   // A tool event can echo a fence but cannot supply the reviewer's verdict.
@@ -187,8 +210,8 @@ export function extractReviewVerdict(pages: Page[]) {
     for (const message of rows ?? []) {
       if (message?.role !== 'assistant') continue
       // A clipped turn may have lost all of its text, leaving only tool events.
-      if (indicatesClipping(message) || [message.blocks,message.content].some(
-        blocks => Array.isArray(blocks) && blocks.some(indicatesClipping))) {
+      if (interruptedTurn(message) || [message.blocks,message.content].some(
+        blocks => Array.isArray(blocks) && blocks.some(interruptedTurn))) {
         text = '… (truncated)'
         finalClipped = true
         continue
