@@ -392,6 +392,11 @@ test('status is unchanged unless --tree is requested and an idle tree follows it
   assert.deepEqual(base,legacy)
   assert.equal(hierarchy.activeTaskCount,1)
   assert.equal(treeText,run(...args,'--tree').text)
+  assert.match(treeText,/leader .*统筹 · active · ● 运行中/)
+  assert.equal(treeText.match(/dev .*● 运行中/g)?.length,2)
+  assert.doesNotMatch(treeText,/review .*● 运行中|helper .*● 运行中/)
+  transaction(s => { s.tasks.second = {...s.tasks.dev,id:'second',dispatchId:'second'} })
+  assert.match(run(...args,'--tree').text,/协作层级蓝图[\s\S]*dev .*● 运行中×2/)
   assert.throws(() => run('mode','show','--tree'),/Unsupported option/)
   const elsewhere = cwd + '-other'
   run('mode','set','duo','--workspace',elsewhere)
@@ -400,7 +405,7 @@ test('status is unchanged unless --tree is requested and an idle tree follows it
   assert.match(idle.text,/协作层级蓝图 · DUO/)
   assert.match(idle.text,/├─ research .*DSH .*RO/)
   assert.match(idle.text,/└─ dev .*DSH .*RW/)
-  assert.doesNotMatch(idle.text,/review|helper|d=1|实时执行树/)
+  assert.doesNotMatch(idle.text,/review|helper|d=1|实时执行树|● 运行中/)
 })
 
 for (const selector of ['--workspace','--bot']) test('tree detail metadata respects ' + selector + ' before limiting', t => {
@@ -462,6 +467,8 @@ test('status tree keeps nested review helpers, scoped writers and bot ancestry s
   assert.equal(reviewNode.taskId,r.id)
   assert.equal(reviewNode.children[0].taskId,h.helperTaskId)
   assert.equal(reviewNode.children[0].permissions,'RO')
+  assert.equal(tree.treeText.match(/● 运行中/g)?.length,7)
+  assert.match(tree.treeText,/sub-helper .*● 运行中/)
   assert.match(tree.treeText,/实时执行树[\s\S]*dev[\s\S]*review[\s\S]*sub-helper .*RO · d=1[\s\S]*\+1 已完成[\s\S]*协作层级蓝图/)
   assert.doesNotMatch(tree.treeText,/dev-review-|dev-helper-|remote|other/)
   const pathTree = run('status','--tree','--workspace',join(cwd,'src'),'--json')

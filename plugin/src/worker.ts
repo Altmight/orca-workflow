@@ -393,9 +393,9 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     let live
     try { live = await host.call('agents.list') } catch { /* Warn below. */ }
     if (!Array.isArray(live?.agents)) warnings.push('Orca 代理状态暂不可用。')
-    const { activeAgents, agents, totalAgents } = summarizeAgents(live?.agents, focusedWorkspace)
+    const { activeAgents, agents, liveAgents, totalAgents } = summarizeAgents(live?.agents, focusedWorkspace)
     const { runtimeCounts, ...data } = buildWorkbenchData(state, config, focusedWorkspace, workspaceList,
-      { ...effective, agentModels, runningAgentCount: activeAgents })
+      { ...effective, agentModels, runningAgentCount: activeAgents, liveAgents: focusedWorkspace ? liveAgents : [] })
     return {
       focusedWorkspace, effective, ...data, syncOrca, agentModels, warnings, workflowAvailable, agents, totalAgents,
       global: config.collaboration?.global ?? profileFromMode(config.defaultWorkspaceMode),

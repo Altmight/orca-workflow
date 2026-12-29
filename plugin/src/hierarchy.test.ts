@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { deriveMode, presetProfile, type CollaborationProfile } from './collaboration.ts'
-import { buildRoleBlueprint, buildCollaborationHierarchy, treeRows } from './hierarchy.ts'
+import { buildRoleBlueprint, buildCollaborationHierarchy, isWorkingStatus, treeRows, type RoleNode } from './hierarchy.ts'
 import { buildWorkbenchData } from './workbench.ts'
 import { fromSettings } from './policy.ts'
 
@@ -48,6 +48,61 @@ test('off, duo, custom and disabled branches stay pruned without changing the pr
 const options = { mode: 'team', profile: team } as const
 const dev = { role: 'dev', status: 'active', agent: 'codex' }
 const helper = { role: 'sub-helper', status: 'active', parent: 'dev', agent: 'dsh' }
+
+function live(agent: string, status = 'working', id = agent) {
+  return { id, agent, status, name: '', workspace: 'demo' }
+}
+
+function running(node: RoleNode, parent = ''): string[] {
+  const role = node.role === 'helper' ? parent + '-helper' : node.role
+  return [...(node.active ? [role + ':' + node.activeCount] : []), ...node.children.flatMap(child => running(child, role))]
+}
+
+test('only working statuses light the leader when research and helpers share AGY', () => {
+  const profile: CollaborationProfile = { ...team, roles: { ...team.roles, research: 'antigravity', helper: 'antigravity' } }
+  for (const status of ['working', 'RUNNING', 'busy', 'thinking', 'in_progress', 'in-progress', 'Active', 'streaming']) {
+    assert.ok(isWorkingStatus(status))
+    const root = buildRoleBlueprint({ ...options, profile, liveAgents: [live('antigravity', status)] })
+    assert.deepEqual(running(root), ['leader:1'])
+  }
+  const idle = ['idle', 'waiting', 'ready', 'done', 'completed', 'stopped', 'exited', 'failed', 'cancelled', 'canceled', '', 'other']
+  const liveAgents = idle.map(status => live('antigravity', status))
+  assert.deepEqual(running(buildRoleBlueprint({ ...options, profile, liveAgents })), [])
+})
+
+test('direct sessions pick one enabled branch per engine and Solo counts every working session', () => {
+  const liveAgents = [live('AGY'), live('Codex'), live('codex', 'busy', 'second'), live('DeepSeek'), live('unknown')]
+  assert.deepEqual(running(buildRoleBlueprint({ ...options, liveAgents })), ['leader:1', 'research:1', 'dev:2'])
+  const profile: CollaborationProfile = { ...team, roles: { ...team.roles, dev: 'dsh', helper: 'claude' } }
+  const agents = [live('claude'), live('codex'), live('dsh')]
+  assert.deepEqual(running(buildRoleBlueprint({ ...options, profile, liveAgents: agents })), ['dev:1', 'dev-helper:1', 'review:1'])
+  assert.deepEqual(running(buildRoleBlueprint({ mode: 'duo', profile, liveAgents: agents })), ['dev:1'])
+  assert.deepEqual(running(buildRoleBlueprint({ mode: 'off', profile, liveAgents: agents })), ['leader:3'])
+})
+
+test('dispatch matches precede engine counts and exact tasks stay on their own branches', () => {
+  const tasks = new Map<string, Record<string, unknown>>([
+    ['dev', { ...dev, dispatchId: 'ctx_dev' }],
+    ['review', { role: 'review', parent: 'dev', agent: 'codex', status: 'active', dispatchId: 'ctx_review' }],
+    ['h', { ...helper, parent: 'review', effectiveAgent: 'codex' }]
+  ])
+  const liveAgents = [live('codex'), { ...live('codex'), dispatchId: 'ctx_review' }, live('codex', 'running', 'ctx_dev')]
+  const hierarchy = buildCollaborationHierarchy({ ...options, tasks, liveAgents })
+  assert.deepEqual(running(hierarchy.blueprint), ['dev:1', 'review:1', 'review-helper:1'])
+  assert.deepEqual(treeRows(hierarchy.liveRoots).map(row =>
+    'node' in row && row.node.kind === 'task' && row.node.status), ['active', 'active', 'active', 'active'])
+  const extra = buildRoleBlueprint({ ...options, tasks, liveAgents: [live('codex', 'busy', 'direct'), ...liveAgents] })
+  assert.deepEqual(running(extra), ['dev:2', 'review:1', 'review-helper:1'])
+  tasks.set('r', { role: 'research', status: 'active', agent: 'deepseek' })
+  tasks.set('sub', { role: 'sub-research', parent: 'dev', status: 'active', agent: 'dsh' })
+  const more = buildRoleBlueprint({ ...options, tasks, liveAgents: [...liveAgents, live('dsh'), live('DeepSeek')] })
+  assert.deepEqual(running(more), ['research:1', 'dev:1', 'sub-research:1', 'review:1', 'review-helper:1'])
+})
+
+test('alerts alone do not make the virtual leader run', () => {
+  const tasks = new Map([['locked', { ...dev, status: 'frozen' }]])
+  assert.equal(buildCollaborationHierarchy({ ...options, tasks }).liveRoots[0].status, 'idle')
+})
 
 test('completed history is quiet, alerts survive the cap and counts cover hidden workers', () => {
   const tasks = new Map<string, Record<string, unknown>>()

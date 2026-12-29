@@ -1,4 +1,4 @@
-import { buildCollaborationHierarchy, treeRows, type HierarchyInput, type LiveNode, type RoleNode } from '../../plugin/src/hierarchy.ts'
+import { buildCollaborationHierarchy, runningLabel, treeRows, type HierarchyInput, type LiveNode, type RoleNode } from '../../plugin/src/hierarchy.ts'
 import type { State, Task } from './state.ts'
 
 // Scope by ownership, since bots can share directories and a freeze can
@@ -21,7 +21,7 @@ function render(roots: (RoleNode | LiveNode)[]) {
     const live = node.kind === 'task'
     const tags = [
       node.permissions, node.depthLock, !live && node.delegationTag,
-      live && node.status, live && node.reused && '复用',
+      live && node.status, runningLabel(node), live && node.reused && '复用',
       node.fallbackBadge && '已回退 ' + node.fallbackBadge,
       live && node.outOfScopeCount && '越界 ' + node.outOfScopeCount
     ].filter(Boolean)

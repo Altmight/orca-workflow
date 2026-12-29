@@ -203,6 +203,23 @@ test('live agents tolerate variants and malformed entries and cap details after 
   assert.equal(summarizeAgents({}, null).totalAgents, 0)
 })
 
+test('attribution uses focused agents beyond the four displayed rows and preserves dispatch identity', () => {
+  const { agents, liveAgents } = summarizeAgents([
+    ...Array.from({ length: 4 }, (_, i) => ({ terminalId: String(i), agent: 'codex', state: 'idle' })),
+    { agent: 'antigravity', state: 'working', workspaceId: 'other' },
+    { agent: 'antigravity', state: 'thinking', workspaceId: 'w' },
+    { agent: 'codex', state: 'running', workspacePath: '/work', task: { dispatchId: 'ctx_review' } }
+  ], focus)
+  assert.equal(agents.length, 4)
+  assert.equal(liveAgents.length, 6)
+  assert.equal(liveAgents[5].dispatchId, 'ctx_review')
+  const tasks = { review: { workspace: 'w', role: 'review', status: 'active', dispatchId: 'ctx_review' } }
+  const { blueprint } = buildWorkbenchData({ tasks }, fromSettings(), focus, [],
+    { mode: 'team', profile: team, liveAgents }).hierarchy
+  assert.equal(blueprint.activeCount, 1)
+  assert.deepEqual(blueprint.children.map(child => child.active), [false, false, true])
+})
+
 test('workspace matrix resolves physical bot aliases, overrides, inherited focus and display labels', () => {
   const config = fromSettings({ defaultWorkspaceMode: 'team' })
   config.workspacePaths = { lead: '/bots/lead', w: '/work' }

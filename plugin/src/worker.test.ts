@@ -1199,6 +1199,20 @@ function runtimeStore() {
   return (loadConfig() as ReturnType<typeof loadConfig> & { collaboration: CollaborationStore }).collaboration
 }
 
+test('the worker attributes a focused leader even when only waiting processes fit in the folded list', () => fixture(async worker => {
+  updateConfig(config => { config.workspaceModes.project = 'team' })
+  worker.host.respond('agents.list', { agents: [
+    ...Array.from({ length: 4 }, (_, i) => ({
+      terminalId: String(i), title: 'Dev', agent: 'codex', state: 'waiting', stateStartedAt: 1
+    })),
+    { terminalId: 'leader', title: 'Leader', agent: 'antigravity', state: 'working', stateStartedAt: 1 }
+  ] })
+  const state = await worker.request('triad.state.get')
+  assert.equal(state.agents.length, 4)
+  assert.equal(state.hierarchy.blueprint.activeCount, 1)
+  assert.deepEqual(state.hierarchy.blueprint.children.map(child => child.active), [false, false, false])
+}))
+
 test('panel state combines the focused workspace, active runtime counts and legacy overrides', () => fixture(async worker => {
   atomicWrite(runtimePaths().state, JSON.stringify({ tasks: {
     t1: { status: 'active', role: 'dev', workspace: 'project' }, t2: { status: 'active', role: 'review', workspace: 'project' },

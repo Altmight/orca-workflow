@@ -30,7 +30,7 @@ export type AgentModelsState = {
   fetchedAt?: string
   error?: string
 }
-export type LiveAgent = { id: string; name: string; agent: string; status: string; workspace: string }
+export type LiveAgent = { id: string; name: string; agent: string; status: string; workspace: string; dispatchId?: string }
 export type WorkflowNotice = { id: string; reason: string }
 export type WorkspaceMatrixRow = {
   key: string

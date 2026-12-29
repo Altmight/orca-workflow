@@ -61,6 +61,8 @@ import { botName,                    } from './policy.mjs'
 
 
 
+
+
 const labels = {
   leader: '领袖', dev: '开发', research: '调研', review: '审阅',
   'sub-research': '子调研', helper: '轻量执行', 'sub-helper': '助手'
@@ -69,6 +71,23 @@ const maxVisibleChildren = 6
 const str = (value         ) => typeof value === 'string' ? value : ''
 const active = (row         ) => str(row.status).toLowerCase() === 'active'
 const length = (value         ) => Array.isArray(value) ? value.length : 0
+
+export function isWorkingStatus(status        )          {
+  return /^(working|running|busy|thinking|in[_-]progress|active|streaming)$/i.test(status.trim())
+}
+
+function engine(agent        ) {
+  const id = agent.trim().toLowerCase()
+  if (id === 'agy') return 'antigravity'
+  if (id === 'deepseek') return 'dsh'
+  return id === 'antigravity' || id === 'codex' || id === 'dsh' || id === 'claude' ? id : ''
+}
+
+export function runningLabel(node                     ) {
+  if (node.kind === 'task') return node.status === 'active' ? '● 运行中' : ''
+  if (!node.active) return ''
+  return node.activeCount && node.activeCount > 1 ? '● 运行中×' + node.activeCount : '● 运行中'
+}
 
 // Helpers inherit their parent's selector even when a global profile supplied
 // the assignment. Older state may record only a source or bot directory.
@@ -106,34 +125,76 @@ function fallback(row         ) {
   return [str(row.effectiveAgent) || str(row.agent), str(row.effectiveModel) || str(row.model) || '默认'].join(' · ')
 }
 
-export function buildRoleBlueprint(input                )           {
-  const { mode, profile, tasks } = input
-  const { roles, delegation } = profile
-  const running = new Set        ()
+function roleActivity({ mode, profile: { roles }, tasks, liveAgents = [] }                ) {
+  const running = new Map                ()
+  const remaining = new Map                ()
+  const dispatches = new Set        ()
+  const working = liveAgents.filter(a => isWorkingStatus(a.status))
+  // Reserve exact matches first, even if a direct session precedes its worker.
+  const workingIds = new Set(working.map(a => a.dispatchId || a.id))
+  function mark(role        ) {
+    running.set(role, (running.get(role) ?? 0) + 1)
+  }
   const latestHelper = new Map                 ()
   for (const row of tasks?.values() ?? []) {
     const role = str(row.role)
-    if (role !== 'sub-helper') {
-      if (active(row)) running.add(role)
+    let key = role
+    if (role === 'sub-helper') {
+      const parent = tasks?.get(str(row.parent))?.role === 'review' ? 'review' : 'dev'
+      key = parent + '-helper'
+      const last = latestHelper.get(parent)
+      if (!last || (active(row) && !active(last)) || (active(row) === active(last) &&
+          Number(row.updateSequence ?? 0) >= Number(last.updateSequence ?? 0))) latestHelper.set(parent, row)
+    } else if (!['dev', 'review', 'research', 'sub-research', 'leader'].includes(role)) continue
+    if (!active(row)) continue
+    mark(key)
+    const dispatch = str(row.dispatchId)
+    if (dispatch) {
+      dispatches.add(dispatch)
+      if (workingIds.has(dispatch)) continue
+    }
+    const assigned = role === 'sub-helper' ? 'helper' : role === 'sub-research' ? 'research' : role
+    const id = engine(str(row.effectiveAgent) || str(row.agent) || roles[assigned])
+    if (id) remaining.set(id, (remaining.get(id) ?? 0) + 1)
+  }
+
+  for (const agent of working) {
+    if (dispatches.has(agent.dispatchId || agent.id)) continue
+    const id = engine(agent.agent)
+    const count = remaining.get(id) ?? 0
+    if (count) {
+      remaining.set(id, count - 1)
       continue
     }
-    const parent = tasks?.get(str(row.parent))?.role === 'review' ? 'review' : 'dev'
-    if (active(row)) running.add(parent + '-helper')
-    const last = latestHelper.get(parent)
-    if (!last || (active(row) && !active(last)) || (active(row) === active(last) &&
-        Number(row.updateSequence ?? 0) >= Number(last.updateSequence ?? 0))) latestHelper.set(parent, row)
+    if (mode === 'off' || id === roles.leader) mark('leader')
+    else if (id === roles.dev) mark('dev')
+    else if (id === roles.research) mark('research')
+    else if (mode === 'team' && id === roles.review) mark('review')
+    else if (mode === 'team' && id === roles.helper) {
+      // An unparented helper gets one visible branch, preferring development.
+      if (roles.dev !== 'none') mark('dev-helper')
+      else if (roles.review !== 'none') mark('review-helper')
+    }
   }
+  return { running, latestHelper }
+}
+
+export function buildRoleBlueprint(input                )           {
+  const { mode, profile } = input
+  const { roles, delegation } = profile
+  const { running, latestHelper } = roleActivity(input)
 
   function node(role                  , depth                   , permissions                         ,
     parent                   )           {
     const assigned = role === 'sub-research' ? 'research' : role
     const latest = parent && latestHelper.get(parent)
     const badge = latest && fallback(latest)
+    const activeCount = running.get(parent ? parent + '-helper' : role) ?? 0
     return {
       kind: 'role', role, label: labels[role], ...assignment(input, assigned), permissions, depth,
       ...(depth === 2 && { depthLock: 'd=1' }),
       ...(badge && { fallbackBadge: badge }),
-      active: running.has(parent ? parent + '-helper' : role), children: []
+      active: activeCount > 0, activeCount, children: []
     }
   }
 
@@ -194,6 +255,7 @@ export function buildLiveExecutionTree(input                )             {
   const parents = new Map                ()
   const priority = new Map                ()
   const statuses = new Map                ()
+  let coordinating = false
   for (const [id, row] of tasks) {
     if (!id) continue
     const parentId = str(row.parent)
@@ -208,6 +270,7 @@ export function buildLiveExecutionTree(input                )             {
     children.set(key, siblings)
     const status = liveStatus(input, id, row)
     statuses.set(id, status)
+    if (status === 'active') coordinating = true
     if (status === 'frozen' || status === 'gated' || row.scopeViolationPending === true ||
         (violationCount(row) && parent && active(parent))) priority.set(id, 3)
     else if (status === 'pending' || status === 'pending-review') priority.set(id, 2)
@@ -238,7 +301,7 @@ export function buildLiveExecutionTree(input                )             {
     const outOfScopeCount = violationCount(row)
     return {
       kind: 'task', taskId: id, shortLabel: shortLabel(role, id, row), role, depth, ...selected,
-      status: depth ? statuses.get(id)  : 'active',
+      status: depth ? statuses.get(id)  : coordinating ? 'active' : 'idle',
       permissions: role === 'leader' ? '统筹' : role === 'dev' ? 'RW' :
         role === 'sub-helper' && length(row.writable) && tasks.get(str(row.parent))?.role !== 'review' ? '子路径RW' : 'RO',
       ...(role.startsWith('sub-') && { depthLock: 'd=1' }),

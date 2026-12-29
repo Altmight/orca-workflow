@@ -1,5 +1,5 @@
 import { Badge, Row, Stack, Text } from 'orca'
-import { treeRows, type CollaborationHierarchy } from './hierarchy'
+import { runningLabel, treeRows, type CollaborationHierarchy } from './hierarchy'
 
 // The host collapses ordinary spaces. Keep tree guides narrow and aligned.
 const guide = (prefix: string) => prefix.replaceAll(' ', '\u2009')
@@ -17,19 +17,23 @@ export function HierarchyTreeView({ hierarchy, view = hierarchy.view }: {
       const { node } = row
       const live = node.kind === 'task'
       const title = live ? node.shortLabel : node.role === 'helper' ? '助手' : node.label
-      const active = live ? node.status === 'active' : node.active
+      const running = runningLabel(node)
       const status = live && states[node.status]
       const secondary = [status, node.modelLabel, node.effort, live && node.reused && '复用'].filter(Boolean).join(' · ')
+      const details = <Text truncate muted size="sm">{guide(row.indent) + secondary}</Text>
+      const tags = [
+        node.depthLock && <Badge key="depth">{node.depthLock}</Badge>,
+        !live && node.delegationTag && <Badge key="delegation">{node.delegationTag}</Badge>,
+        node.fallbackBadge && <Badge key="fallback" tone="warning">已回退</Badge>,
+        live && !!node.outOfScopeCount && <Badge key="scope" tone="warning">越界</Badge>
+      ]
       return <Stack key={String(index)} gap="none">
         <Row align="center" gap="xs">
           <Text truncate size="sm" weight="semibold">{prefix + title + '·' + node.agentLabel}</Text>
-          <Badge tone={active ? 'success' : 'neutral'}>{node.permissions}</Badge>
-          {node.depthLock && <Badge>{node.depthLock}</Badge>}
-          {!live && node.delegationTag && <Badge>{node.delegationTag}</Badge>}
-          {node.fallbackBadge && <Badge tone="warning">已回退</Badge>}
-          {live && !!node.outOfScopeCount && <Badge tone="warning">越界</Badge>}
+          <Badge tone="neutral">{node.permissions}</Badge>
+          {running ? <Badge tone="success">{running}</Badge> : tags}
         </Row>
-        <Text truncate muted size="sm">{guide(row.indent) + secondary}</Text>
+        {running && tags.some(Boolean) ? <Row align="center" gap="xs">{details}{tags}</Row> : details}
       </Stack>
     })}
   </Stack>

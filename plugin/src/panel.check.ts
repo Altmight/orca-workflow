@@ -38,7 +38,8 @@ function scenario(global: CollaborationProfile, override?: CollaborationProfile,
       'workspace.readContext': focused ? { workspaceId, displayName: 'Elephantfish', branch: 'main', terminals: [] } : null,
       'workspace.list': { workspaces: [], truncated: false },
       'agents.list': { agents: focused ? [
-        { terminalId: 'dev', title: 'Dev', agent: (override ?? global).roles.dev, state: 'working', stateStartedAt: 1 }
+        { terminalId: 'dev', title: 'Dev', agent: (override ?? global).roles.dev,
+          state: override?.preset === 'duo' ? 'waiting' : 'working', stateStartedAt: 1 }
       ] : [] },
       'statusBar.update': { ok: true }
     }

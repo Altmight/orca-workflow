@@ -172,8 +172,8 @@ export function pathsOverlap(a: string, b: string): boolean {
 }
 
 export function summarizeAgents(input: unknown, focus: FocusedWorkspaceInfo | null) {
-  const agents: LiveAgent[] = []
-  let activeAgents = 0, totalAgents = 0
+  const liveAgents: LiveAgent[] = []
+  let totalAgents = 0
   const keys = new Set([focus?.key, focus?.workspaceId, focus?.path, focus?.bot]
     .filter((key): key is string => !!key).map(workspaceKey))
   for (const entry of Array.isArray(input) ? input : []) {
@@ -188,13 +188,16 @@ export function summarizeAgents(input: unknown, focus: FocusedWorkspaceInfo | nu
     const scopes = [row.workspaceId, row.workspace, row.workspacePath, nested.id, nested.path].map(str).filter(Boolean)
     // Orca already scopes agents.list to the focus. Additional workspace fields may further disambiguate.
     if (focus && scopes.length && !scopes.some(key => keys.has(workspaceKey(key)))) continue
-    activeAgents++
-    if (agents.length < 4) agents.push({
-      id: compact(id), name: compact(name), agent: compact(agent), status: compact(status),
+    const dispatchId = str(row.dispatchId) || str(record(row.task).dispatchId)
+    liveAgents.push({
+      id, ...(dispatchId && { dispatchId }), name: compact(name), agent: compact(agent), status: compact(status),
       workspace: compact(scopes[0] || '')
     })
   }
-  return { agents, activeAgents, totalAgents }
+  // Only the folded process list is capped. Keep full identities for attribution.
+  const agents = liveAgents.slice(0, 4).map(({ id, name, agent, status, workspace }) =>
+    ({ id: compact(id), name, agent, status, workspace }))
+  return { agents, liveAgents, activeAgents: liveAgents.length, totalAgents }
 }
 
 function reviewFailure(dev: Record<string, unknown>, id: string, tasks: Record<string, unknown>) {
@@ -290,7 +293,7 @@ function freezeNotices(frozen: unknown, localTasks: Map<string, Record<string, u
 
 export function buildWorkbenchData(stateJson: unknown, input: unknown,
   focus: FocusedWorkspaceInfo | null, workspaceList: WorkspaceList = [],
-  options?: Pick<HierarchyInput, 'mode' | 'profile' | 'runningAgentCount' | 'agentModels'>) {
+  options?: Pick<HierarchyInput, 'mode' | 'profile' | 'runningAgentCount' | 'agentModels' | 'liveAgents'>) {
   const { config } = normalizeRuntimeConfig(input)
   const state = record(stateJson)
   const tasks = record(state.tasks)
