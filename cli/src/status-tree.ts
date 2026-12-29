@@ -19,9 +19,10 @@ function render(roots: (RoleNode | LiveNode)[]) {
     if ('summary' in row) return row.prefix + row.summary
     const { node } = row
     const live = node.kind === 'task'
+    const running = runningLabel(node)
     const tags = [
       node.permissions, node.depthLock, !live && node.delegationTag,
-      live && node.status, runningLabel(node), live && node.reused && '复用',
+      live && node.status, running && '● ' + running, live && node.reused && '复用',
       node.fallbackBadge && '已回退 ' + node.fallbackBadge,
       live && node.outOfScopeCount && '越界 ' + node.outOfScopeCount
     ].filter(Boolean)

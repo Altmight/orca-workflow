@@ -36,10 +36,16 @@ launchers when script execution is restricted.
    Limit each parent to six reads including follow-ups and three writes by default.
    DSH Flash may fall back to Codex (Luna, Sol, default) only before launch.
    Never delegate from a helper.
+   For a named model with no effort override, the CLI pins the safe catalog
+   default (prefer `high` when missing or excessive) to avoid global `xhigh`
+   inheritance. It omits effort if no levels are available.
 4. On "Worker exited without reporting" or a transport drop, inspect
    `orca-wf status --full`, `orca orchestration worker-show --dispatch <id>`
-   and the worktree first. Resume only after confirming exit or safe settlement
-   and ownership. Limit recovery to two attempts, then escalate. Never restart
+   and the worktree first. After confirmed exit with failure or no outcome,
+   use `orca-wf resume <task-id>` for active dev, research, sub-research or
+   review, including `startFailed` at `dispatch_input`. The CLI retries a
+   definite pre-input startup failure once. Stop and redispatch a stale review.
+   Verify ownership and limit recovery to two attempts, then escalate. Never restart
    a user-cancelled worker. On cancellation use `orca-wf stop`. If liveness is unverifiable, freeze the
    workspace, retain ownership and reconcile before any takeover. Use
    `orca-wf checkpoint` only after tasks settle. Verify state and permission on resume.

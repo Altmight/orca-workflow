@@ -1,83 +1,120 @@
 import { checkWorkerWorktree, retryConfirmed, nativeId, selectorPath, settlement, showWorker, startWorker, UncertainStart, workerWorktree,              } from './orca-adapter.mjs'
-import { activeDev, assertUnchanged, checkFrozen, clearReservation, failReservation, invalidateReviews, reserve, rotateWorker, task, transaction, WorkerConflict,                       } from './state.mjs'
-import { assertWritableScope, directory, gitRoot, overlaps } from './workspace.mjs'
+import { activeDev, assertUnchanged, available, checkFrozen, clearReservation, failReservation, invalidateReviews, isFrozen, reserve, rotateWorker, startRetry, task, transaction, WorkerConflict,                       } from './state.mjs'
+import { assertWritableScope, baseline, directory, gitRoot, overlaps } from './workspace.mjs'
+import { dispatchModel } from './models.mjs'
 
-function scope(state       , dev      ) {
-  const root = gitRoot(dev.cwd)
-  const path = selectorPath(dev.worktree)
+function scope(state       , worker      ) {
+  const root = gitRoot(worker.cwd)
+  const path = selectorPath(worker.worktree)
   // Older frozen launches retained "current". Permit the read-only probe
   // only in the original workspace and require a matching path below.
-  const unresolved = dev.worktree === 'current' && dev.workspace === dev.cwd
-  if (!dev.worktree || (!path && !dev.worktree.startsWith('id:') && !unresolved) ||
-      (path && directory(path) !== dev.cwd && directory(path) !== root) ||
-      (!root && (dev.workspace !== dev.cwd || state.locks[dev.cwd] !== dev.id))) {
+  const unresolved = worker.worktree === 'current' && worker.workspace === worker.cwd
+  if (!worker.worktree || (!path && !worker.worktree.startsWith('id:') && !unresolved) ||
+      (path && directory(path) !== worker.cwd && directory(path) !== root) ||
+      (worker.role === 'dev' && !root && (worker.workspace !== worker.cwd || state.locks[worker.cwd] !== worker.id))) {
     throw new Error('Cannot confirm original worktree and workspace ownership')
   }
-  checkFrozen(state,dev.cwd,dev.workspace,root ?? dev.cwd)
+  checkFrozen(state,worker.cwd,worker.workspace,root ?? worker.cwd)
+  if (worker.role === 'review') {
+    const parent = activeDev(state,worker.parent ,undefined,worker.id)
+    if (parent.pendingGateId || parent.gateId) throw new Error('Human gate required before resume')
+    if (parent.latestReview !== worker.id || parent.cwd !== worker.cwd || parent.worktree !== worker.worktree ||
+        !worker.baseline || baseline(parent.cwd).sha256 !== worker.baseline.sha256) {
+      throw new Error('Stale review or workspace drift. Run orca-wf stop ' + worker.id +
+        ' then orca-wf dispatch review --dev-task ' + parent.id)
+    }
+  }
+  if (worker.role !== 'dev') return
   for (const other of Object.values(state.tasks)) {
-    if (other.id !== dev.id && other.status === 'active' && other.role === 'dev' && overlaps(other.cwd,root ?? dev.cwd)) {
+    if (other.id !== worker.id && other.status === 'active' && other.role === 'dev' && overlaps(other.cwd,root ?? worker.cwd)) {
       throw new Error('Conflicting worktree writer')
     }
-    if (other.role === 'review' && other.parent === dev.id && (other.status === 'active' || other.operation)) {
+    if (other.role === 'review' && other.parent === worker.id && (other.status === 'active' || other.operation)) {
       throw new Error('Stop active review before resume: orca-wf stop ' + other.id)
     }
   }
 }
 
-export function resume(id        , call         ) {
-  const dev = transaction(state => {
-    const current = activeDev(state,id)
+export function resume(id        , call         , hostCall         ) {
+  const worker = transaction(state => {
+    const current = task(state,id)
+    if (current.role === 'dev') activeDev(state,id)
+    else {
+      available(current)
+      if (isFrozen(state,current)) throw new Error('FROZEN task: ' + id)
+      if (current.status !== 'active' || !['research','sub-research','review'].includes(current.role)) {
+        throw new Error('Cannot resume ' + current.status + ' ' + current.role + ' task')
+      }
+    }
     if (current.pendingGateId || current.gateId) throw new Error('Human gate required before resume')
     if (!nativeId(current.orcaTaskId) || !nativeId(current.dispatchId)) throw new Error('Missing native orcaTaskId or dispatchId')
     scope(state,current)
     return reserve(current,'resume')
   })
   let started
+  let verifiedId
   try {
-    assertWritableScope(dev)
-    const show = showWorker(call,dev)
+    if (worker.role === 'dev') assertWritableScope(worker)
+    const show = showWorker(call,worker)
     const tree = workerWorktree(show)
-    checkWorkerWorktree(tree,dev)
-    if ((dev.needsWorktreeConfirmation || dev.worktree === 'current') && !tree.paths.size) {
-      throw new Error('Worker-show did not confirm the original worktree path')
-    }
-    const verifiedId = dev.worktree.startsWith('id:') ? dev.worktree.slice(3) : tree.ids.values().next().value
     const prior = settlement(show)
     if (!retryConfirmed(show) || (prior.status !== 'failed' && prior.status !== 'exit-only')) {
       throw new Error('Resume requires a failed or exit-only dispatch with confirmed exit. Worker is live, successful or unverifiable.')
     }
+    checkWorkerWorktree(tree,worker,'Worker-show',true)
+    if (worker.needsWorktreeConfirmation && !tree.paths.size) {
+      throw new Error('Worker-show did not confirm the original worktree path')
+    }
+    verifiedId = tree.ids.values().next().value
+    // Retry options carry over as a unit. Pin the saved selection and repair
+    // older named launches that did not record an effort.
+    const args = ['worker-start','--task',worker.orcaTaskId,'--retry-of',worker.dispatchId,'--agent',worker.agent]
+    const safeEffort = worker.model && !worker.effort && !worker.effortFallback
+      ? dispatchModel(worker.agent,worker.model,undefined,hostCall,worker.cwd,true).safeEffort : undefined
+    if (worker.model) {
+      args.push('--model',worker.model)
+      const effort = worker.effort ?? safeEffort
+      if (effort) args.push('--effort',effort)
+    }
     transaction(state => {
-      assertUnchanged(task(state,id),dev)
-      scope(state,dev)
+      assertUnchanged(task(state,id),worker)
+      scope(state,worker)
     })
     // Omitting --worktree reuses the failed dispatch's exact workspace or fails closed.
-    const next = started = startWorker(call,['worker-start','--task',dev.orcaTaskId,'--retry-of',dev.dispatchId,'--agent',dev.agent],dev.cwd)
+    const next = started = startWorker(call,args,worker.cwd,startRetry(worker,state=>scope(state,worker)),
+      verifiedId ? 'id:' + verifiedId : worker.worktree)
     const path = next.path ?? selectorPath(next.worktreeId ?? '')
-    if (next.worktreeId && (verifiedId ? next.worktreeId !== verifiedId : !path)) {
-      throw new WorkerConflict('Retry worktree mismatch: expected ' + (verifiedId ?? dev.cwd) + ', received ' + next.worktreeId)
+    if (verifiedId ? next.worktreeId !== verifiedId : !path) {
+      throw new WorkerConflict('Retry worktree mismatch: expected ' + (verifiedId ?? worker.cwd) +
+        ', received ' + (next.worktreeId ?? path ?? 'no workspace evidence'))
     }
-    if (next.dispatchId === dev.dispatchId || dev.previousDispatchIds?.includes(next.dispatchId) ||
-        (path && directory(path) !== dev.cwd && directory(path) !== gitRoot(dev.cwd))) {
-      throw new Error('Retry did not confirm a new dispatch in the original worktree')
+    if (next.dispatchId === worker.dispatchId || worker.previousDispatchIds?.includes(next.dispatchId) ||
+        (path && directory(path) !== worker.cwd && directory(path) !== gitRoot(worker.cwd))) {
+      throw new WorkerConflict('Retry did not confirm a new dispatch in the original worktree')
     }
     return transaction(state => {
       const current = task(state,id)
-      assertUnchanged(current,dev)
+      assertUnchanged(current,worker)
       scope(state,current)
       rotateWorker(state,current,next.dispatchId,next.taskId)
-      const worktreeId = verifiedId ?? next.worktreeId
-      if (worktreeId) current.worktree = 'id:' + worktreeId
-      else if (current.worktree === 'current') current.worktree = 'path:' + current.cwd
+      if (safeEffort) Object.assign(current,{effort:safeEffort,effortSource:'model-default'})
+      // Reviews must retain the same worktree selector as their parent.
+      if (current.role !== 'review') {
+        if (next.worktreeId) current.worktree = 'id:' + next.worktreeId
+        else if (current.worktree === 'current') current.worktree = 'path:' + current.cwd
+      }
       delete current.needsWorktreeConfirmation
-      invalidateReviews(state,current)
-      delete current.latestReview
-      delete current.verifyResult
+      if (current.role === 'dev') {
+        invalidateReviews(state,current)
+        delete current.latestReview
+        delete current.verifyResult
+      }
       clearReservation(current)
       state.audit.push({at:new Date().toISOString(),task:id,action:'resume',reason:prior.reason})
       return current
     })
   } catch (error) {
     const candidate = started ?? (error instanceof UncertainStart ? error : undefined)
-    failReservation(dev,error,Boolean(candidate),candidate)
+    failReservation(worker,error,Boolean(candidate),candidate && {...candidate,verifiedId})
   }
 }

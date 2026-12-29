@@ -180,22 +180,23 @@ test('the running badge follows AGY activity, counts sessions and leaves permiss
   const activity = (...liveAgents: typeof agent[]) =>
     ({ ...value, hierarchy: buildCollaborationHierarchy({ ...value.effective, liveAgents }) })
   await fixture({ 'triad.state.get': activity(agent) }, async ui => {
-    const badge = { type: 'Badge', text: /^● 运行中/ }
+    const badge = { type: 'Badge', text: /^运行中/ }
+    assert.equal(ui.find({ type: 'Badge', text: /●/ }), null)
     assert.equal(ui.findAll(badge).length, 1)
-    assert.equal(ui.find({ type: 'Badge', text: '● 运行中' })?.props.tone, 'success')
+    assert.equal(ui.find({ type: 'Badge', text: '运行中' })?.props.tone, 'success')
     assert.equal(ui.find({ type: 'Text', text: '领袖·AGY' })?.props.truncate, true)
     for (const text of ['统筹', 'RO', 'RW', 'RO/子RW']) {
       assert.equal(ui.find({ type: 'Badge', text })?.props.tone, 'neutral')
     }
     await ui.post('triad.state.changed', activity(agent, { ...agent, id: 'second' }))
-    assert.equal(ui.find({ type: 'Badge', text: '● 运行中×2' })?.props.tone, 'success')
+    assert.equal(ui.find({ type: 'Badge', text: '运行中×2' })?.props.tone, 'success')
     await ui.post('triad.state.changed', activity({ ...agent, status: 'idle' }))
     assert.equal(ui.find(badge), null)
     const solo = snapshot({ ...team, enabled: false })
     solo.hierarchy = buildCollaborationHierarchy({ ...solo.effective, liveAgents: [{ ...agent, agent: 'codex' }] })
     await ui.post('triad.state.changed', solo)
     assert.ok(ui.find({ type: 'Text', text: /Solo/ }))
-    assert.equal(ui.find({ type: 'Badge', text: '● 运行中' })?.props.tone, 'success')
+    assert.equal(ui.find({ type: 'Badge', text: '运行中' })?.props.tone, 'success')
   })
 })
 
@@ -281,7 +282,7 @@ test('tree labels stay compact, overflow stays visible and raw IDs belong to the
   value.agents = [{ id: uuid, agent: 'codex', status: 'working', name: '', workspace: 'demo' }]
   await fixture({ 'triad.state.get': value }, async ui => {
     assert.equal(ui.find({ type: 'Text', text: /开发·更新解析器·Codex/ })?.props.truncate, true)
-    assert.equal(ui.findAll({ type: 'Badge', text: '● 运行中' }).length, 8)
+    assert.equal(ui.findAll({ type: 'Badge', text: '运行中' }).length, 8)
     assert.equal(ui.find({ type: 'Badge', text: 'RW' })?.props.tone, 'neutral')
     for (const text of [/\+1 已完成/, /\+2 更多/]) assert.ok(ui.find({ type: 'Text', text })?.props.muted)
     assert.equal(ui.find({ type: 'Text', text: /助手·检查 6/ }), null)

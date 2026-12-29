@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { preflight } from './dispatch.ts'
-import { launchModel } from './models.ts'
+import { dispatchModel, launchModel } from './models.ts'
 import { checkWorkerWorktree, delivery, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isSystemErrorCode, isUncertainSendText, orca, orcaCli, requireRelease,
   reviewSettled, scanOrcaValues, selectorPath, sendRecoveryPaths, showWorker, startWorker, UNRESUMABLE_MESSAGE,
   UncertainStart, workerWorktree, type Adapter } from './orca-adapter.ts'
-import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, reserve, rotateWorker, task, transaction, type State, type Task } from './state.ts'
+import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, reserve, rotateWorker, startRetry, task, transaction, type State, type Task } from './state.ts'
 import { changedPathsSinceDev, directory } from './workspace.ts'
 import { excerpt } from './verification.ts'
 
@@ -337,7 +337,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
   if (!reserved) return humanGate(dev,call,advice.summary)
   const freshAgent = dev.agent
   let model: string | undefined = o.model ?? dev.model
-  const effort = o.effort ?? (o.escalate === 'true' || dev.escalate
+  let effort: string | undefined = o.effort ?? (o.escalate === 'true' || dev.escalate
     ? escalatedEffort(dev.effort, advice.attempt, advice.rev) : dev.effort)
   let freshReason = o.fresh ? 'flag' : dev.nextReworkFresh ? 'new_revision' :
     model !== dev.model || effort !== dev.effort ? 'model_or_effort_changed' :
@@ -348,8 +348,15 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
     o.criteria && 'Criteria: ' + o.criteria].filter(Boolean).join('\n')
   let mutation = false
   let launchAttempted = false
+  let defaulted = false
   let response: ReturnType<Adapter> | undefined
   let started: ReturnType<typeof startWorker> | undefined
+  let verifiedId = dev.worktree.startsWith('id:') ? dev.worktree.slice(3) : undefined
+  function verifyPriorTree(report: ReturnType<Adapter>) {
+    const tree = workerWorktree(report)
+    checkWorkerWorktree(tree,{cwd:dev.cwd,worktree:verifiedId ? 'id:' + verifiedId : dev.worktree})
+    verifiedId ??= tree.ids.values().next().value
+  }
   try {
     if (!freshReason) {
       mutation = true
@@ -376,14 +383,21 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
     }
     if (freshReason) {
       model = launchModel(freshAgent,model,effort,hostCall,dev.cwd)
+      if (model && !effort && (model !== dev.model || !dev.effortFallback)) {
+        effort = dispatchModel(freshAgent,model,undefined,hostCall,dev.cwd,true).safeEffort
+        defaulted = !!effort
+      }
       preflight(freshAgent,call,model,hostCall)
       if (dev.dispatchId) {
         const show = showWorker(call,dev)
+        verifyPriorTree(show)
         if (!reviewSettled(show)) throw new Error('Prior worker is still active or unverifiable: ' + dev.dispatchId)
         if (!exitConfirmed(show,show)) {
           mutation = true
           const released = requireRelease(call(['worker-release','--dispatch',dev.dispatchId],dev.cwd),dev)
           const after = showWorker(call,dev)
+          verifyPriorTree(released)
+          verifyPriorTree(after)
           if (!exitConfirmed(released,after) || !reviewSettled(after)) {
             throw new Error('Prior worker release not confirmed: ' + dev.dispatchId)
           }
@@ -401,11 +415,12 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
         noReview(state,dev)
       })
       launchAttempted = true
-      started = startWorker(call,args,dev.cwd)
+      started = startWorker(call,args,dev.cwd,startRetry(reserved,state=>noReview(state,dev)),
+        verifiedId ? 'id:' + verifiedId : dev.worktree)
       mutation = true
       const path = started.path ?? selectorPath(started.worktreeId ?? '')
       if ((path && directory(path) !== dev.cwd) || started.dispatchId === dev.dispatchId ||
-          (started.worktreeId && dev.worktree.startsWith('id:') && 'id:' + started.worktreeId !== dev.worktree)) {
+          (started.worktreeId && verifiedId && started.worktreeId !== verifiedId)) {
         throw new Error('Fresh dispatch did not confirm the original worktree and new session')
       }
     }
@@ -419,6 +434,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       if (started) {
         rotateWorker(state,t,started.dispatchId,started.taskId)
         Object.assign(t,{agent:freshAgent,model,effort})
+        if (defaulted) t.effortSource = 'model-default'
       }
       clearReservation(t)
       delete t.pendingGateId
@@ -436,7 +452,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
   } catch (error) {
     const frozen = mutation || error instanceof UncertainStart
     const launch = started ?? (launchAttempted && error instanceof UncertainStart ? error : undefined)
-    const recovery = launch ?? (freshReason ? undefined : {paths:sendRecoveryPaths(response,error)})
+    const recovery = launch ? {...launch,verifiedId} : freshReason ? undefined : {paths:sendRecoveryPaths(response,error)}
     failReservation(reserved,error,frozen,recovery)
   }
 }

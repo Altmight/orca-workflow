@@ -85,6 +85,7 @@ export function reconcileActiveResearch(call: Adapter, workspaceFilter?: string,
     t.status === 'active' && !t.operation && !isFrozen(state,t) && ['research','sub-research'].includes(t.role) &&
     t.dispatchId?.trim() && (!workspaceFilter || inWorkspace(t,workspaceFilter)) && (!inScope || inScope(t,state))))
   const errors: string[] = []
+  const recovery: string[] = []
   const settled = new Map<Task,NonNullable<ReturnType<typeof researchSettlement>>>()
   for (const t of workers) {
     try {
@@ -98,6 +99,11 @@ export function reconcileActiveResearch(call: Adapter, workspaceFilter?: string,
       const t = state.tasks[snapshot.id]
       if (!t || t.status !== 'active' || t.operation || t.dispatchId !== snapshot.dispatchId ||
           t.role !== snapshot.role || isFrozen(state,t)) continue
+      // Preserve active ownership for resume, including across status refreshes.
+      if (outcome.status === 'retryable') {
+        recovery.push(t.id + ' ' + outcome.reason + '. Run orca-wf resume ' + t.id + ' or orca-wf stop ' + t.id + ' and dispatch again.')
+        continue
+      }
       const reason = 'Synced: Orca worker ' + outcome.reason
       t.status = outcome.status
       t.note = reason
@@ -107,7 +113,7 @@ export function reconcileActiveResearch(call: Adapter, workspaceFilter?: string,
     }
   })
   const checked = workers.length
-  return {synced,checked,errors,text:'Synced ' + synced + ' of ' + checked + ' research workers'}
+  return {synced,checked,errors,text:['Synced ' + synced + ' of ' + checked + ' research workers',...recovery].join(' | ')}
 }
 
 function summary(tasks: Task[], mode: string) {
@@ -220,7 +226,7 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   if (command === 'finish') return retiring(arg,() => finish(arg,o,call,undefined,hostCall))
   if (command === 'rework') return manualRework(arg,o,call,hostCall)
   if (command === 'authorize-rework') return authorize(arg,required('gate'),required('reason'),call)
-  if (command === 'resume') return resume(arg,call)
+  if (command === 'resume') return resume(arg,call,hostCall)
   if (command === 'reconcile') return reconcile(arg,required('reason'))
   if (command === 'accept') return retiring(arg,() => accept(arg,o.note,modeFor,call,o.reason))
   if (command === 'stop') return retiring(arg,() => stop(arg,call,o.reason || ''))
@@ -246,7 +252,7 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
       const failed = helpers.find(h => !h.ok && h.reason !== 'Helper still pending')
       return {...result,helpers,ok:!failed,changedPaths:helpers.flatMap(h => h.changedPaths),
         outOfScopePaths:helpers.flatMap(h => h.outOfScopePaths),reason:warning?.reason ?? failed?.reason,
-        text:warning?.reason ?? failed?.text ?? result.text}
+        text:[warning?.reason ?? failed?.text,result.text].filter(Boolean).join(' | ')}
     }
     for (const h of helpers) if (!h.ok && h.reason !== 'Helper still pending') result.errors.push(h.text)
     return transaction(state => {

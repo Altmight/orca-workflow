@@ -39,11 +39,18 @@ even when sync fails. The next rework starts fresh.
 
 For "Worker exited without reporting" or a transport drop, verify workflow
 state, worktree changes, ownership and `orca orchestration worker-show --dispatch <id>`.
-Resume only after verified exit or safe settlement, at most twice before
+After verified exit with failure or no outcome, use `orca-wf resume <task-id>`
+for active dev, research, sub-research or review, including `startFailed`
+at `dispatch_input`. A definite pre-input launch failure gets one automatic
+retry. Stop and redispatch stale reviews. Resume at most twice before
 escalating. Never restart a user-cancelled worker or duplicate a live worker.
 On stop use `orca-wf stop <id>`. Unverifiable exit freezes ownership. Reconcile
 with `orca orchestration worker-list` before unfreezing. Once settled use
 `orca-wf checkpoint --cwd <abs> --summary <state> --next <checks>`.
+
+When selecting a model without effort, the CLI pins the safe catalog default
+(prefer `high` when missing or excessive) to prevent global `xhigh` inheritance.
+It omits `--effort` when no levels are available.
 
 ## Bot collaboration (`lead` <-> `scholar`)
 

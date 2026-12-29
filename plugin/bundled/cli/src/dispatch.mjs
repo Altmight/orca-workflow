@@ -11,7 +11,7 @@ import {               AmbiguousRepo, currentWorktree, orca, orcaCli, resolveOrc
 import { reviewContract } from './finish.mjs'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.mjs'
 import { prepareVerification } from './verification.mjs'
-import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, task, transaction,                       } from './state.mjs'
+import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, startRetry, task, transaction,                       } from './state.mjs'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.mjs'
 
 function resolveDeps(state       , id        , refs          ) {
@@ -123,8 +123,8 @@ export function dispatch(input                          , config               ,
   const profile = config.profiles[profileKey]
   const roleSel = collaboration.roleModels?.[assignment]
   const selected = o.model ?? recipe?.model ?? roleSel?.model ?? profile?.model
-  const effort = (o.effort ?? recipe?.effort ?? roleSel?.effort ?? profile?.effort)?.trim() || undefined
-  const effortSource = o.effort ? 'cli' : recipe?.effort ? 'recipe:' + recipe.name :
+  let effort = (o.effort ?? recipe?.effort ?? roleSel?.effort ?? profile?.effort)?.trim() || undefined
+  let effortSource = o.effort ? 'cli' : recipe?.effort ? 'recipe:' + recipe.name :
     roleSel?.effort ? collaborationSource : effort ? 'profiles.' + profileKey : undefined
   const item = parent?.item ?? o.item
   if (item && !/^\d+$/.test(item)) throw new Error('Invalid --item')
@@ -185,6 +185,10 @@ export function dispatch(input                          , config               ,
     const choice = dispatchModel(agent,selected,effort,hostCall,cwd,!!o.model)
     model = choice.model
     supported = choice.supported
+    if (!effort && choice.safeEffort) {
+      effort = choice.safeEffort
+      effortSource = 'model-default'
+    }
     if (o.effort && effort && supported.length && !supported.includes(effort)) {
       throw new Error('Orca catalog does not support effort ' + effort + '.' + effortAdvice(effort,supported))
     }
@@ -266,6 +270,12 @@ export function dispatch(input                          , config               ,
     return s.tasks[id] = reserve({...record,cwd:dev && requested ? requested : cwd},'worker-start')
   })
   record.createdAt = reservation.createdAt
+  function validateLaunch(s       ) {
+    checkFrozen(s,workspace,cwd,requested ?? cwd,root ?? cwd)
+    if (dev && !root && s.locks[cwd] !== id) throw new Error('Lost write lock during launch')
+    if (parent) activeDev(s,parent.id,sub ? undefined : parent,id)
+    if (review && baseline(cwd).sha256 !== snapshot .sha256) throw new Error('Workspace drift during review launch')
+  }
   function downgrade(reason       , useDefault = false) {
     const next = useDefault ? undefined : lowerEfforts(record.effort ,supported)[0]
     const effortFallback = {requested:effort ,applied:next ?? null,reason,source:effortSource }
@@ -274,9 +284,7 @@ export function dispatch(input                          , config               ,
     reservation = transaction(s => {
       const pending = task(s,id)
       assertUnchanged(pending,reservation)
-      checkFrozen(s,workspace,cwd,requested ?? cwd,root ?? cwd)
-      if (dev && !root && s.locks[cwd] !== id) throw new Error('Lost write lock during launch')
-      if (parent) activeDev(s,parent.id,sub ? undefined : parent,id)
+      validateLaunch(s)
       pending.effort = next
       pending.effortFallback = effortFallback
       s.audit.push({at:new Date().toISOString(),task:id,action:'effort-fallback',reason,effortFallback})
@@ -292,7 +300,8 @@ export function dispatch(input                          , config               ,
     let started
     for (let attempt = 0; ; attempt++) {
       try {
-        started = startWorker(call,record.effort ? [...args,'--effort',record.effort] : args,cwd)
+        started = startWorker(call,record.effort ? [...args,'--effort',record.effort] : args,cwd,
+          startRetry(reservation,validateLaunch))
         break
       } catch (error) {
         if (!(error instanceof UnsupportedEffort) || !record.effort) throw error

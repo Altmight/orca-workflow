@@ -68,6 +68,15 @@ export function probeModels(agent?: string, workspace?: string, runCli: Adapter 
   return { agents, fetchedAt: new Date().toISOString() }
 }
 
+function modelOptions(model: string | undefined, options: AgentModelCatalog['models']) {
+  const entry = options.find(m => m.id === model)
+  const supported = entry?.efforts.map(e => e.value) ?? []
+  const preferred = entry?.defaultEffort
+  const safeEffort = preferred && !['xhigh','ultra','max','persistent'].includes(preferred)
+    ? preferred : supported.includes('high') ? 'high' : supported.at(0)
+  return {model,supported,safeEffort}
+}
+
 export function helperCatalog(agent: CollaboratorId, requested: string | undefined, fallback: boolean,
   host: Adapter, cwd: string) {
   const catalog = probeModels(agent,cwd,host).agents[agent]
@@ -77,7 +86,7 @@ export function helperCatalog(agent: CollaboratorId, requested: string | undefin
     : agent === 'dsh' && requested === 'deepseek-flash' ? flashModel(options)?.id ?? requested
     : requested ?? defaultModel(catalog)
   if (fallback && !model) throw new Error('Codex fallback unavailable: no models in catalog')
-  return { model, supported: options.find(m => m.id === model)?.efforts.map(e => e.value) ?? [] }
+  return modelOptions(model,options)
 }
 
 function defaultModel(catalog: AgentModelCatalog) {
@@ -121,7 +130,7 @@ export function effortAdvice(effort: string, supported: string[]) {
 export function dispatchModel(agent: CollaboratorId, selected: string | undefined, effort: string | undefined,
   hostCall: Adapter, cwd: string, explicitModel: boolean) {
   let catalog: AgentModelCatalog | undefined
-  if (effort) {
+  if (effort || selected?.trim()) {
     try { catalog = probeModels(agent,cwd,hostCall).agents[agent] }
     catch (error) {
       // Named models can still be launched on hosts without catalog support.
@@ -130,9 +139,8 @@ export function dispatchModel(agent: CollaboratorId, selected: string | undefine
   }
   const model = launchModel(agent,selected,effort,hostCall,cwd,catalog)
   const choices = catalog && !catalog.error ? catalog.models : []
-  const match = choices.find(entry => entry.id === model)
-  if (!explicitModel && choices.length && !match) {
+  if (effort && !explicitModel && choices.length && !choices.some(entry => entry.id === model)) {
     throw new ModelLookupError('Saved model ' + model + ' is missing from the Orca catalog. Check orca-wf models or pass --model.')
   }
-  return {model,supported:match?.efforts.map(entry => entry.value) ?? []}
+  return modelOptions(model,choices)
 }

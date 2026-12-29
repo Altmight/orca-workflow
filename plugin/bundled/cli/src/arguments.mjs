@@ -21,7 +21,7 @@ export const help = [
   '  finish id [--review-task id] [--auto-rework] [--note text] [--report-file path]',
   '  advance id [--wait] [--timeout seconds] [--allow-empty] [--criteria text] [--auto-rework] [--report-file path] [--note text]',
   '    --review-model id and --review-effort level select only the independent reviewer.',
-  '  resume id (retry an exited failed dev worker in its original workspace)',
+  '  resume id (retry an exited dev, research, sub-research or review worker in its original workspace)',
   '  reconcile id --reason text (freeze an abandoned reservation before manual unfreeze)',
   '  accept id [--note text] [--manual-override --reason text] | rework id (--feedback text | --feedback-file path) [--criteria text]',
   '  Rework, finish and advance accept [--fresh] [--escalate] [--model id] [--effort level].',

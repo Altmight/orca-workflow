@@ -91,6 +91,18 @@ details alone cannot prove that the worker has exited. If `worker-show`
 reports both `terminalState: released` and `released: false`, the CLI blocks
 retry and keeps the workspace locked until the conflict is resolved.
 
+If Orca reports a definite pre-input `startFailed` at `dispatch_input` during
+launch, the CLI retries once under the same reservation and logs `startRetry`.
+Conflicting liveness, transport errors or uncertain cleanup block that retry.
+A repeated startup failure freezes ownership for inspection. Cancellation
+always blocks resume, even when Orca also reports a failed startup stage.
+
+Before a native retry, the CLI checks the original worker's workspace against
+the recorded worktree. A known worktree ID must match. For a path-based
+binding, Orca must confirm the original directory or Git root. The new receipt
+must confirm the same binding. Missing or conflicting evidence after launch
+freezes ownership for reconciliation.
+
 - For an active dev task with confirmed exit and a failed or missing outcome,
   use `orca-wf resume parser`. The CLI checks ownership, scope, gates and
   active reviews, then runs `worker-start --task <native-task> --retry-of <dispatch>`
@@ -100,8 +112,13 @@ retry and keeps the workspace locked until the conflict is resolved.
   must confirm the original directory or Git root before retry. If the retry
   reports a different worktree ID, the CLI freezes ownership, keeps the
   original worker IDs and records the candidate IDs in the audit.
-- For a dead reviewer, check the local review status. If it is active, run
-  `orca-wf stop <review-id>`. If `review-result` already marked it completed,
+- For active research or sub-research, use `orca-wf resume <task-id>`.
+  For active review, use `orca-wf resume <review-id>`. These commands require
+  a confirmed exit with failure or no success report, including a later
+  `startFailed` at `dispatch_input`. They reuse the native task and workspace.
+  Review also requires an active, ungated dev parent and an unchanged snapshot.
+  If the snapshot changed, run `orca-wf stop <review-id>`.
+  If `review-result` already marked it completed,
   skip that step. In team mode, run `orca-wf dispatch review --dev-task parser`
   and wait for the new reviewer. The new review supersedes the manual verdict.
 - If the CLI died before persisting a receipt, inspect the reservation's
@@ -163,6 +180,13 @@ DuoDev). Sub-research uses the research selection. DSH preflight reads the provi
 from `provider/model` or a JSON ID such as `["deepseek-account","deepseek-flash"]`.
 For `deepseek-official`, supply a nonblank `DEEPSEEK_API_KEY` or a populated
 `refs.DEEPSEEK_API_KEY` in `.credentials.yaml`. Empty and null references fail preflight.
+
+When a named model has no configured effort, dispatch explicitly supplies
+the catalog's safe default to prevent inheritance of the desktop's global
+`xhigh`. A missing or excessive default (`xhigh`, `ultra`, `max`, `persistent`)
+selects `high` when supported, then the first advertised level otherwise.
+The task records `effortSource: "model-default"`. With no usable catalog
+entry or no effort options, the CLI omits `--effort`. Agent defaults are unchanged.
 
 Dispatch JSON and launch errors include `collaborationSource`, agent, model,
 effort and `effortSource`. Saved efforts are checked against the workspace
@@ -494,10 +518,10 @@ orca-wf sync --workspace "$PWD" --json
 
 Use `orca-wf sync` to reconcile active research and sub-research with Orca.
 `status` and `checkpoint` also reconcile automatically. Unreachable workers
-remain active and sync reports transport errors. Failed, errored or
-cancelled research is recorded as stopped with an outcome note.
-If a worker exits without reporting, sync records the same stopped status
-and preserves the diagnostic in the task note and audit log.
+remain active and sync reports transport errors. Confirmed retryable failures
+and exits without a success report stay active so you can run the suggested
+`orca-wf resume <task-id>` or stop and redispatch. Other settled failures
+and cancellations are recorded as stopped with an outcome note.
 Dev, review and frozen tasks require explicit handling.
 Orca calls, verification commands and polling sleeps run outside
 `state.json.lock`. State transactions reserve launches and recheck task

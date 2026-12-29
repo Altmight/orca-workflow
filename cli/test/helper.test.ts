@@ -32,7 +32,7 @@ function fixture(t: TestContext, git = false, devOptions: string[] = []) {
     send:undefined as Record<string,unknown> | undefined,
     start:undefined as Record<string,unknown> | undefined,
     show:{} as Record<string,unknown>,
-    models:['other','gpt-6.2-sol','gpt-6-luna'],unavailable:false,refusal:'',state:'succeeded',during:()=>{},
+    models:['other','gpt-6.2-sol','gpt-6-luna'],efforts:[] as string[],unavailable:false,refusal:'',state:'succeeded',during:()=>{},
     summary:'ORCA_WF_HELPER_JSON\n' + JSON.stringify({summary:'x'.repeat(6000),exitCode:0,
       evidence:[{file:'src/a/test',line:42,note:'verified'}]})
   }
@@ -40,7 +40,7 @@ function fixture(t: TestContext, git = false, devOptions: string[] = []) {
     const agent = flag(args,'--agent')
     if (args[1] === 'installed') return {agents:[{id:'dsh'},{id:'codex'}]}
     if (agent === 'dsh' && mock.unavailable) throw new Error('dsh not installed')
-    return {agent,models:(agent === 'dsh' ? [flash] : mock.models).map((id,i) => ({id,isDefault:i===0}))}
+    return {agent,models:(agent === 'dsh' ? [flash] : mock.models).map((id,i) => ({id,isDefault:i===0,efforts:mock.efforts}))}
   }
   const call: Adapter = args => {
     assert.ok(!existsSync(runtimePaths().state + '.lock'))
@@ -65,6 +65,15 @@ function fixture(t: TestContext, git = false, devOptions: string[] = []) {
   run('dispatch','dev','--cwd',cwd,'--task','dev','--goal','implement','--writable','src',...devOptions)
   return {run,helper,calls,cwd,root,mock,review,state}
 }
+
+test('named helper pins the safe catalog effort in the launch and state', t => {
+  const {helper,mock,calls,state} = fixture(t)
+  mock.models = ['gemini-helium']
+  mock.efforts = ['low','medium','high','xhigh']
+  const result = helper('dev','--agent','antigravity','--model','gemini-helium','--readonly')
+  assert.equal(flag(calls.at(-1)!,'--effort'),'high')
+  assert.equal(state().tasks[result.helperTaskId].effortSource,'model-default')
+})
 
 test('review has one clean session per revision, retires on verdict and stop, strict prompts still work', t => {
   const {run,helper,calls,cwd,review,state} = fixture(t)

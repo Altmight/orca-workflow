@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { execute } from '../src/commands.ts'
 import { extractReviewVerdict, readReviewPages } from '../src/finish.ts'
-import { delivery, exitConfirmed, getOuterEnvelope, orca, receipt, retryConfirmed, reviewSettled, settlement, type Adapter, type orcaCli } from '../src/orca-adapter.ts'
+import { delivery, exitConfirmed, getOuterEnvelope, isRetryableStartFailed, isSettledReclaimable, orca, receipt, requireRelease, retryConfirmed, reviewSettled, settlement, type Adapter, type orcaCli } from '../src/orca-adapter.ts'
 import type { State, Task } from '../src/state.ts'
 import { authorize, escalatedEffort } from '../src/rework.ts'
 import { runnerResult } from '../src/verification.ts'
@@ -933,7 +933,7 @@ for (const action of ['start','rework','stop']) {
   })
 }
 
-test('wrong-worktree rework keeps the new worker identity and freezes both paths',t => {
+test('wrong-worktree rework preserves the original worker identity and freezes both paths',t => {
   const f = setup(t)
   const original = f.dev()
   const other = join(f.root,'other')
@@ -941,10 +941,11 @@ test('wrong-worktree rework keeps the new worker identity and freezes both paths
   f.mock['worker-start'] = () => ({dispatchId:'misplaced',taskId:'wrong-task',worktree:{path:other}})
   assert.throws(()=>f.retry('--fresh'),/FROZEN.*misplaced/)
   const state = f.state()
-  assert.equal(state.tasks.dev.dispatchId,'misplaced')
-  assert.equal(state.tasks.dev.orcaTaskId,'wrong-task')
-  assert.deepEqual(state.tasks.dev.previousDispatchIds,[original.dispatchId])
-  assert.match(state.audit.at(-1)!.reason,/misplaced/)
+  assert.equal(state.tasks.dev.dispatchId,original.dispatchId)
+  assert.equal(state.tasks.dev.orcaTaskId,original.orcaTaskId)
+  assert.equal(state.tasks.dev.previousDispatchIds,undefined)
+  assert.match(state.audit.at(-1)!.reason,/misplaced.*wrong-task/)
+  assert.ok(state.audit.at(-1)!.reason.includes(other))
   assert.deepEqual(state.frozen[other],['dev'])
 })
 
@@ -2656,6 +2657,468 @@ for (const negative of [
 })
 
 const helium = 'gemini-helium'
+const startFailed = {state:'failed',stage:'dispatch_input',liveness:'exited',terminalState:'released',
+  lastError:"The dispatch preamble was not delivered (startFailed): Antigravity couldn't start. Antigravity lost track of its models."}
+
+test('named research pins safe defaults and lowers a rejected model-default effort',t => {
+  const f = setup(t)
+  const team = presetProfile('team')
+  updateConfig(config => {
+    config.collaboration = {version:1,global:{...team,preset:'custom',roles:{...team.roles,research:'antigravity'},
+      roleModels:{research:{model:helium}}},workspaces:{}}
+  })
+  const levels = ['low','medium','high','xhigh']
+  const launch = (id:string,efforts?:string[],defaultEffort?:string) => execute(
+    ['dispatch','research','--task',id,'--cwd',f.cwd,'--goal','read'],f.adapter,{},args => {
+      if (!efforts) throw new Error('offline')
+      return {agent:args[3],models:[{id:helium,efforts,defaultEffort}]}
+    }) as Task
+  for (const [id,levelsForModel,preferred,expected] of [
+    ['safe',levels,undefined,'high'],['over',levels,'xhigh','high'],['lower',levels,'medium','medium'],
+    ['first',['low','medium'],undefined,'low'],['empty',[],undefined,undefined],['offline',undefined,undefined,undefined]
+  ] as const) {
+    const result = launch(id,levelsForModel && [...levelsForModel],preferred)
+    const args = f.calls.at(-1)!
+    assert.equal(flag(args,'--model'),helium)
+    assert.equal(args.includes('--effort') ? flag(args,'--effort') : undefined,expected)
+    assert.equal(result.effortSource,expected && 'model-default')
+  }
+  let attempts = 0
+  f.mock['worker-start'] = () => ++attempts === 1 ? unsupported('high') : {dispatchId:'lowered',taskId:'native'}
+  const lowered = launch('fallback',levels)
+  assert.deepEqual(f.calls.slice(-2).map(args=>flag(args,'--effort')),['high','medium'])
+  assert.equal(lowered.effortFallback?.source,'model-default')
+  assert.equal(lowered.status,'active')
+})
+
+for (const role of ['research','sub-research','review']) test('resume after dispatch_input failure for ' + role,t => {
+  const f = setup(t)
+  const dev = f.dev()
+  const options = role === 'research' ? ['--task','facts','--cwd',f.cwd,'--goal','read'] :
+    role === 'review' ? ['--dev-task','dev'] : ['--parent-task','dev','--goal','read']
+  const old = f.run('dispatch',role,...options,'--model','fixture-model','--effort','high')
+  f.mock['worker-show'] = () => ({...startFailed,worktree:old.worktree})
+  const advice = 'orca-wf resume ' + old.id
+  if (role === 'review') {
+    assert.throws(()=>f.step(),new RegExp(advice))
+    assert.throws(()=>f.run('finish','dev'),new RegExp(advice))
+  } else assert.ok(f.run('sync').text.includes(advice))
+  const resumed = f.run('resume',old.id)
+  assert.deepEqual(f.calls.at(-1),['worker-start','--task',old.orcaTaskId,'--retry-of',old.dispatchId,
+    '--agent',old.agent,'--model','fixture-model','--effort','high'])
+  assert.deepEqual(resumed.previousDispatchIds,[old.dispatchId])
+  assert.notEqual(resumed.dispatchId,old.dispatchId)
+  assert.equal(resumed.operation,undefined)
+  assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+  assert.equal(f.state().audit.at(-1)?.action,'resume')
+  if (role === 'review') {
+    f.mock['worker-show'] = () => idle
+    assert.equal(f.run('finish','dev').action,'accepted')
+  }
+})
+
+test('review resume checks parent gates and drift before launching',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  f.mock['worker-show'] = () => ({...startFailed,worktree:review.worktree})
+  f.edit(s=>{s.tasks.dev.pendingGateId='blocked'})
+  assert.throws(()=>f.run('resume',review.id),/gate/)
+  f.edit(s=>{delete s.tasks.dev.pendingGateId;s.tasks.dev.status='stopped'})
+  assert.throws(()=>f.run('resume',review.id),/active dev/)
+  f.edit(s=>{s.tasks.dev.status='active'})
+  f.write()
+  assert.throws(()=>f.run('resume',review.id),/stop .*dispatch review/)
+  assert.equal(f.state().tasks[review.id].operation,undefined)
+  assert.equal(f.calls.filter(a=>a[0] === 'worker-start').length,2)
+})
+
+test('research resume refuses contradictions and repairs legacy selection after an exit-only sync',t => {
+  const f = setup(t)
+  const task = f.run('dispatch','research','--task','facts','--cwd',f.cwd,'--goal','inspect','--model',helium)
+  for (const conflict of [{running:true},{task:{success:true}},{worktreeId:'wrong'}]) {
+    f.mock['worker-show'] = () => ({...startFailed,worktree:task.worktree,...conflict})
+    assert.throws(()=>f.run('resume','facts'),/unverifiable|mismatch/)
+    assert.equal(f.state().tasks.facts.operation,undefined)
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  f.mock['worker-show'] = () => ({liveness:'exited',terminalState:'released',worktree:task.worktree})
+  assert.match(f.run('sync').text,/exit-only.*orca-wf resume facts/)
+  assert.equal(f.run('status').active,1)
+  const next = execute(['resume','facts'],f.adapter,{},()=>({
+    agent:task.agent,models:[{id:helium,efforts:['low','high','xhigh']}]
+  })) as Task
+  assert.equal(flag(f.calls.at(-1)!,'--effort'),'high')
+  assert.equal(next.effortSource,'model-default')
+})
+
+const uncertainCleanup = [
+  ...['failure','unsuccessful','unavailable','not_attempted','custom_unconfirmed'].map(status => ({cleanup:{status}})),
+  {release_unknown:true},{stop_unknown:true},{releaseUnknown:true},{stopUnverified:true},
+  {projection:{cleanup_unknown:true}},{terminalUnknown:true},{releaseVerified:false},
+  {cleanup:{verified:false}},{terminal:{status:'unverified'}},{release:'unknown'},
+  {stop:{outcome:'unknown'}},{cleanupState:'uncertain'},{errorCode:'release_unknown'},
+  {cleanup:{status:'failed'}},{releaseNotVerified:true},{terminalExitUnknown:true},
+  {stop:{result:{status:'denied'}}},{cleanup:{result:{status:'rejected'}}},
+  {releaseState:'not_requested'},{cleanup:{resource:{releaseState:'not_requested'}}},
+  {cleanup:{success:false}},{release:{result:{verified:false}}},{stop:{result:[{details:{completed:false}}]}},
+  {terminal:{metadata:{inner:{confirmed:false}}}}
+]
+
+test('cleanup vetoes follow deep ancestors, arrays and shared references without consuming unrelated metadata',() => {
+  for (const operation of ['release','stop','cleanup','terminal']) {
+    for (const flag of ['ok','success','succeeded','verified','confirmed','complete','completed','released','stopped','cleaned']) {
+      const shared = {result:{details:[{[flag]:false}]}}
+      const show = {...startFailed,[operation]:{nested:shared},unrelated:{nested:shared}}
+      assert.equal(isRetryableStartFailed(show),false,operation + '.' + flag)
+      assert.equal(retryConfirmed(show),false,operation + '.' + flag)
+      assert.equal(exitConfirmed({},show),false,operation + '.' + flag)
+    }
+    for (const signal of ['unknown','unverified','not_verified','unverifiable','uncertain','unconfirmed','not-confirmed',
+      'pending','failed','incomplete','denied','rejected','refused','error','errored','aborted','cancelled','canceled',
+      'timeout','timed_out','blocked','conflict','partial','skipped','not_released','not_stopped','not_cleaned','active','running','live']) {
+      for (const detail of [{[signal]:true},{progress:signal}]) {
+        const show = {...startFailed,[operation]:{result:{nested:{detail}}}}
+        assert.equal(isRetryableStartFailed(show),false,operation + '.' + signal)
+        assert.equal(retryConfirmed(show),false,operation + '.' + signal)
+      }
+      const flagged = {...startFailed,[operation + '_' + signal]:true}
+      assert.equal(isRetryableStartFailed(flagged),false,operation + '_' + signal)
+      assert.equal(retryConfirmed(flagged),false,operation + '_' + signal)
+    }
+  }
+  const clean = {...startFailed,release:{ok:true,verified:true},notes:{verified:false}}
+  assert.equal(retryConfirmed(clean),true)
+  assert.equal(exitConfirmed({},clean),true)
+})
+
+test('cleanup outcomes require confirmation at every depth and in prefixed fields',() => {
+  for (const operation of ['cleanup','stop','release']) {
+    for (const field of ['status','state','outcome','stage','phase','result','kind','verdict','code']) {
+      for (const value of ['custom_unconfirmed',false,0,null,[],['ok','novel'],{kind:'unexpected'}]) {
+        for (const conflict of [
+          {[operation]:{result:[{nested:{[field]:value}}]}},
+          {[operation + '_' + field]:value},
+          {[operation + field[0].toUpperCase() + field.slice(1)]:value}
+        ]) {
+          const show = {...startFailed,...conflict}
+          assert.equal(isRetryableStartFailed(show),false,JSON.stringify(conflict))
+          assert.equal(retryConfirmed(show),false,JSON.stringify(conflict))
+          assert.throws(()=>requireRelease(conflict,{dispatchId:'prior'}),/worker-release/,JSON.stringify(conflict))
+        }
+      }
+    }
+  }
+})
+
+test('cleanup confirmation preserves terminal handles, diagnostics and reclaimable grace',() => {
+  const clean = {terminal:'structworker_123',stop:{status:'stopped'},release:{ok:true,status:'released'},
+    cleanup:{ok:true,status:'cleaned',id:'operation-123',timestamp:'2026-12-01',message:'Closed terminal'},
+    release_outcome:'success',cleanup_status:'clean',stop_result:'completed',cleanupStage:{kind:'success'}}
+  assert.equal(isRetryableStartFailed({...startFailed,...clean}),true)
+  assert.equal(retryConfirmed({...startFailed,...clean}),true)
+  assert.equal(isSettledReclaimable({}, {...idle,...clean}),true)
+  assert.equal(reviewSettled({...idle,...clean}),true)
+  assert.doesNotThrow(()=>requireRelease(clean,{dispatchId:'prior'}))
+})
+
+test('confirmed cleanup belongs to the operation while embedded worker outcomes still veto retry',() => {
+  for (const operation of ['stop','cleanup','terminal','release']) {
+    for (const status of ['released','stopped','cleaned','clean','ok','success','succeeded','verified','confirmed','complete','completed','exited']) {
+      for (const result of [{status},{result:{status}}]) {
+        const show = {...startFailed,[operation]:result}
+        assert.equal(isRetryableStartFailed(show),true,JSON.stringify(result) + ' in ' + operation)
+        assert.equal(retryConfirmed(show),true,JSON.stringify(result) + ' in ' + operation)
+      }
+    }
+    for (const status of ['stopped','succeeded']) {
+      const show = {...startFailed,[operation]:{worker:{result:{status}}}}
+      assert.equal(isRetryableStartFailed(show),false)
+      assert.equal(retryConfirmed(show),false)
+    }
+  }
+})
+
+for (const status of ['success','succeeded','done','completed','delivered','accepted']) {
+  test('worker completion vetoes both startup retry and resume: ' + status,t => {
+    const f = setup(t)
+    const dev = f.dev()
+    for (const worker of [{status},{state:status},{outcome:status},{stage:status},{phase:{kind:status}},
+      {code:status},{verdict:status},{kind:status},{result:status},{[status]:true}]) {
+      for (const conflict of [{worker},{dispatch:worker},{projection:worker},
+        {cleanup:{worker}},{stop:{result:{worker}}},{release:{worker}}]) {
+        const show = {...startFailed,worktree:dev.worktree,...conflict}
+        assert.equal(isRetryableStartFailed(show),false,JSON.stringify(conflict))
+        assert.equal(retryConfirmed(show),false,JSON.stringify(conflict))
+      }
+    }
+    f.mock['worker-show'] = () => ({...startFailed,worktree:dev.worktree,cleanup:{worker:{status}}})
+    assert.throws(()=>f.run('resume','dev'),/unverifiable|successful/)
+    assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+    assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+    f.mock['worker-start'] = () => ({...startFailed,cleanup:{worker:{status}}})
+    assert.throws(()=>f.run('dispatch','research','--task','read','--cwd',f.cwd,'--goal','inspect'),/FROZEN/)
+    assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,2)
+    assert.ok(!f.state().audit.some(a=>a.action==='startRetry' || a.action==='rotate-worker'))
+  })
+}
+
+test('structured cancellation beats failedStage on startup and resume',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  for (const kind of ['cancelled','canceled','stopped','user_cancelled']) {
+    for (const field of ['phase','state','status','stage','outcome']) {
+      const show = {...startFailed,failedStage:'dispatch_input',worktree:dev.worktree,projection:{[field]:{kind}}}
+      f.mock['worker-show'] = () => show
+      assert.equal(isRetryableStartFailed(show),false)
+      assert.equal(retryConfirmed(show),false,field + '.' + kind)
+      assert.deepEqual(settlement(show),{status:'failed',reason:'cancelled'})
+      assert.throws(()=>f.run('resume','dev'),/unverifiable/)
+    }
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+})
+
+for (const operation of ['release','stop','cleanup','terminal']) test(operation + ' worker worktree conflicts veto automatic retry',t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => f.calls.length === 1 ?
+    {...startFailed,dispatchId:'failed-start',taskId:'native',worktree:{id:'A',path:f.cwd},
+      [operation]:{id:'operation-id',worker:{worktreeId:'other'}}} :
+    {dispatchId:'duplicate',taskId:'native',worktreeId:'A',worktreePath:f.cwd}
+  assert.throws(()=>f.dev(),/FROZEN.*worktree/i)
+  assert.equal(f.calls.length,1)
+  assert.equal(f.state().tasks.dev.dispatchId,'failed-start')
+  assert.ok(!f.state().audit.some(a=>a.action==='startRetry'))
+})
+
+for (const selector of ['new-child','new-top-level']) {
+  for (const when of ['before','after']) for (const subdir of ['.','sub','missing']) {
+    test(selector + ' refuses parent worktree ' + subdir + ' ' + when + ' startup retry',t => {
+      const f = setup(t)
+      execFileSync('git',['init','--quiet',f.cwd])
+      const path = join(f.cwd,subdir)
+      if (subdir === 'sub') mkdirSync(path)
+      f.mock['worker-start'] = () => f.calls.length === 1 ?
+        {...startFailed,...(when === 'before' && {dispatchId:'failed-start',taskId:'native',worktreePath:path})} :
+        {dispatchId:'duplicate',taskId:'native',worktreePath:path}
+      assert.throws(()=>f.dev('--worktree',selector,...(selector === 'new-child' ? ['--repo','id:repo'] : [])),/FROZEN.*worktree/i)
+      assert.equal(f.calls.length,when === 'before' ? 1 : 2)
+      assert.equal(f.state().audit.some(a=>a.action==='startRetry'),when === 'after')
+    })
+  }
+  test(selector + ' permits startup retry in a nested, independent Git root',t => {
+    const f = setup(t)
+    execFileSync('git',['init','--quiet',f.cwd])
+    const path = join(f.cwd,'independent')
+    execFileSync('git',['init','--quiet',path])
+    f.mock['worker-start'] = () => f.calls.length === 1 ?
+      {...startFailed,dispatchId:'failed-start',taskId:'native',worktreePath:path} :
+      {dispatchId:'replacement',taskId:'native',worktreePath:path}
+    const task = f.dev('--worktree',selector,...(selector === 'new-child' ? ['--repo','id:repo'] : []))
+    assert.equal(task.dispatchId,'replacement')
+    assert.equal(task.cwd,workspaceKey(path))
+    assert.equal(flag(f.calls[1],'--retry-of'),'failed-start')
+  })
+}
+
+for (const operation of ['resume','rework']) for (const evidence of ['id','verified','path','multiple','invalid','cleanup']) {
+  test(operation + ' transport conflict keeps candidate audit-only: ' + evidence,t => {
+    const f = setup(t)
+    const pathOnly = evidence === 'verified'
+    f.mock['worker-start'] = () => ({dispatchId:'prior',taskId:'native',worktreePath:f.cwd,...(!pathOnly && {worktreeId:'A'})})
+    const original = f.dev()
+    f.mock['worker-show'] = () => ({...startFailed,worktree:{path:f.cwd,id:'A'}})
+    const other = workspaceKey(join(f.root,'other'))
+    mkdirSync(other)
+    const conflict = evidence === 'path' ? {worktreePath:other} :
+      evidence === 'invalid' ? {worktreePath:'relative'} :
+      evidence === 'cleanup' ? {cleanup:{worker:{worktreeId:'B'}}} :
+      evidence === 'multiple' ? {worktreeId:'A',release:{worker:{worktreeId:'B',worktreePath:other}}} :
+      {worktreeId:'B'}
+    f.mock['worker-start'] = () => {throw Object.assign(Error('ECONNRESET'),{
+      code:'ECONNRESET',dispatchId:'replacement',taskId:'candidate-task',...conflict
+    })}
+    assert.throws(()=>operation === 'resume' ? f.run('resume','dev') : f.retry('--fresh'),/FROZEN/)
+    const {tasks,locks,audit,frozen} = f.state()
+    const current = tasks.dev
+    assert.deepEqual([current.dispatchId,current.orcaTaskId,current.worktree],['prior','native',original.worktree])
+    assert.equal(current.status,'FROZEN')
+    assert.equal(current.operation,undefined)
+    assert.equal(locks[f.cwd],'dev')
+    assert.ok(!audit.some(a=>a.action==='rotate-worker'))
+    const reason = audit.at(-1)!.reason
+    assert.match(reason,/replacement.*candidate-task/)
+    if ('worktreeId' in conflict || evidence === 'cleanup') assert.ok(reason.includes('B'))
+    if (evidence === 'path' || evidence === 'multiple') {
+      assert.ok(reason.includes(other))
+      assert.deepEqual(frozen[other],['dev'])
+    }
+  })
+}
+
+for (const conflict of uncertainCleanup) test('uncertain cleanup vetoes startup retry ' + JSON.stringify(conflict),t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => f.calls.length === 1 ? {ok:false,...startFailed,...conflict} :
+    {taskId:'duplicate',dispatchId:'unsafe',worktreePath:f.cwd}
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(f.calls.length,1)
+  assert.equal(f.state().locks[f.cwd],'dev')
+  assert.ok(!f.state().audit.some(a=>a.action==='startRetry'))
+})
+
+test('startup failure cannot mask cancellation or user stop in any current worker projection',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  for (const conflict of [{state:'cancelled'},{state:'canceled'},{worker:{status:'stopped'}},
+    {cleanup:{worker:{phase:{kind:'cancelled'}}}},
+    {task:{outcome:'cancelled'}},{stopReason:'user_cancelled'},{userStopped:true},{cancelled:true},
+    {stop:{reason:'user-cancelled'}},{userStop:true},{cancelledByUser:true},{stopReason:'user_requested_stop'},
+    {result:{worker:{dispatch:{stopReason:'user-stop'}}}},{projection:{phase:'canceled'}}]) {
+    const show = {...startFailed,failedStage:'dispatch_input',failureKind:'startFailed',worktree:dev.worktree,...conflict}
+    f.mock['worker-show'] = () => show
+    assert.throws(()=>f.run('resume','dev'),/unverifiable|cancel/i,JSON.stringify(conflict))
+    assert.equal(retryConfirmed(show),false)
+    assert.equal(f.state().tasks.dev.operation,undefined)
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+test('active phase, transport loss and uncertain cleanup veto exit and resume',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  for (const conflict of [{phase:'running'},{worker:{phase:'in_progress'}},{projection:{phase:'starting'}},
+    {errorCode:'ECONNRESET'},{errorCode:'runtime_unavailable'},{worker:{cause:{code:'EPIPE'}}},
+    {result:{stderr:'socket hang up'}},...uncertainCleanup]) {
+    const show = {...startFailed,worktree:dev.worktree,...conflict}
+    f.mock['worker-show'] = () => show
+    assert.throws(()=>f.run('resume','dev'),/unverifiable|worker-show failed/,JSON.stringify(conflict))
+    assert.equal(retryConfirmed(show),false)
+    assert.equal(exitConfirmed({},show),false)
+    assert.equal(exitConfirmed(conflict,startFailed),false)
+    assert.equal(f.state().tasks.dev.operation,undefined)
+    assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+  }
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+test('native retry requires a verified prior workspace before a second launch',t => {
+  const f = setup(t)
+  const dev = f.dev()
+  for (const binding of [{},{worktreeId:'other'},{worktreePath:f.cwd}]) {
+    f.mock['worker-show'] = () => ({...startFailed,...binding})
+    assert.throws(()=>f.run('resume','dev'),/worktree/)
+    assert.equal(f.state().tasks.dev.dispatchId,dev.dispatchId)
+    assert.equal(f.state().tasks.dev.operation,undefined)
+  }
+  f.mock['worker-start'] = () => ({...startFailed,dispatchId:'lost',taskId:'native'})
+  assert.throws(()=>f.run('dispatch','research','--cwd',f.cwd,'--task','facts','--goal','read'),/FROZEN.*worktree/)
+  assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,2)
+  assert.ok(!f.state().audit.some(a=>a.action==='startRetry'))
+})
+
+test('resume checks the verified worktree before a nested startup retry',t => {
+  const f = setup(t)
+  f.mock['worker-start'] = () => ({dispatchId:'prior',taskId:'native',worktreePath:f.cwd})
+  f.dev()
+  f.mock['worker-show'] = () => ({...startFailed,worktree:{path:f.cwd,id:'tree-A'}})
+  let starts = 0
+  f.mock['worker-start'] = () => ++starts === 1
+    ? {...startFailed,dispatchId:'lost',taskId:'native',worktree:{path:f.cwd,id:'tree-B'}}
+    : {dispatchId:'unsafe',taskId:'native',worktreeId:'tree-A'}
+  assert.throws(()=>f.run('resume','dev'),/FROZEN/)
+  assert.equal(starts,1)
+  assert.equal(f.state().tasks.dev.dispatchId,'prior')
+  assert.match(f.state().audit.at(-1)!.reason,/lost/)
+  assert.ok(!f.state().audit.some(a=>a.action==='startRetry'))
+  assert.equal(f.state().locks[f.cwd],'dev')
+})
+
+for (const mode of ['resume','startup']) for (const missing of [true,false]) {
+  test(mode + ' rejects ' + (missing ? 'missing' : 'conflicting') + ' retry workspace evidence',t => {
+    const f = setup(t)
+    const binding = {worktree:{path:f.cwd,id:'tree-A'}}
+    let starts = 0
+    f.mock['worker-show'] = () => ({...startFailed,...binding})
+    f.mock['worker-start'] = () => ++starts === 1 ?
+      {dispatchId:'original',taskId:'native',...binding,...(mode === 'startup' && startFailed)} :
+      {dispatchId:'candidate',taskId:'native',...(!missing && {worktree:{id:'tree-B',path:f.cwd}})}
+    if (mode === 'resume') f.dev()
+    assert.throws(()=>mode === 'resume' ? f.run('resume','dev') : f.dev(),/FROZEN.*worktree/i)
+    assert.equal(starts,2)
+    const {tasks,audit,locks} = f.state()
+    assert.equal(tasks.dev.status,'FROZEN')
+    if (mode === 'resume') assert.equal(tasks.dev.dispatchId,'original')
+    assert.equal(locks[f.cwd],'dev')
+    assert.ok(!audit.some(a=>a.action==='resume'))
+    assert.match(audit.at(-1)!.reason,/candidate/)
+  })
+}
+
+test('synchronous startFailed without IDs retries only definite pre-input failures',t => {
+  const f = setup(t)
+  for (const marker of [{failedStage:'dispatch_input'},{stopReason:'start-failed'},{failureKind:'startFailed'},
+    {message:'The dispatch preamble was not delivered'},{message:'Antigravity lost track of its models'},
+    {message:"Antigravity couldn't start"}]) {
+    const id = 'facts'+f.calls.length
+    let attempts = 0
+    f.mock['worker-start'] = () => ++attempts === 1 ? {ok:false,error:marker} : {taskId:id,dispatchId:'d'+id,worktreePath:f.cwd}
+    assert.equal(f.run('dispatch','research','--task',id,'--cwd',f.cwd,'--goal','inspect').status,'active')
+    assert.deepEqual(f.calls.at(-1),f.calls.at(-2))
+    assert.equal(attempts,2)
+  }
+})
+
+test('synchronous startFailed preserves native retry options after a nonzero Orca process exit',t => {
+  const f = setup(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  f.write('orchestration',[
+    'const retry=process.argv.includes("--retry-of")',
+    'console.log(JSON.stringify(retry ? {ok:true,result:{taskId:"native",dispatchId:"next",worktreePath:process.cwd()}} : ' +
+      JSON.stringify({ok:false,result:{...startFailed,dispatchId:'prior',taskId:'native',worktreePath:f.cwd}}) + '))',
+    'if (!retry) process.exitCode=1'
+  ].join('\n'))
+  f.mock['worker-start'] = () => orca(f.calls.at(-1)!,f.cwd)
+  const result = f.dev('--model','fixture-model','--effort','medium')
+  assert.equal(result.dispatchId,'next')
+  assert.deepEqual(f.calls[1],['worker-start','--task','native','--retry-of','prior','--agent',result.agent,
+    '--model','fixture-model','--effort','medium'])
+})
+
+for (const repeated of [false,true]) test('synchronous startFailed retries once under the same lease, repeated=' + repeated,t => {
+  const f = setup(t)
+  const leases:string[] = []
+  f.mock['worker-start'] = () => {
+    leases.push(f.state().tasks.dev.operationId!)
+    return leases.length === 1 || repeated ? {ok:false,result:{...startFailed,worktreePath:f.cwd,taskId:'native',dispatchId:'lost'+leases.length}} :
+      {taskId:'native',dispatchId:'launched',worktreePath:f.cwd}
+  }
+  if (repeated) {
+    assert.throws(()=>f.dev(),/FROZEN/)
+    assert.equal(f.state().locks[f.cwd],'dev')
+  } else assert.equal(f.dev().dispatchId,'launched')
+  assert.equal(leases.length,2)
+  assert.equal(new Set(leases).size,1)
+  assert.equal(f.state().audit.filter(a=>a.action==='startRetry').length,1)
+})
+
+test('synchronous startFailed never retries live, successful, ambiguous or echoed evidence',t => {
+  const f = setup(t)
+  for (const conflict of [{live:true},{projection:{state:'running'}},{worker:{liveness:'live'}},
+    {task:{status:'succeeded'}},{started:true},{released:false},{cause:{code:'ECONNRESET'}},{outcome:'outcome_unknown'},
+    {release:{status:'denied'}},{delivered:true},{worktreePath:f.root},{dispatch:{id:'different'}},
+    {state:'succeeded'},{terminalState:'reclaimable'},{liveness:{verdict:'unknown'}},{ok:true},
+    {stage:'other',lastError:'failed',argv:[startFailed.lastError]},{liveness:undefined,terminalState:undefined}]) {
+    f.mock['worker-start'] = () => ({ok:false,dispatchId:'lost',taskId:'native',worktreePath:f.cwd,...startFailed,...conflict})
+    const before = f.calls.length
+    assert.throws(()=>f.dev(),/FROZEN/)
+    assert.equal(f.calls.length,before+1)
+    assert.equal(f.state().locks[f.cwd],'dev')
+    f.edit(s=>{s.tasks={};s.frozen={};s.locks={}})
+  }
+})
+
 const refusalFor = (effort:string) => 'Agent antigravity model gemini-helium does not support effort ' + effort + '.'
 const unsupported = (level='xhigh') => ({ok:false,error:{code:'invalid_argument',message:refusalFor(level)}})
 
@@ -3106,7 +3569,7 @@ test('native task success vetoes resume without turning a failed or exit-only di
     assert.equal(f.state().locks[f.cwd],'dev')
   }
   assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
-  f.mock['worker-show'] = () => ({...deadWorker,previousDispatch:{task:{outcome:'succeeded'}}})
+  f.mock['worker-show'] = () => ({...deadWorker,worktree:dev.worktree,previousDispatch:{task:{outcome:'succeeded'}}})
   assert.notEqual(f.run('resume','dev').dispatchId,dev.dispatchId)
 })
 
@@ -3155,12 +3618,15 @@ for (const operation of ['release','stop']) {
     const review = f.review()
     const ids = {dispatchId:review.dispatchId,taskId:review.orcaTaskId}
     const worker = {...ids,state:'failed'}
-    for (const envelope of [{worker},{result:{worker}},{status:{worker:'failed'}},
-      {reason:unreported},{result:{details:{message:unreported}}}]) {
+    for (const [envelope,uncertain] of [
+      [{worker},true],[{result:{worker}},true],[{status:{worker:'failed'}},true],
+      [{reason:unreported},false],[{result:{details:{message:unreported}}},false]
+    ] as const) {
       const show = {...deadWorker,...ids,state:'succeeded',[operation]:envelope}
       f.mock['worker-show'] = () => flag(f.calls.at(-1)!,'--dispatch') === review.dispatchId ? show : idle
-      assert.throws(()=>f.run('finish','dev'),/failed.*stop.*dispatch review/)
-      assert.equal(settlement(show).status,'failed')
+      assert.throws(()=>f.run('finish','dev'),uncertain ? /not settled yet/ : /failed.*stop.*dispatch review/)
+      assert.equal(settlement(show).status,uncertain ? 'pending' : 'failed')
+      assert.equal(retryConfirmed(show),false)
       assert.equal(f.state().tasks[review.id].verdict,undefined)
       assert.equal(f.state().locks[f.cwd],'dev')
     }
@@ -3181,8 +3647,8 @@ for (const operation of ['release','stop']) {
       assert.equal(f.state().locks[f.cwd],'dev')
     }
     assert.equal(f.calls.filter(c=>c[0]==='worker-start').length,1)
-    // The operation can succeed even when its worker failed.
-    assert.equal(retryConfirmed({...deadWorker,[operation]:{result:{status:'succeeded',worker:deadWorker}}}),true)
+    // Operation success cannot override a nested cleanup failure signal.
+    assert.equal(retryConfirmed({...deadWorker,[operation]:{result:{status:'succeeded',worker:deadWorker}}}),false)
     assert.equal(retryConfirmed({...deadWorker,previousDispatch:{[operation]:{worker}}}),true)
     assert.equal(exitConfirmed({},{[operation]:{worker:deadWorker}}),false)
   })
@@ -3211,8 +3677,8 @@ test('contradictory release evidence cannot prove exit or authorize a retry',() 
   assert.equal(retryConfirmed({...released,released:true}),true)
   assert.equal(exitConfirmed({release:{status:'denied'}},released),false)
   assert.equal(retryConfirmed({state:'failed',liveness:'exited',release:{status:'denied'}}),false)
-  assert.equal(retryConfirmed({...released,release:{status:'released',worker:{state:'failed'}}}),true)
-  assert.equal(retryConfirmed({...released,release:{outcome:{kind:'released'},worker:{outcome:{kind:'failed'}}}}),true)
+  assert.equal(retryConfirmed({...released,release:{status:'released',worker:{state:'failed'}}}),false)
+  assert.equal(retryConfirmed({...released,release:{outcome:{kind:'released'},worker:{outcome:{kind:'failed'}}}}),false)
   assert.equal(exitConfirmed({},{...released,status:'failed',exitCode:1}),true)
 })
 
@@ -3241,7 +3707,7 @@ test('released exited dev resumes with no liveness projection but conflicting si
     f.mock['worker-show'] = () => ({...exited,...extra})
     assert.throws(()=>f.run('resume','dev'),/unverifiable/)
   }
-  f.mock['worker-show'] = () => exited
+  f.mock['worker-show'] = () => ({...exited,worktree:original.worktree})
   assert.notEqual(f.run('resume','dev').dispatchId,original.dispatchId)
   assert.deepEqual(f.calls.filter(a=>a[0]==='worker-start').length,2)
   assert.equal(flag(f.calls.at(-1)!,'--retry-of'),original.dispatchId)
@@ -3342,7 +3808,7 @@ test('resume refuses boolean live evidence for a failed, released worker',t => {
     assert.equal(locks[f.cwd],'dev')
   }
   assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
-  f.mock['worker-show'] = () => ({...released,live:false})
+  f.mock['worker-show'] = () => ({...released,live:false,worktree:dev.worktree})
   assert.notEqual(f.run('resume','dev').dispatchId,dev.dispatchId)
 })
 
@@ -3439,14 +3905,16 @@ for (const conflict of ['dispatch','worker','result','id','selector']) test('res
     selector:{...ids,worktree:tree,worktreePath:other}
   }
   const reply = replies[conflict as keyof typeof replies]
-  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-show'] = () => ({...deadWorker,worktree:dev.worktree})
   f.mock['worker-start'] = () => reply
   assert.throws(()=>f.run('resume','dev'),/FROZEN.*candidate/)
   assert.throws(()=>receipt(reply),/worktree/i)
   const {tasks,locks} = f.state()
   assert.equal(tasks.dev.status,'FROZEN')
   assert.equal(locks[f.cwd],'dev')
-  assert.deepEqual(tasks.dev.previousDispatchIds,[dev.dispatchId])
+  assert.equal(tasks.dev.previousDispatchIds,undefined)
+  assert.equal(tasks.dev.dispatchId,dev.dispatchId)
+  assert.equal(tasks.dev.orcaTaskId,dev.orcaTaskId)
   if (conflict !== 'id') assert.deepEqual(f.state().frozen[workspaceKey(other)],['dev'])
   assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,2)
 })
@@ -3455,10 +3923,10 @@ test('resume reserves once, retries exact native worker and invalidates stale pa
   const f = setup(t)
   const dev = f.dev(), r = f.review()
   f.run('review-result','--dev-task','dev','--review-task',r.id,'--verdict','pass','--summary','old')
-  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-show'] = () => ({...deadWorker,worktree:dev.worktree})
   f.mock['worker-start'] = () => {
     assert.throws(()=>f.run('resume','dev'),/busy/)
-    return {dispatchId:'next',taskId:'next-task'}
+    return {dispatchId:'next',taskId:'next-task',worktree:dev.worktree}
   }
   const updated = f.run('resume','dev')
   assert.deepEqual(f.calls.at(-1),['worker-start','--task',dev.orcaTaskId,'--retry-of',dev.dispatchId,'--agent',dev.agent])
@@ -3471,7 +3939,7 @@ test('resume reserves once, retries exact native worker and invalidates stale pa
 test('resume never rotates to the RPC request ID on an uncertain retry',t => {
   const f = setup(t)
   const prior = f.dev()
-  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-show'] = () => ({...deadWorker,worktree:prior.worktree})
   f.mock['worker-start'] = () => ({id:'rpc-request',ok:false,error:{code:'EPIPE'},result:{taskId:prior.orcaTaskId}})
   assert.throws(()=>f.run('resume','dev'),/FROZEN.*worker-list/)
   const {tasks:{dev},locks} = f.state()
@@ -3480,7 +3948,7 @@ test('resume never rotates to the RPC request ID on an uncertain retry',t => {
   assert.equal(locks[f.cwd],'dev')
 })
 
-test('resume refuses live, gated, non-dev or unidentifiable workers and freezes transport loss',t => {
+test('resume refuses live, gated, helper or unidentifiable workers and freezes transport loss',t => {
   const f = setup(t)
   const dev = f.dev()
   const retry = () => f.run('resume','dev')
@@ -3489,11 +3957,11 @@ test('resume refuses live, gated, non-dev or unidentifiable workers and freezes 
   assert.throws(retry,/gate/)
   f.edit(s=>{delete s.tasks.dev.pendingGateId;s.tasks.dev.orcaTaskId=''})
   assert.throws(retry,/orcaTaskId/)
-  f.edit(s=>{s.tasks.dev.orcaTaskId=dev.orcaTaskId;s.tasks.dev.role='research'})
-  assert.throws(retry,/active dev/)
+  f.edit(s=>{s.tasks.dev.orcaTaskId=dev.orcaTaskId;s.tasks.dev.role='sub-helper'})
+  assert.throws(retry,/sub-helper/)
   f.edit(s=>{s.tasks.dev.role='dev'})
   assert.equal(f.calls.filter(a=>a[0]==='worker-start').length,1)
-  f.mock['worker-show'] = () => deadWorker
+  f.mock['worker-show'] = () => ({...deadWorker,worktree:dev.worktree})
   f.mock['worker-start'] = () => {throw Error('socket hang up')}
   assert.throws(retry,/FROZEN/)
   assert.equal(f.state().locks[f.cwd],'dev')
@@ -3679,6 +4147,7 @@ test('final assistant turn supersedes older passes and trusted complete files re
 for (const send of [
   {},{status:'refused'},{status:'denied',messageId:'msg'},
   {ok:true,result:{release:{dispatchId:'ctx_new',taskId:'task_new'}}},
+  {messageId:'msg',cleanup:{worker:{dispatchId:'ctx_new',taskId:'task_new'}}},
   {delivery:{stop:{worker:{dispatchId:'ctx_new',taskId:'task_new'}}}},
   {messageId:'msg',release:{dispatchId:'ctx_new',taskId:'task_new'}},
   {dispatchId:'ctx_new',result:{stop:{taskId:'task_new'}}},
@@ -3912,7 +4381,7 @@ test('resume rejects a failed projection with a conflicting string worker',t => 
   assert.throws(()=>f.run('resume','dev'),/identity mismatch/)
   assert.equal(f.calls.filter(c=>c[0]==='worker-start').length,1)
   assert.equal(f.state().locks[f.cwd],'dev')
-  f.mock['worker-show'] = () => ({...show,worker:dev.dispatchId,status:{worker:'failed'}})
+  f.mock['worker-show'] = () => ({...show,worktree:dev.worktree,worker:dev.dispatchId,status:{worker:'failed'}})
   assert.notEqual(f.run('resume','dev').dispatchId,dev.dispatchId)
 })
 
@@ -3975,8 +4444,8 @@ for (const action of ['send','fresh','resume','dispatch']) {
     f.run('review-result','--dev-task','dev','--review-task',review.id,'--verdict','fail','--summary','fix')
     const candidate = {dispatchId:'new-dispatch',taskId:'new-task'}
     candidate[field] = field === 'dispatchId' ? review.dispatchId : review.orcaTaskId
-    f.mock['worker-show'] = () => deadWorker
-    f.mock['worker-start'] = () => candidate
+    f.mock['worker-show'] = () => ({...deadWorker,worktree:dev.worktree})
+    f.mock['worker-start'] = () => ({...candidate,worktree:dev.worktree})
     f.mock.send = () => ({result:{delivery:{follow_up:candidate}}})
     const run = () => action === 'dispatch' ? f.review() : action === 'resume' ? f.run('resume','dev') :
       action === 'fresh' ? f.retry('--fresh') : f.retry()
@@ -4012,8 +4481,8 @@ for (const field of ['dispatchId','taskId']) test('review cannot claim a retired
 test('resume can retry its own native task with a new dispatch',t => {
   const f = setup(t)
   const dev = f.dev()
-  f.mock['worker-show'] = () => deadWorker
-  f.mock['worker-start'] = () => ({dispatchId:'new-dispatch',taskId:dev.orcaTaskId})
+  f.mock['worker-show'] = () => ({...deadWorker,worktree:dev.worktree})
+  f.mock['worker-start'] = () => ({dispatchId:'new-dispatch',taskId:dev.orcaTaskId,worktree:dev.worktree})
   const updated = f.run('resume','dev')
   assert.deepEqual([updated.dispatchId,updated.orcaTaskId],['new-dispatch',dev.orcaTaskId])
 })

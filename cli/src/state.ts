@@ -1,9 +1,10 @@
-import { atomicWrite as writeOnce, locked, readJson, runtimePaths } from '../../plugin/src/runtime.ts'
+import { atomicWrite as writeOnce, locked, readJson, runtimePaths, workspaceKey } from '../../plugin/src/runtime.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import { unlinkSync } from 'node:fs'
 import type { Bot, Mode } from '../../plugin/src/policy.ts'
 import { overlaps, type Baseline } from './workspace.ts'
+import { checkWorkerWorktree, RetryWorktreeConflict, type UncertainStart } from './orca-adapter.ts'
 import type { ReworkPacket } from './rework.ts'
 
 // Windows readers can briefly prevent replacement. Retry only the same
@@ -143,7 +144,7 @@ export function activeDev(state: State, id: string, expected?: Task, completingR
   checkFrozen(state,dev.workspace,dev.cwd)
   if (dev.status !== 'active' || dev.role !== 'dev') throw new Error('Expected active dev task')
   if (Object.values(state.tasks).some(t => t.parent === id && t.role === 'review' &&
-      t.operation === 'worker-start' && t.id !== completingReview)) throw new Error('Review launch in progress for ' + id)
+      (t.operation === 'worker-start' || t.operation === 'resume') && t.id !== completingReview)) throw new Error('Review launch in progress for ' + id)
   assertNoHelperWriter(state,id)
   if (Object.entries(state.locks).some(([path,owner]) => owner !== id && overlaps(path,dev.cwd))) {
     throw new Error('Conflicting write lock for ' + id)
@@ -235,6 +236,17 @@ export class WorkerConflict extends Error {}
 export function assertWorkerAvailable(state: State, owner: Task, dispatchId: string, taskId: string) {
   const conflict = workerConflict(state,owner,dispatchId,taskId)
   if (conflict) throw new WorkerConflict(conflict)
+}
+
+export function startRetry(lease: Task, validate: (state: State) => void) {
+  return (dispatchId?: string, taskId?: string) => transaction(state => {
+    assertUnchanged(task(state,lease.id),lease)
+    checkFrozen(state,lease.workspace,lease.cwd)
+    if (dispatchId && taskId) assertWorkerAvailable(state,lease,dispatchId,taskId)
+    validate(state)
+    state.audit.push({task:lease.id,at:new Date().toISOString(),action:'startRetry',
+      reason:JSON.stringify({failure:'startFailed',dispatchId,taskId})})
+  })
 }
 
 export function rotateWorker(state: State, dev: Task, dispatchId: string, taskId: string) {
@@ -352,24 +364,54 @@ function applyRecovery(state: State, t: Task, recovery: Recovery) {
   freeze(state,t,conflict ? reason + '. ' + conflict : reason,path,recovery.paths)
 }
 
+type Candidate = Pick<UncertainStart,'dispatchId'|'taskId'|'paths'|'tree'> & {
+  path?:string; worktreeId?:string; verifiedId?:string
+}
+
+// Check both successful receipts and partial transport errors before storing
+// any replacement IDs, including in a deferred recovery file.
+function replacementEvidence(reserved: Task, candidate: Candidate) {
+  const {tree,path,worktreeId,verifiedId} = candidate
+  const ids = new Set(tree?.ids)
+  if (worktreeId) ids.add(worktreeId)
+  const paths = new Map(tree?.paths)
+  for (const p of candidate.paths ?? []) paths.set(workspaceKey(p),p)
+  if (path) paths.set(workspaceKey(path),path)
+  const evidence = {ids,paths,invalid:Boolean(tree?.invalid || paths.size > 1)}
+  let conflict = false
+  try {
+    const worktree = verifiedId ? 'id:' + verifiedId : reserved.worktree
+    checkWorkerWorktree(evidence,{cwd:reserved.cwd,worktree})
+    if (verifiedId && reserved.worktree.startsWith('id:') && worktree !== reserved.worktree) conflict = true
+  } catch { conflict = true }
+  const detail = ' Worktree evidence' + (conflict ? ' conflicts' : '') +
+    ' (IDs [' + [...ids].join(', ') + '], paths [' + [...paths.values()].join(', ') + '])'
+  return {conflict,detail,paths:[...paths.keys()]}
+}
+
 // Never rewrite a competing writer's state. If contention outlasts the retry
 // budget, leave the receipt beside state.json for the next holder of this
 // exact reservation. A stale receipt cannot be applied to another operation.
 export function failReservation(reserved: Task, error: unknown, uncertain: boolean,
-  started?: {dispatchId?:string; taskId?:string; path?:string; paths?:string[]}, context?:string): never {
+  started?: Candidate, context?:string): never {
   // Only an initial dispatch reserves worker-start. A rework can send or
   // launch, so only its explicit launch receipt can supply replacement IDs.
   const launchError = reserved.operation === 'worker-start' ? error as typeof started : undefined
   const dispatchId = started?.dispatchId || launchError?.dispatchId
   const dispatch = dispatchId || reserved.dispatchId
   const taskId = started?.taskId || launchError?.taskId
+  const replacement = started && (reserved.operation === 'resume' || reserved.operation === 'rework')
+    ? replacementEvidence(reserved,started) : undefined
+  const auditOnly = error instanceof WorkerConflict || replacement?.conflict ||
+    (replacement && error instanceof RetryWorktreeConflict)
   const detail = context ? (error instanceof Error ? error.message : String(error)) + ' (' + context + ')' : String(error)
   const reason = detail + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') +
-    (taskId ? ' taskId ' + taskId : '') + ')' + (uncertain ? ' Check orca orchestration worker-list before orca-wf unfreeze ' + reserved.id : '')
+    (taskId ? ' taskId ' + taskId : '') + ')' + (auditOnly && replacement ? replacement.detail : '') +
+    (uncertain ? ' Check orca orchestration worker-list before orca-wf unfreeze ' + reserved.id : '')
   // A conflicting owner could be pruned before recovery acquires the lock.
   // Once rejected, these IDs are audit evidence only.
-  const candidate = error instanceof WorkerConflict ? {} : {dispatchId,taskId}
-  const recovery = {reason,...candidate,path:started?.path,paths:started?.paths ?? launchError?.paths}
+  const candidate = auditOnly ? {} : {dispatchId,taskId}
+  const recovery = {reason,...candidate,path:started?.path,paths:replacement?.paths ?? started?.paths ?? launchError?.paths}
   try {
     transaction(state => {
       const t = task(state,reserved.id)

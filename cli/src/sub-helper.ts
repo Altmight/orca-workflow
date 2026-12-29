@@ -14,7 +14,7 @@ import { type Adapter, checkWorkerIdentity, checkWorkerWorktree, delivery, orca,
   startWorker, UncertainStart, UnsupportedEffort, workerFailureExit, workerWorktree } from './orca-adapter.ts'
 import { checkHelperInstalled } from './preflight.ts'
 import { assertNoHelperWriter, assertUnchanged, assertWorkerAvailable, available, checkFrozen, clearReservation,
-  failReservation, inWorkspace, isFrozen, reserve, rotateWorker, task, transaction, type State, type Task } from './state.ts'
+  failReservation, inWorkspace, isFrozen, reserve, rotateWorker, startRetry, task, transaction, type State, type Task } from './state.ts'
 import { allowedTargets, baselineManifest, contains, gitHead, gitRoot, writableScope } from './workspace.ts'
 
 type Input = ReturnType<typeof parse>
@@ -195,7 +195,17 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
     checkingAgent = true
     const live = (call === orca || process.env.ORCA_WF_PREFLIGHT === '1') && process.env.ORCA_WF_SKIP_PREFLIGHT !== '1'
     if (live && t.agent !== 'antigravity') checkHelperInstalled(t.agent,host)
-    const {model,supported} = helperCatalog(t.agent,t.model,!!t.fallbackUsed,host,t.cwd)
+    let choice: ReturnType<typeof helperCatalog>
+    try { choice = helperCatalog(t.agent,t.model,!!t.fallbackUsed,host,t.cwd) }
+    catch (error) {
+      if (!t.model || t.fallbackUsed || t.effort || (t.agent === 'dsh' && unavailable(error))) throw error
+      choice = {model:t.model,supported:[],safeEffort:undefined}
+    }
+    const {model,supported,safeEffort} = choice
+    if (t.model && !t.effort && safeEffort) {
+      t.effort = safeEffort
+      t.effortSource = 'model-default'
+    }
     t.model = model
     if (t.effort && !model) throw new Error('Cannot resolve model for --effort')
     preflight(t.agent,call,model,host)
@@ -204,7 +214,7 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
     function downgrade(reason: string, useDefault = false) {
       if (input.options.effort) throw new Error(reason + effortAdvice(t.effort!,supported))
       t.effort = useDefault ? undefined : lowerEfforts(t.effort!,supported)[0]
-      t.effortFallback = {requested:requested!,applied:t.effort ?? null,reason:compact(reason),source:t.collaborationSource ?? 'default'}
+      t.effortFallback = {requested:requested!,applied:t.effort ?? null,reason:compact(reason),source:t.effortSource ?? t.collaborationSource ?? 'default'}
       save('effort-fallback',t.effortFallback.reason)
     }
     if (t.effort && supported.length && !supported.includes(t.effort)) downgrade('Unsupported effort ' + t.effort)
@@ -222,7 +232,8 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
     for (let attempt = 0; ; attempt++) {
       try {
         checkingAgent = true
-        return startWorker(call,t.effort ? [...args,'--effort',t.effort] : args,t.cwd)
+        return startWorker(call,t.effort ? [...args,'--effort',t.effort] : args,t.cwd,
+          startRetry(lease,s=>assertUnchanged(available(task(s,parent.id)),parent)))
       } catch (error) {
         if (!(error instanceof UnsupportedEffort) || !t.effort || attempt >= 2) throw error
         checkingAgent = false
@@ -255,6 +266,7 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
         t.agent = 'codex'
         t.model = undefined
         t.effort = input.options.effort
+        t.effortSource = undefined
         started = launch()
       }
       uncertain = true

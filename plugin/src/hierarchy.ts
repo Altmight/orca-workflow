@@ -84,9 +84,9 @@ function engine(agent: string) {
 }
 
 export function runningLabel(node: RoleNode | LiveNode) {
-  if (node.kind === 'task') return node.status === 'active' ? '● 运行中' : ''
+  if (node.kind === 'task') return node.status === 'active' ? '运行中' : ''
   if (!node.active) return ''
-  return node.activeCount && node.activeCount > 1 ? '● 运行中×' + node.activeCount : '● 运行中'
+  return node.activeCount && node.activeCount > 1 ? '运行中×' + node.activeCount : '运行中'
 }
 
 // Helpers inherit their parent's selector even when a global profile supplied

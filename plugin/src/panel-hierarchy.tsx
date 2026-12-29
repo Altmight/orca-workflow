@@ -17,6 +17,7 @@ export function HierarchyTreeView({ hierarchy, view = hierarchy.view }: {
       const { node } = row
       const live = node.kind === 'task'
       const title = live ? node.shortLabel : node.role === 'helper' ? '助手' : node.label
+      // Orca's success badge supplies the indicator dot.
       const running = runningLabel(node)
       const status = live && states[node.status]
       const secondary = [status, node.modelLabel, node.effort, live && node.reused && '复用'].filter(Boolean).join(' · ')
