@@ -316,7 +316,7 @@ orca plugin list
 | 已保存的模型不支持某个 effort | 派工会尝试较低的可用档位或模型默认值。显式传入不支持的 `--effort` 会报错。用 `orca-wf models` 查询可选项。模型本身已下架时请重新选择。 |
 | PowerShell 找不到命令或路径被拆开 | 检查 `PATH`，可直接用 `orca-wf.cmd`。含空格的路径加双引号，长目标可用 `--goal-file` 指向 UTF-8 文件。若侧栏找不到 Node，可将 `ORCA_WF_NODE` 设为 Node 可执行文件的绝对路径。 |
 | 代理崩溃或连接中断 | 运行 `orca-wf status --full --json`，用其中的 `dispatchId` 查询 `orca orchestration worker-show --dispatch <dispatchId> --json`。核对工作树、变更和写入归属。对已确认退出且失败或仅有退出证据的活跃 Dev、Research、Sub-research、Review 任务使用 `orca-wf resume <task-id>`。审阅快照变更后，先停止旧审阅再重新派审。仍在运行、用户取消或退出不明时不要重启。冻结任务先按[恢复指南](cli/README.md#recover-a-worker-or-reservation)核查。 |
-| `dispatch_input` 阶段出现 `startFailed` | 启动时若能确认输入尚未送达且没有存活的代理，CLI 最多自动重试一次，审计记录为 `startRetry`。若派工返回后才发现失败，请按上行核实后恢复。 |
+| `dispatch_input` 阶段出现 `startFailed` | 启动时若能确认输入尚未送达且没有存活的代理，CLI 最多自动重试两次（审计记录为 `startRetry`）；若 Orca 仅残留匹配的失败终端（`residualResources`），CLI 会先核验工作区绑定并执行 `worker-release` 与 `worker-show` 确认退出后再退避重试。释放失败、状态矛盾或重试耗尽会立即冻结并保留归属。若派工返回后才发现失败，请按上行核实后恢复。 |
 
 ## 仓库导航
 

@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { execute } from '../src/commands.ts'
 import { extractReviewVerdict, readReviewPages } from '../src/finish.ts'
-import { delivery, exitConfirmed, getOuterEnvelope, isRetryableStartFailed, isSettledReclaimable, orca, receipt, requireRelease, retryConfirmed, reviewSettled, settlement, type Adapter, type orcaCli } from '../src/orca-adapter.ts'
+import { delivery, exitConfirmed, getOuterEnvelope, isReleasableStartFailed, isRetryableStartFailed, isSettledReclaimable, orca, receipt, requireRelease, retryConfirmed, reviewSettled, settlement, type Adapter, type orcaCli } from '../src/orca-adapter.ts'
 import type { State, Task } from '../src/state.ts'
 import { authorize, escalatedEffort } from '../src/rework.ts'
 import { runnerResult } from '../src/verification.ts'
@@ -3086,7 +3086,7 @@ test('synchronous startFailed preserves native retry options after a nonzero Orc
     '--model','fixture-model','--effort','medium'])
 })
 
-for (const repeated of [false,true]) test('synchronous startFailed retries once under the same lease, repeated=' + repeated,t => {
+for (const repeated of [false,true]) test('synchronous startFailed retries up to twice under the same lease, repeated=' + repeated,t => {
   const f = setup(t)
   const leases:string[] = []
   f.mock['worker-start'] = () => {
@@ -3098,9 +3098,9 @@ for (const repeated of [false,true]) test('synchronous startFailed retries once 
     assert.throws(()=>f.dev(),/FROZEN/)
     assert.equal(f.state().locks[f.cwd],'dev')
   } else assert.equal(f.dev().dispatchId,'launched')
-  assert.equal(leases.length,2)
+  assert.equal(leases.length,repeated ? 3 : 2)
   assert.equal(new Set(leases).size,1)
-  assert.equal(f.state().audit.filter(a=>a.action==='startRetry').length,1)
+  assert.equal(f.state().audit.filter(a=>a.action==='startRetry').length,repeated ? 2 : 1)
 })
 
 test('synchronous startFailed never retries live, successful, ambiguous or echoed evidence',t => {
@@ -4093,15 +4093,14 @@ test('clipped tool-only assistant turns invalidate an earlier pass',t => {
   assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
 })
 
-test('structured clipping warnings invalidate a complete-looking pass until a trusted report is supplied',t => {
+test('hard page or final-message clipping warnings fail closed while page-level oversized item warnings allow clean final verdicts',t => {
   const f = setup(t)
   f.dev()
   const review = f.review()
   const messages = [{role:'assistant',text:fence('pass')}]
   const warnings = [{message:'Oversized transcript text was clipped.'}]
   for (const page of [
-    {messages,warnings},
-    {warnings,result:{messages,warnings:[]}},
+    {messages,clipped:true},
     {result:{transcript:{messages,warnings:[{details:{code:'TEXT_TRUNCATED'}}]}}},
     {messages,warnings:[{clipped:true}]},
     {messages:[{...messages[0],warnings}]}
@@ -4111,7 +4110,16 @@ test('structured clipping warnings invalidate a complete-looking pass until a tr
     assert.equal(f.state().locks[f.cwd],'dev')
     assert.equal(f.state().tasks[review.id].verdict,undefined)
   }
+  for (const broken of [
+    {messages:[{role:'assistant',text:fence('pass').slice(0,-4)}],warnings:['Oversized transcript text was clipped.']},
+    {messages:[{role:'assistant',text:'No fence here'}],warnings:['Oversized tool input was clipped.']},
+    {warnings,result:{messages:[{role:'assistant',text:fence('pass').slice(0,-4)}],warnings:[]}}
+  ]) {
+    f.mock['worker-read'] = () => broken
+    assert.throws(()=>f.run('finish','dev'),/clipping.*--report-file/)
+  }
   assert.equal(extractReviewVerdict([{messages,warnings:[{message:'Tool unavailable',clipped:false}]}]).verdict,'pass')
+  assert.equal(extractReviewVerdict([{messages,warnings:['Oversized transcript text was clipped.','Oversized tool input was clipped.']}]).verdict,'pass')
   const report = join(f.root,'complete')
   writeFileSync(report,fence('pass'))
   assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
@@ -4637,4 +4645,323 @@ test('advance isolates reviewer model and effort from rework overrides',t => {
   const args = f.calls.at(-1)!
   assert.equal(flag(args,'--model'),'review-model')
   assert.equal(flag(args,'--effort'),'high')
+})
+
+test('finish parses real Orca multi-page Codex transcripts with image-ref blocks and earlier-turn clipping warnings',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  const cursor = 'owr1_real_page_bookmark'
+  const pages = [
+    {
+      ok:true,
+      result:{
+        dispatchId:review.dispatchId,
+        taskId:review.orcaTaskId,
+        warnings:[
+          'Local image paths were omitted from transcript output.',
+          'Oversized transcript text was clipped.',
+          'Oversized tool input was clipped.'
+        ],
+        limited:true,
+        nextCursor:cursor,
+        messages:[
+          {role:'user',text:'Long dispatch prompt … (truncated)'},
+          {role:'assistant',blocks:[
+            {type:'reasoning',summary:'Inspecting PDF pages'},
+            {type:'tool-call',name:'read_file'},
+            {type:'tool-result',output:'ok'},
+            {type:'image-ref',label:'page-1.png'}
+          ]},
+          {role:'assistant',blocks:[
+            {type:'thinking',text:'Verified all checks'},
+            {type:'image-ref',label:'fig-2.png'},
+            {type:'image',mimeType:'image/png'},
+            {type:'file',name:'report.pdf'},
+            {type:'text',text:fence('pass',{checks:['npm test']})}
+          ]}
+        ]
+      }
+    },
+    {
+      ok:true,
+      result:{
+        dispatchId:review.dispatchId,
+        taskId:review.orcaTaskId,
+        warnings:[],
+        limited:false,
+        nextCursor:cursor,
+        messages:[]
+      }
+    }
+  ]
+  f.mock['worker-read'] = () => pages.shift()!
+  const result = f.run('finish','dev')
+  assert.equal(result.action,'accepted')
+  assert.equal(pages.length,0)
+  assert.equal(f.state().tasks[review.id].verdict,'pass')
+})
+
+test('finish still fails closed on malformed blocks, clipped final assistant turns and limited empty cursor cycles',t => {
+  const f = setup(t)
+  f.dev()
+  const review = f.review()
+  for (const badBlock of [null,'raw',[],{},{type:42},{type:'unknown'},{type:'text',text:123}]) {
+    assert.throws(()=>extractReviewVerdict([{messages:[{role:'assistant',blocks:[badBlock,{type:'text',text:fence('pass')}]}]}]),
+      /malformed review transcript page/)
+  }
+  for (const clippedFinal of [
+    {role:'assistant',clipped:true,text:fence('pass')},
+    {role:'assistant',truncated:true,blocks:[{type:'text',text:fence('pass')}]},
+    {role:'assistant',blocks:[{type:'image-ref',clipped:true},{type:'text',text:fence('pass')}]},
+    {role:'assistant',blocks:[{type:'text',truncated:true,text:fence('pass')}]},
+    {role:'assistant',text:fence('pass') + '\n… (truncated)'},
+    {role:'assistant',text:'```ORCA_WF_REVIEW_JSON\n{"verdict":"pass","summary":"... (truncated)"}\n```'}
+  ]) {
+    assert.throws(()=>extractReviewVerdict([{messages:[clippedFinal]}]),/Orca transcript clipping/)
+  }
+  assert.throws(()=>extractReviewVerdict([{messages:[
+    {role:'assistant',text:fence('pass')},
+    {role:'assistant',blocks:[{type:'image-ref',label:'only-image.png'}]}
+  ]}]),/superseded.*--report-file/)
+  assert.throws(()=>extractReviewVerdict([{
+    warnings:['Oversized transcript text was clipped.'],
+    messages:[{role:'assistant',text:'```ORCA_WF_REVIEW_JSON\n{bad json\n```'}]
+  }]),/Invalid JSON.*Orca transcript clipping/)
+  assert.throws(()=>readReviewPages(()=>({messages:[],limited:true,nextCursor:'owr1_stuck'}),review),/cycle/)
+})
+
+test('empty vs transient model catalog diagnostics are surfaced on effort resolution and explicit model failures',t => {
+  const f = setup(t)
+  assert.throws(
+    ()=>execute(['dispatch','research','--task','empty-cat','--cwd',f.cwd,'--goal','read','--effort','high'],
+      f.adapter,{},()=>({agent:'dsh',models:[]})),
+    /host returned an empty model catalog for dsh.*orca-wf models --agent dsh --json/
+  )
+  assert.throws(
+    ()=>execute(['dispatch','research','--task','transient-cat','--cwd',f.cwd,'--goal','read','--effort','high'],
+      f.adapter,{},()=>({ok:true,result:[{agent:'dsh',models:[],error:'Antigravity lost track of its models'}]})),
+    /transient host model catalog failure for dsh: Antigravity lost track of its models/
+  )
+  assert.throws(
+    ()=>execute(['dispatch','research','--task','perm-cat','--cwd',f.cwd,'--goal','read','--effort','high'],
+      f.adapter,{},()=>({ok:true,result:[{agent:'dsh',models:[],error:'permission denied'}]})),
+    /host model catalog error for dsh: permission denied/
+  )
+  f.mock['worker-start'] = () => unsupported('high')
+  assert.throws(
+    ()=>execute(['dispatch','research','--task','explicit-empty','--cwd',f.cwd,'--goal','read','--model','custom-m','--effort','high'],
+      f.adapter,{},()=>({agent:'dsh',models:[]})),
+    /host returned an empty model catalog for dsh/
+  )
+})
+
+const realResidualStartFailed = (dispatchId:string, taskId:string, terminal:string, workspace:string) => ({
+  ok:false,
+  result:{
+    dispatchId,
+    taskId,
+    runId:'run_' + dispatchId,
+    state:'failed',
+    agent:'antigravity',
+    model:'gemini-helium',
+    effort:'high',
+    mode:'structured',
+    terminal,
+    workspace,
+    failedStage:'dispatch_input',
+    lastError:"The dispatch preamble was not delivered (startFailed): Antigravity couldn't start. Send your message to try again. Details: Antigravity lost track of its models. Send your message again to restart it and continue this chat.",
+    residualResources:['terminal ' + terminal],
+    next:'This start left a worker session open. Close it with: orca orchestration worker-release --dispatch ' + dispatchId
+  }
+})
+
+const realReleasedReply = (dispatchId:string) => ({
+  ok:true,
+  result:{
+    dispatchId,
+    state:'released',
+    processAction:'closed_agent_terminal',
+    archive:'transcript [captured]'
+  }
+})
+
+const realPostReleaseShow = (dispatchId:string, taskId:string, terminal:string, workspace:string) => ({
+  ok:true,
+  result:{
+    dispatchId,
+    taskId,
+    state:'failed',
+    stage:'dispatch_input',
+    liveness:'exited',
+    terminal,
+    terminalState:'released',
+    workspace,
+    lastError:"The dispatch preamble was not delivered (startFailed): Antigravity couldn't start."
+  }
+})
+
+test('isReleasableStartFailed strictly matches only residual-terminal dispatch_input startFailed payloads',() => {
+  const valid = realResidualStartFailed('ctx_1','task_1','structworker_1','folder:1111-2222')
+  assert.equal(isRetryableStartFailed(valid),false)
+  assert.equal(isReleasableStartFailed(valid),true)
+  for (const invalid of [
+    {...valid,ok:true},
+    {...valid,result:{...valid.result,residualResources:[]}},
+    {...valid,result:{...valid.result,residualResources:['worktree foo']}},
+    {...valid,result:{...valid.result,residualResources:['terminal structworker_1','worktree foo']}},
+    {...valid,result:{...valid.result,residualResources:['terminal structworker_other']}},
+    {...valid,result:{...valid.result,failedStage:'running'}},
+    {...valid,result:{...valid.result,state:'cancelled'}},
+    {...valid,result:{...valid.result,liveness:'live'}},
+    {...valid,result:{...valid.result,terminalState:'reclaimable'}},
+    {...valid,result:{...valid.result,running:true}},
+    {...valid,result:{...valid.result,delivered:true}},
+    {...valid,result:{...valid.result,dispatchId:undefined}},
+    {...valid,result:{...valid.result,taskId:undefined}},
+    {...valid,result:{...valid.result,lastError:'unrelated error'}},
+    {...valid,cause:{code:'ECONNRESET'}}
+  ]) {
+    assert.equal(isReleasableStartFailed(invalid),false,JSON.stringify(invalid))
+  }
+})
+
+for (const kind of ['folder','repo'] as const) test('residual-terminal startFailed runs worker-release, worker-show and up to 2 retries on ' + kind + ' workspace',t => {
+  const f = setup(t)
+  const workspace = kind === 'folder' ? 'folder:11111111-2222-3333-4444-555555555555' : 'repo_1::' + f.cwd
+  let starts = 0
+  const leases:string[] = []
+  f.mock['worker-start'] = () => {
+    starts++
+    leases.push(f.state().tasks.dev.operationId!)
+    if (starts === 1) return realResidualStartFailed('ctx_try1','task_real','structworker_1',workspace)
+    if (starts === 2) return realResidualStartFailed('ctx_try2','task_real','structworker_2',workspace)
+    return {ok:true,result:{dispatchId:'ctx_try3',taskId:'task_real',workspace}}
+  }
+  f.mock['worker-release'] = () => realReleasedReply(flag(f.calls.at(-1)!,'--dispatch'))
+  f.mock['worker-show'] = () => {
+    const id = flag(f.calls.at(-1)!,'--dispatch')
+    return realPostReleaseShow(id,'task_real',id === 'ctx_try1' ? 'structworker_1' : 'structworker_2',workspace)
+  }
+  const result = f.dev('--model','fixture-model','--effort','high')
+  assert.equal(result.dispatchId,'ctx_try3')
+  assert.equal(result.orcaTaskId,'task_real')
+  assert.equal(result.worktree,'id:' + workspace)
+  assert.equal(starts,3)
+  assert.equal(new Set(leases).size,1)
+  assert.deepEqual(f.calls.map(c=>c[0]),[
+    'worker-start','worker-release','worker-show',
+    'worker-start','worker-release','worker-show',
+    'worker-start'
+  ])
+  assert.equal(flag(f.calls[1],'--dispatch'),'ctx_try1')
+  assert.equal(flag(f.calls[2],'--dispatch'),'ctx_try1')
+  assert.deepEqual(f.calls[3],['worker-start','--task','task_real','--retry-of','ctx_try1','--agent',result.agent,'--model','fixture-model','--effort','high'])
+  assert.equal(flag(f.calls[4],'--dispatch'),'ctx_try2')
+  assert.equal(flag(f.calls[5],'--dispatch'),'ctx_try2')
+  assert.deepEqual(f.calls[6],['worker-start','--task','task_real','--retry-of','ctx_try2','--agent',result.agent,'--model','fixture-model','--effort','high'])
+  assert.equal(f.state().audit.filter(a=>a.action==='startRetry').length,2)
+})
+
+test('residual-terminal startFailed freezes after exhausting 2 retries and via real adapter nonzero exit',t => {
+  const f = setup(t)
+  const workspace = 'folder:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  let starts = 0
+  f.mock['worker-start'] = () => {
+    starts++
+    return realResidualStartFailed('ctx_fail_' + starts,'task_cap','structworker_' + starts,workspace)
+  }
+  f.mock['worker-release'] = () => realReleasedReply(flag(f.calls.at(-1)!,'--dispatch'))
+  f.mock['worker-show'] = () => {
+    const id = flag(f.calls.at(-1)!,'--dispatch')
+    const n = id.split('_').at(-1)
+    return realPostReleaseShow(id,'task_cap','structworker_' + n,workspace)
+  }
+  assert.throws(()=>f.dev(),/FROZEN/)
+  assert.equal(starts,3)
+  assert.equal(f.state().tasks.dev.status,'FROZEN')
+  assert.equal(f.state().tasks.dev.dispatchId,'ctx_fail_3')
+  assert.equal(f.state().audit.filter(a=>a.action==='startRetry').length,2)
+
+  // Also exercise real orca adapter with nonzero exit code on startFailed.
+  f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  process.env.ORCA_WF_START_RETRY_DELAY_MS = '0'
+  f.write('orchestration',[
+    'const op = process.argv[2]',
+    'const retry = process.argv.includes("--retry-of")',
+    'const ws = ' + JSON.stringify(workspace),
+    'if (op === "worker-start" && !retry) { console.log(JSON.stringify(' +
+      JSON.stringify(realResidualStartFailed('ctx_live1','task_live','structworker_live1',workspace)) + ')); process.exitCode = 1; }',
+    'else if (op === "worker-release") console.log(JSON.stringify(' + JSON.stringify(realReleasedReply('ctx_live1')) + '))',
+    'else if (op === "worker-show") console.log(JSON.stringify(' +
+      JSON.stringify(realPostReleaseShow('ctx_live1','task_live','structworker_live1',workspace)) + '))',
+    'else if (op === "worker-start" && retry) console.log(JSON.stringify({ok:true,result:{dispatchId:"ctx_live2",taskId:"task_live",workspace:ws}}))',
+    'else process.exit(2)'
+  ].join('\n'))
+  const launched = execute(['dispatch','dev','--cwd',f.cwd,'--task','dev','--goal','live residual','--writable','src'],
+    orca,{},()=>({agent:'codex',models:[{id:'fixture-model',isDefault:true}]})) as Task
+  assert.equal(launched.dispatchId,'ctx_live2')
+  assert.equal(launched.orcaTaskId,'task_live')
+  assert.equal(launched.worktree,'id:' + workspace)
+})
+
+test('residual-terminal startFailed fails closed without retry on release failure, worker-show contradiction or non-terminal residuals',t => {
+  const f = setup(t)
+  const workspace = 'folder:11111111-2222-3333-4444-555555555555'
+  const reset = () => { f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]}); f.calls.length = 0 }
+
+  // 1. Non-terminal or mismatched residualResources -> freeze before worker-release
+  for (const residuals of [['worktree child'],['terminal structworker_1','worktree child'],['terminal structworker_wrong']]) {
+    f.mock['worker-start'] = () => ({
+      ...realResidualStartFailed('ctx_bad','task_bad','structworker_1',workspace),
+      result:{...realResidualStartFailed('ctx_bad','task_bad','structworker_1',workspace).result,residualResources:residuals}
+    })
+    assert.throws(()=>f.dev(),/FROZEN/)
+    assert.deepEqual(f.calls.map(c=>c[0]),['worker-start'])
+    reset()
+  }
+
+  // 2. worker-release fails or returns uncertain/live -> freeze before worker-show and retry
+  for (const badRelease of [
+    () => ({ok:false,error:'release denied'}),
+    () => ({ok:true,result:{dispatchId:'ctx_r1',status:'release_unknown'}}),
+    () => ({ok:true,result:{dispatchId:'ctx_r1',state:'running',liveness:'live'}}),
+    () => ({ok:true,result:{dispatchId:'ctx_other',state:'released'}}),
+    () => { throw new Error('ECONNRESET') }
+  ]) {
+    f.mock['worker-start'] = () => realResidualStartFailed('ctx_r1','task_r1','structworker_1',workspace)
+    f.mock['worker-release'] = badRelease
+    assert.throws(()=>f.dev(),/FROZEN/)
+    assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','worker-release'])
+    assert.equal(f.state().audit.some(a=>a.action==='startRetry'),false)
+    reset()
+  }
+
+  // 3. worker-show contradicts after release -> freeze before retry worker-start
+  const baseShow = realPostReleaseShow('ctx_s1','task_s1','structworker_1',workspace)
+  for (const badShow of [
+    {...baseShow,result:{...baseShow.result,liveness:'live'}},
+    {...baseShow,result:{...baseShow.result,terminalState:'reclaimable'}},
+    {...baseShow,result:{...baseShow.result,stage:'running'}},
+    {...baseShow,result:{...baseShow.result,state:'cancelled'}},
+    {...baseShow,result:{...baseShow.result,state:'succeeded'}},
+    {...baseShow,result:{...baseShow.result,residualResources:['terminal structworker_1']}},
+    {...baseShow,result:{...baseShow.result,workspace:'folder:99999999-9999-9999-9999-999999999999'}},
+    {...baseShow,result:{...baseShow.result,taskId:'task_other'}}
+  ]) {
+    f.mock['worker-start'] = () => realResidualStartFailed('ctx_s1','task_s1','structworker_1',workspace)
+    f.mock['worker-release'] = () => realReleasedReply('ctx_s1')
+    f.mock['worker-show'] = () => badShow
+    assert.throws(()=>f.dev(),/FROZEN/,JSON.stringify(badShow))
+    assert.deepEqual(f.calls.map(c=>c[0]),['worker-start','worker-release','worker-show'])
+    assert.equal(f.state().audit.some(a=>a.action==='startRetry'),false)
+    reset()
+  }
+
+  // 4. new-child worktree isolation still rejects folder:<uuid> before worker-release
+  execFileSync('git',['init','--quiet',f.cwd])
+  f.mock['worker-start'] = () => realResidualStartFailed('ctx_iso','task_iso','structworker_1',workspace)
+  assert.throws(()=>f.dev('--worktree','new-child','--repo','id:repo'),/FROZEN.*worktree/i)
+  assert.deepEqual(f.calls.map(c=>c[0]),['worker-start'])
 })

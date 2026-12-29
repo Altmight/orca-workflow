@@ -41,8 +41,9 @@ For "Worker exited without reporting" or a transport drop, verify workflow
 state, worktree changes, ownership and `orca orchestration worker-show --dispatch <id>`.
 After verified exit with failure or no outcome, use `orca-wf resume <task-id>`
 for active dev, research, sub-research or review, including `startFailed`
-at `dispatch_input`. A definite pre-input launch failure gets one automatic
-retry. Stop and redispatch stale reviews. Resume at most twice before
+at `dispatch_input`. A definite pre-input launch failure gets up to two
+automatic retries (after `worker-release` and `worker-show` verification when
+only a matching residual terminal remains). Stop and redispatch stale reviews. Resume at most twice before
 escalating. Never restart a user-cancelled worker or duplicate a live worker.
 On stop use `orca-wf stop <id>`. Unverifiable exit freezes ownership. Reconcile
 with `orca orchestration worker-list` before unfreezing. Once settled use

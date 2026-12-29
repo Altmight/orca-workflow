@@ -2287,11 +2287,14 @@ test('models falls back only for unsupported worktree flags and handles empty or
   const result = execute(['models','--agent','dsh','--workspace',cwd,'--json'],adapter,{},host) as any
   const base = ['agent','models','--agent','dsh']
   assert.deepEqual(calls, [[...base,'--worktree','path:'+cwd],base])
+  assert.deepEqual(Object.keys(result.agents), ['dsh'])
   assert.equal(result.agents.dsh.models[0].id,dshTuple)
-  assert.deepEqual(result.agents.codex.models,[])
+  assert.equal(result.agents.codex,undefined)
+  assert.equal(result.agents.antigravity,undefined)
   const empty = execute(['models'],adapter,{},() => ({ok:true,result:[]})) as any
   assert.deepEqual(empty.agents.antigravity.models,[])
   const single = execute(['models','--agent','codex'],adapter,{},() => ({agent:'codex',models:[{id:'single'}]})) as any
+  assert.deepEqual(Object.keys(single.agents), ['codex'])
   assert.equal(single.agents.codex.models[0].label,'single')
   assert.throws(() => execute(['models'],adapter,{},() => ({ok:false,error:'offline'})),/offline/)
 })

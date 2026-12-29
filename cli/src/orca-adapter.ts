@@ -1166,6 +1166,86 @@ export function isRetryableStartFailed(payload: unknown) {
   },true)
 }
 
+export function isReleasableStartFailed(payload: unknown) {
+  if (!payload || typeof payload !== 'object' || uncertainStart(payload)) return false
+  let identity: {dispatchId?:string; taskId?:string}
+  try { identity = workerIdentity(payload as Record<string,any>,false,new Set([...WORKER_ENVELOPES,...ERROR_WRAPPERS])) }
+  catch { return false }
+  if (!nativeId(identity.dispatchId) || !nativeId(identity.taskId)) return false
+  let okFalse = false, failedState = false, failedStageDispatchInput = false, hasStartError = false, invalidShape = false
+  const terminals = new Set<string>()
+  const residualLists: unknown[][] = []
+  const scoped = scanOrcaValues(payload,(value,key) => {
+    if (key === 'ok' && value === false) okFalse = true
+    if (key === 'state' && normalizeLifecycle(value) === 'failed') failedState = true
+    if (key === 'failedStage' && value === 'dispatch_input') failedStageDispatchInput = true
+    if (key === 'lastError' && typeof value === 'string' && START_FAILURE_TEXT.test(value)) hasStartError = true
+    if (key === 'terminal') {
+      if (exactToken(value)) terminals.add(value)
+      else invalidShape = true
+    }
+  },(owner,key,value) => {
+    if (owner instanceof Error && key === 'message' && getOuterEnvelope(owner)) return 'skip'
+    if (!Array.isArray(owner) && key === 'residualResources') {
+      if (!Array.isArray(value) || !value.length) { invalidShape = true; return false }
+      residualLists.push(value)
+      return 'skip'
+    }
+    return value && typeof value === 'object' && !START_BRANCHES.has(key) ? 'skip' : true
+  },true)
+  if (!scoped || invalidShape || !okFalse || !failedState || !failedStageDispatchInput || !hasStartError ||
+      terminals.size !== 1 || !residualLists.length) return false
+  const [terminal] = terminals
+  const expectedResidual = 'terminal ' + terminal
+  if (residualLists.some(list => list.some(item => item !== expectedResidual))) return false
+  return scanOrcaValues(payload,()=>{},(owner,key,value,parent,cleanupResult) => {
+    if (confirmedCleanup(key,value,cleanupResult)) return 'skip'
+    if (workerCompletion(key,value,parent)) return false
+    if (key === 'liveness') return value === 'exited' || (plainRecord(value) && value.verdict === 'exited')
+    if (value == null) return true
+    if (/^(?:exited|released|settled)$/.test(key)) return value === true
+    if (key === 'terminalState') return value === 'released'
+    if (CLEANUP_OPERATIONS.has(key) && cleanupRefused([{[key]:value}])) return false
+    if (key === 'failedStage' || key === 'stage') return value === 'dispatch_input'
+    if (key === 'failureKind') return value === 'startFailed'
+    if (key === 'stopReason') return value === 'start-failed'
+    if (/^(?:unsettled|delivered|executed|inputAccepted|inputDelivered|turnObserved)$/i.test(key)) {
+      return value === false || (Array.isArray(value) && !value.length)
+    }
+    if (key === 'residualResources') {
+      if (Array.isArray(owner)) return value === expectedResidual
+      return Array.isArray(value) && value.length > 0 && value.every(item => item === expectedResidual)
+    }
+    const signal = normalizeLifecycle(value) ?? ''
+    if (LIFECYCLE_FIELDS.has(key) || structuredOutcome(key,parent) || sendStatusField(key,parent)) {
+      if (BLOCKED_SIGNALS.has(signal) || /^(?:cancelled|canceled|stopped)$/.test(signal)) return false
+      if (signal === 'exited' || signal === 'released') return true
+    }
+    return !contradictsRefusal(key,value,parent)
+  },true)
+}
+
+function confirmedDispatchInputFailedShow(show: Report) {
+  if (!show) return false
+  let failedState = false, dispatchInput = false, conflict = false
+  for (const row of workerRows(show)) {
+    if (normalizeLifecycle(row.state) === 'failed') failedState = true
+    if (row.stage === 'dispatch_input') dispatchInput = true
+    if (row.stage !== undefined && row.stage !== 'dispatch_input') conflict = true
+    if (row.failedStage !== undefined && row.failedStage !== 'dispatch_input') conflict = true
+  }
+  const clean = scanOrcaValues(show,()=>{},(owner,key,value,_parent,cleanupResult) => {
+    if (confirmedCleanup(key,value,cleanupResult)) return 'skip'
+    if (key === 'residualResources' && !Array.isArray(owner)) {
+      return value == null || (Array.isArray(value) && value.length === 0)
+    }
+    if (key === 'stage' && value !== undefined && value !== 'dispatch_input') return false
+    if (key === 'failedStage' && value !== undefined && value !== 'dispatch_input') return false
+    return true
+  },true)
+  return failedState && dispatchInput && !conflict && clean
+}
+
 export function checked(report: Report, operation?: string, priorDispatch?: string) {
   const send = operation === 'send'
   const emptyGateError = operation === 'gate-resolve' && Array.isArray(report?.error) && !report.error.length
@@ -1250,12 +1330,16 @@ export function sendRecoveryPaths(response: Report, error: unknown) {
   return [...collectWorktrees(rows).paths.keys()]
 }
 
+const FOLDER_WORKSPACE = /^folder:[A-Za-z0-9._-]+$/
+
 export function checkWorkerWorktree(tree: ReturnType<typeof workerWorktree>, dev: {cwd:string; worktree:string}, context = 'Worker',
   requireBinding = false) {
   const {paths,ids,invalid} = tree
-  const idMismatch = ids.size && (dev.worktree.startsWith('id:') ? !ids.has(dev.worktree.slice(3)) : !paths.size)
+  const folderOnly = !dev.worktree.startsWith('id:') && !paths.size && ids.size === 1 &&
+    FOLDER_WORKSPACE.test(ids.values().next().value!) && !gitRoot(dev.cwd)
+  const idMismatch = ids.size && (dev.worktree.startsWith('id:') ? !ids.has(dev.worktree.slice(3)) : !paths.size && !folderOnly)
   if (invalid || ids.size > 1 || idMismatch) throw new Error(context + ' worktree mismatch')
-  if (requireBinding && !(dev.worktree.startsWith('id:') ? ids.size : paths.size)) {
+  if (requireBinding && !(dev.worktree.startsWith('id:') ? ids.size : paths.size || folderOnly)) {
     throw new Error(context + ' did not confirm the original worktree')
   }
   for (const path of paths.keys()) {
@@ -1459,71 +1543,186 @@ function startOnce(call: Adapter, args: string[], cwd: string) {
 
 type BeforeRetry = (dispatchId?:string,taskId?:string) => void
 
+const MAX_START_RETRIES = 2
+const START_RETRY_BACKOFF_MS = [1500, 3000]
+
+function startRetryDelayMs(retryIndex: number) {
+  const raw = process.env.ORCA_WF_START_RETRY_DELAY_MS
+  if (raw !== undefined) {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.min(parsed, 15000) * (retryIndex + 1)
+  }
+  return START_RETRY_BACKOFF_MS[retryIndex] ?? START_RETRY_BACKOFF_MS.at(-1)!
+}
+
 export function startWorker(call: Adapter, args: string[], cwd: string, beforeRetry?: BeforeRetry, verifiedWorktree?: string) {
-  try { return startOnce(call,args,cwd) }
-  catch (error) {
-    if (!beforeRetry || !(error instanceof UncertainStart) || !isRetryableStartFailed(error.cause)) throw error
-    const {dispatchId,taskId,tree} = error
-    if (!!dispatchId !== !!taskId || !tree) throw error
-    const report = error.cause as Record<string,any>
-    let retry = args
-    const option = (flag:string) => args.includes(flag) ? args[args.indexOf(flag)+1] : undefined
-    // A native resume deliberately omits --worktree. Carry the verified
-    // selector out of band so the failed receipt cannot pick a different ID.
-    const selector = verifiedWorktree ?? option('--worktree') ?? 'current'
-    const creating = selector === 'new-child' || selector === 'new-top-level'
-    const expected = workspaceKey(selectorPath(selector) ?? cwd)
-    let expectedRoot: string | undefined
-    const matchesExpected = (path:string) => path === expected || path === expectedRoot
-    const isParent = (path:string) => {
-      const candidateRoot = existsSync(path) ? gitRoot(path) : undefined
-      if (expectedRoot && candidateRoot) return candidateRoot === expectedRoot
-      return matchesExpected(path) || (!candidateRoot && (overlaps(path,expected) || !!expectedRoot && overlaps(path,expectedRoot)))
-    }
-    const priorId = tree.ids.values().next().value
-    const expectedId = selector.startsWith('id:') ? selector.slice(3) : priorId
+  const option = (flag:string) => args.includes(flag) ? args[args.indexOf(flag)+1] : undefined
+  // A native resume deliberately omits --worktree. Carry the verified
+  // selector out of band so the failed receipt cannot pick a different ID.
+  const selector = verifiedWorktree ?? option('--worktree') ?? 'current'
+  const creating = selector === 'new-child' || selector === 'new-top-level'
+  const expected = workspaceKey(selectorPath(selector) ?? cwd)
+  let expectedRoot: string | undefined
+  const matchesExpected = (path:string) => path === expected || path === expectedRoot
+  const isParent = (path:string) => {
+    const candidateRoot = existsSync(path) ? gitRoot(path) : undefined
+    if (expectedRoot && candidateRoot) return candidateRoot === expectedRoot
+    return matchesExpected(path) || (!candidateRoot && (overlaps(path,expected) || !!expectedRoot && overlaps(path,expectedRoot)))
+  }
+  const seenDispatches = new Set<string>()
+  const initialRetryOf = option('--retry-of')
+  if (initialRetryOf) seenDispatches.add(initialRetryOf)
+  let lockedTaskId = option('--task')
+  let expectedId = selector.startsWith('id:') ? selector.slice(3) : undefined
+  const lockedPaths = new Set<string>()
+  let currentArgs = args
+
+  for (let retryCount = 0; ; retryCount++) {
+    let started: ReturnType<typeof startOnce>
     try {
-      expectedRoot = gitRoot(expected)
-      if (tree.invalid || tree.paths.size > 1 || tree.ids.size > 1) throw new Error('Conflicting startup worktree evidence')
-      if (creating) {
-        if ([...tree.paths.keys()].some(isParent)) throw new Error('New worktree points at the parent workspace')
-        if (dispatchId && !tree.paths.size) throw new Error('Missing new worktree path')
-      } else checkWorkerWorktree(tree,{cwd:expected,worktree:selector},'Startup',!!dispatchId)
-    } catch (failure) {
-      throw Object.assign(new RetryWorktreeConflict(error.message + '. ' + String(failure),{cause:error}),
-        {dispatchId,taskId,tree,paths:error.paths})
-    }
-    try {
-      const identity = workerIdentity(report,false,new Set([...WORKER_ENVELOPES,...ERROR_WRAPPERS]))
-      if (identity.dispatchId !== dispatchId || identity.taskId !== taskId) throw error
-      if (dispatchId && taskId) {
-        if (option('--task') && option('--task') !== taskId || option('--retry-of') === dispatchId) throw error
-        // A native failure already owns a Task and possibly a new worktree.
-        // Reuse both instead of issuing another --spec or --worktree new-child.
-        retry = ['worker-start','--task',taskId,'--retry-of',dispatchId]
-        for (const flag of ['--agent','--model','--effort']) {
-          const value = option(flag)
-          if (value) retry.push(flag,value)
+      started = startOnce(call,currentArgs,cwd)
+    } catch (error) {
+      if (retryCount >= MAX_START_RETRIES || !beforeRetry || !(error instanceof UncertainStart)) {
+        if (retryCount === 0 || error instanceof UncertainStart) throw error
+        throw new UncertainStart('Startup retry failed: ' + String(error),{cause:error})
+      }
+      const clean = isRetryableStartFailed(error.cause)
+      const residual = !clean && isReleasableStartFailed(error.cause)
+      if (!clean && !residual) throw error
+      const {dispatchId,taskId,tree} = error
+      if (!!dispatchId !== !!taskId || !tree) throw error
+      if (residual && (!dispatchId || !taskId)) throw error
+      if (dispatchId && seenDispatches.has(dispatchId)) throw error
+      if (lockedTaskId && taskId && taskId !== lockedTaskId) throw error
+      const report = error.cause as Record<string,any>
+      const priorId = tree.ids.values().next().value
+      try {
+        expectedRoot ??= gitRoot(expected)
+        if (tree.invalid || tree.paths.size > 1 || tree.ids.size > 1) throw new Error('Conflicting startup worktree evidence')
+        if (creating) {
+          if ([...tree.paths.keys()].some(isParent)) throw new Error('New worktree points at the parent workspace')
+          if (dispatchId && !tree.paths.size) throw new Error('Missing new worktree path')
+        } else checkWorkerWorktree(tree,{cwd:expected,worktree:selector},'Startup',!!dispatchId)
+        if (expectedId && priorId && priorId !== expectedId) throw new Error('Startup worktree ID mismatch')
+        if (expectedId && dispatchId && !priorId) throw new Error('Missing startup worktree ID')
+        if (lockedPaths.size && (!tree.paths.size || [...tree.paths.keys()].some(p => !lockedPaths.has(p)))) {
+          throw new Error('Startup worktree path mismatch')
+        }
+      } catch (failure) {
+        throw Object.assign(new RetryWorktreeConflict(error.message + '. ' + String(failure),{cause:error}),
+          {dispatchId,taskId,tree,paths:[...new Set([...lockedPaths,...(error.paths ?? [])])]})
+      }
+      expectedId ??= priorId
+      for (const p of tree.paths.keys()) lockedPaths.add(p)
+
+      try {
+        const identity = workerIdentity(report,false,new Set([...WORKER_ENVELOPES,...ERROR_WRAPPERS]))
+        if (identity.dispatchId !== dispatchId || identity.taskId !== taskId) throw error
+        if (dispatchId && taskId && (option('--task') && option('--task') !== taskId || option('--retry-of') === dispatchId)) throw error
+      } catch { throw error }
+
+      if (residual) {
+        let releaseTree: ReturnType<typeof workerWorktree> | undefined
+        try {
+          const released = checked(call(['worker-release','--dispatch',dispatchId!],cwd),'worker-release')
+          requireRelease(released,{dispatchId:dispatchId!,orcaTaskId:taskId})
+          if (evidence(released).conflict) throw new Error('worker-release reported conflicting live/active state')
+          releaseTree = workerWorktree(released)
+          if (releaseTree.invalid || releaseTree.paths.size > 1 || releaseTree.ids.size > 1) {
+            throw new RetryWorktreeConflict('Conflicting worker-release worktree evidence')
+          }
+          if (creating) {
+            if ([...releaseTree.paths.keys()].some(isParent)) {
+              throw new RetryWorktreeConflict('worker-release worktree points at the parent workspace')
+            }
+          } else if (releaseTree.ids.size || releaseTree.paths.size) {
+            checkWorkerWorktree(releaseTree,{cwd:expected,worktree:selector},'Worker-release',false)
+          }
+          if (expectedId && releaseTree.ids.size && !releaseTree.ids.has(expectedId)) {
+            throw new RetryWorktreeConflict('worker-release worktree ID mismatch')
+          }
+          if (lockedPaths.size && releaseTree.paths.size && [...releaseTree.paths.keys()].some(p => !lockedPaths.has(p))) {
+            throw new RetryWorktreeConflict('worker-release worktree path mismatch')
+          }
+        } catch (releaseError) {
+          const Cls = releaseError instanceof RetryWorktreeConflict || (releaseTree && /worktree/i.test(String(releaseError)))
+            ? RetryWorktreeConflict : UncertainStart
+          throw Object.assign(
+            new Cls('Failed to release residual startFailed terminal for ' + dispatchId + ': ' + String(releaseError),{cause:releaseError}),
+            {dispatchId,taskId,tree,paths:[...new Set([...lockedPaths,...(error.paths ?? []),...(releaseTree ? releaseTree.paths.keys() : [])])]}
+          )
+        }
+        let showTree: ReturnType<typeof workerWorktree> | undefined
+        try {
+          const show = showWorker(call,{dispatchId:dispatchId!,cwd,orcaTaskId:taskId})
+          const showId = workerIdentity(show)
+          if (showId.dispatchId !== dispatchId || showId.taskId !== taskId) {
+            throw new Error('worker-show did not confirm dispatchId and taskId')
+          }
+          if (!retryConfirmed(show)) {
+            throw new Error('worker-show did not confirm exited retryable state after worker-release')
+          }
+          if (!confirmedDispatchInputFailedShow(show)) {
+            throw new Error('worker-show did not confirm failed dispatch_input state with no residual resources')
+          }
+          showTree = workerWorktree(show)
+          if (showTree.invalid || showTree.paths.size > 1 || showTree.ids.size > 1) {
+            throw new Error('Conflicting worker-show worktree evidence after worker-release')
+          }
+          if (creating) {
+            if ([...showTree.paths.keys()].some(isParent) || !showTree.paths.size) {
+              throw new Error('worker-show did not confirm isolated new worktree after worker-release')
+            }
+          } else checkWorkerWorktree(showTree,{cwd:expected,worktree:selector},'Worker-show',true)
+          if (expectedId && !showTree.ids.has(expectedId)) {
+            throw new Error('worker-show worktree ID mismatch after worker-release')
+          }
+          if (lockedPaths.size && (!showTree.paths.size || [...showTree.paths.keys()].some(p => !lockedPaths.has(p)))) {
+            throw new Error('worker-show worktree path mismatch after worker-release')
+          }
+        } catch (showError) {
+          const Cls = showTree && /worktree/i.test(String(showError)) ? RetryWorktreeConflict : UncertainStart
+          throw Object.assign(
+            new Cls('Post-release worker-show verification failed for ' + dispatchId + ': ' + String(showError),{cause:showError}),
+            {dispatchId,taskId,tree,paths:[...new Set([...lockedPaths,...(error.paths ?? []),...(showTree ? showTree.paths.keys() : [])])]}
+          )
         }
       }
-      if (call === orca) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,250)
-      beforeRetry(dispatchId,taskId)
-    } catch { throw error }
-    try {
-      const started = startOnce(call,retry,cwd)
-      const path = started.path && workspaceKey(started.path)
-      if (started.dispatchId === dispatchId ||
-          (expectedId ? started.worktreeId !== expectedId : !path) ||
-          (path && creating && isParent(path)) ||
-          (path && (tree.paths.size ? !tree.paths.has(path) : !creating && !matchesExpected(path)))) {
-        throw Object.assign(new RetryWorktreeConflict('Startup retry did not confirm a new dispatch in the original worktree'),started,
-          {paths:[...tree.paths.keys(),...(started.path ? [started.path] : [])]})
+
+      if (dispatchId && taskId) {
+        seenDispatches.add(dispatchId)
+        lockedTaskId ??= taskId
+        // A native failure already owns a Task and possibly a new worktree.
+        // Reuse both instead of issuing another --spec or --worktree new-child.
+        currentArgs = ['worker-start','--task',taskId,'--retry-of',dispatchId]
+        for (const flag of ['--agent','--model','--effort']) {
+          const value = option(flag)
+          if (value) currentArgs.push(flag,value)
+        }
+      } else {
+        currentArgs = args
       }
-      return started
-    } catch (second) {
-      // No further fallback after the one pre-input retry.
-      if (second instanceof UncertainStart) throw second
-      throw new UncertainStart('Startup retry failed: ' + String(second),{cause:second})
+      try {
+        if (call === orca) {
+          const delay = startRetryDelayMs(retryCount)
+          if (delay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,delay)
+        }
+        beforeRetry(dispatchId,taskId)
+      } catch { throw error }
+      continue
     }
+
+    if (retryCount === 0) return started
+    const path = started.path && workspaceKey(started.path)
+    const validFolder = !creating && !expectedId && !expectedRoot && !path && Boolean(started.worktreeId && FOLDER_WORKSPACE.test(started.worktreeId))
+    if (seenDispatches.has(started.dispatchId) ||
+        (lockedTaskId && started.taskId !== lockedTaskId) ||
+        (expectedId ? started.worktreeId !== expectedId : !path && !validFolder) ||
+        (path && creating && isParent(path)) ||
+        (path && (lockedPaths.size ? !lockedPaths.has(path) : !creating && !matchesExpected(path)))) {
+      throw Object.assign(new RetryWorktreeConflict('Startup retry did not confirm a new dispatch in the original worktree'),started,
+        {paths:[...new Set([...lockedPaths,...(started.path ? [started.path] : [])])]})
+    }
+    return started
   }
 }

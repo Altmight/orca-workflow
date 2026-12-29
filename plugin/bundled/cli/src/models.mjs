@@ -55,9 +55,11 @@ export function probeModels(agent         , workspace         , runCli          
     rows = fetch(agent)
   }
   const agents = {}
-  const ids = agent === 'claude' || (!agent && rows.some(row => row?.agent === 'claude')) ? helperAgents : collaborators
+  const ids                            = agent
+    ? [agent                  ]
+    : rows.some(row => row?.agent === 'claude') ? helperAgents : collaborators
   for (const id of ids) {
-    let row = !agent || id === agent ? rows.find(item => item?.agent === id) : undefined
+    let row = rows.find(item => item?.agent === id)
     if (process.env.ORCA_WF_NO_RETRY !== '1' && transient(row?.error, 'model-row') && Date.now() < deadline) {
       // The repair is itself the retry. Keep the original deadline and scope.
       try { row = fetch(id, workspace, true).find(item => item?.agent === id) ?? row }
@@ -66,6 +68,15 @@ export function probeModels(agent         , workspace         , runCli          
     agents[id] = modelCatalog(id, row)
   }
   return { agents, fetchedAt: new Date().toISOString() }
+}
+
+export function catalogDiagnostic(agent                , catalog                    )                     {
+  if (!catalog) return 'host returned an empty model catalog for ' + agent
+  if (catalog.error) {
+    return (transient(catalog.error, 'model-row')
+      ? 'transient host model catalog failure for ' : 'host model catalog error for ') + agent + ': ' + catalog.error
+  }
+  if (!catalog.models.length) return 'host returned an empty model catalog for ' + agent
 }
 
 function modelOptions(model                    , options                             ) {
@@ -80,12 +91,12 @@ function modelOptions(model                    , options                        
 export function helperCatalog(agent                , requested                    , fallback         ,
   host         , cwd        ) {
   const catalog = probeModels(agent,cwd,host).agents[agent]
-  if (catalog.error) throw new Error(catalog.error)
+  if (catalog.error) throw new Error(catalogDiagnostic(agent,catalog))
   const options = catalog.models
   const model = fallback ? (['gpt-6-luna','gpt-6.2-sol'].find(id => options.some(m => m.id === id)) ?? defaultModel(catalog))
     : agent === 'dsh' && requested === 'deepseek-flash' ? flashModel(options)?.id ?? requested
     : requested ?? defaultModel(catalog)
-  if (fallback && !model) throw new Error('Codex fallback unavailable: no models in catalog')
+  if (fallback && !model) throw new Error('Codex fallback unavailable: ' + (catalogDiagnostic(agent,catalog) ?? 'no models in catalog'))
   return modelOptions(model,options)
 }
 
@@ -105,12 +116,21 @@ export function launchModel(agent                , model                    , ef
   hostCall         , cwd        , catalog                    ) {
   if (model?.trim() || !effort?.trim()) return model?.trim() || undefined
   try {
-    const id = catalog ? defaultModel(catalog) : resolveDefaultModel(agent,hostCall,cwd)
+    const resolved = catalog ?? probeModels(agent,cwd,hostCall).agents[agent]
+    const id = resolved ? defaultModel(resolved) : undefined
     if (id) return id
-    throw new Error('empty model catalog')
+    throw new Error(catalogDiagnostic(agent,resolved) ?? 'empty model catalog')
   } catch (error) {
+    const detail = catalog?.error
+      ? catalogDiagnostic(agent,catalog)
+      : error instanceof Error && /^(?:transient host|host (?:returned|model))/.test(error.message)
+        ? error.message
+        : transient(error,'model-row')
+          ? 'transient host model catalog failure for ' + agent + ': ' + String(error)
+          : String(error)
     throw new ModelLookupError('Cannot use --effort "' + effort + '" for agent "' + agent +
-      '" without --model: could not resolve a default model from Orca (' + String(error) + ')')
+      '" without --model: could not resolve a default model from Orca (' + detail +
+      '). Run orca-wf models --agent ' + agent + ' --json.')
   }
 }
 
@@ -130,17 +150,21 @@ export function effortAdvice(effort        , supported          ) {
 export function dispatchModel(agent                , selected                    , effort                    ,
   hostCall         , cwd        , explicitModel         ) {
   let catalog
+  let lookupFailed = false
   if (effort || selected?.trim()) {
     try { catalog = probeModels(agent,cwd,hostCall).agents[agent] }
     catch (error) {
       // Named models can still be launched on hosts without catalog support.
+      lookupFailed = true
       catalog = {agent,models:[],error:String(error)}
     }
   }
   const model = launchModel(agent,selected,effort,hostCall,cwd,catalog)
   const choices = catalog && !catalog.error ? catalog.models : []
   if (effort && !explicitModel && choices.length && !choices.some(entry => entry.id === model)) {
-    throw new ModelLookupError('Saved model ' + model + ' is missing from the Orca catalog. Check orca-wf models or pass --model.')
+    throw new ModelLookupError('Saved model ' + model + ' is missing from the Orca catalog. Check orca-wf models --agent ' + agent + ' --json or pass --model.')
   }
-  return modelOptions(model,choices)
+  const catalogWarning = catalog && !choices.length && (!lookupFailed || transient(catalog.error, 'model-row'))
+    ? catalogDiagnostic(agent, catalog) : undefined
+  return {...modelOptions(model,choices), catalogWarning}
 }

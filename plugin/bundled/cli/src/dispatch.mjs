@@ -179,12 +179,15 @@ export function dispatch(input                          , config               ,
   }
   let model                     = selected
   let supported
+  let catalogWarning
   const description = (level        ) => 'collaborationSource=' + collaborationSource + ' agent=' + agent +
-    ' model=' + (model || 'default') + ' effort=' + (level || 'default') + ' effortSource=' + (effortSource ?? 'default')
+    ' model=' + (model || 'default') + ' effort=' + (level || 'default') + ' effortSource=' + (effortSource ?? 'default') +
+    (catalogWarning ? ' catalogWarning="' + catalogWarning + '"' : '')
   try {
     const choice = dispatchModel(agent,selected,effort,hostCall,cwd,!!o.model)
     model = choice.model
     supported = choice.supported
+    catalogWarning = choice.catalogWarning
     if (!effort && choice.safeEffort) {
       effort = choice.safeEffort
       effortSource = 'model-default'
@@ -308,7 +311,8 @@ export function dispatch(input                          , config               ,
         if (o.effort || attempt >= 2) {
           const detail = error.cause instanceof Error && 'code' in error.cause && error.cause.code === 'invalid_argument'
             ? 'invalid_argument: ' + error.message : error.message
-          throw new Error(detail + effortAdvice(record.effort,supported))
+          throw new Error(detail + effortAdvice(record.effort,supported) +
+            (catalogWarning ? ' (' + catalogWarning + ')' : ''))
         }
         downgrade(error.message,attempt === 1)
       }

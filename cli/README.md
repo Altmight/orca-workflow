@@ -92,10 +92,16 @@ reports both `terminalState: released` and `released: false`, the CLI blocks
 retry and keeps the workspace locked until the conflict is resolved.
 
 If Orca reports a definite pre-input `startFailed` at `dispatch_input` during
-launch, the CLI retries once under the same reservation and logs `startRetry`.
-Conflicting liveness, transport errors or uncertain cleanup block that retry.
-A repeated startup failure freezes ownership for inspection. Cancellation
-always blocks resume, even when Orca also reports a failed startup stage.
+launch, the CLI retries up to twice under the same reservation with bounded
+backoff and logs `startRetry`. When Orca leaves only a matching failed terminal
+in `residualResources`, the CLI verifies the worktree or `folder:<id>` workspace
+binding first, runs `worker-release` and `worker-show` to confirm exited
+`failed`/`dispatch_input` state with no remaining residuals, and only then
+retries via `worker-start --task <native-task> --retry-of <dispatch>`.
+Conflicting liveness, transport errors, non-terminal or mismatched residuals,
+uncertain cleanup, release failures or exhausted retries freeze ownership for
+inspection. Cancellation always blocks resume, even when Orca also reports a
+failed startup stage.
 
 Before a native retry, the CLI checks the original worker's workspace against
 the recorded worktree. A known worktree ID must match. For a path-based
@@ -172,8 +178,11 @@ Team dev inherits research delegation unless a recipe or `--delegation` override
 The sidebar uses the standalone `plugin/bundled/cli/bin/orca-wf.mjs` to
 probe Orca automatically for all five role cards. To inspect the catalog,
 run `orca-wf models --json`. Add `--agent antigravity|codex|dsh` or `--workspace path`
-to narrow the probe. Only an explicitly unsupported scope flag allows global
-fallback. Transient row failures get one targeted retry, preserving healthy rows.
+to narrow the probe; `--agent` returns only the queried agent instead of empty
+placeholders for unqueried agents. Only an explicitly unsupported scope flag
+allows global fallback. Transient row failures get one targeted retry,
+preserving healthy rows, and empty or transient catalog diagnostics are surfaced
+clearly when model or effort resolution fails.
 Dispatch resolves model and effort independently from `--model` and `--effort`,
 then the selected dev recipe, `roleModels[role]` in the effective profile, then legacy Settings (including
 DuoDev). Sub-research uses the research selection. DSH preflight reads the provider
@@ -444,11 +453,19 @@ cursor and whether more pages remain. The final page must contain a valid messag
 which may be empty. Failed or malformed pages prevent acceptance of an
 earlier pass. Each assistant message supersedes the previous verdict, even
 when the new message contains only tool calls or results. Tool output cannot
-supply a verdict. When tool blocks accompany assistant prose in the same
-reply, the CLI checks flat text and text blocks for conflicts. A clipping warning
-in text or structured metadata invalidates even a complete-looking verdict.
-Missing or invalid text blocks stop the command, including malformed text
-after a valid fence. To recover, use `--report-file path` with
+supply a verdict. Non-text assistant blocks (`tool-call`, `tool-result`,
+`image-ref`, `image`, `file`, `reasoning`, `thinking`) are skipped when
+extracting assistant prose while malformed blocks still fail closed. When
+non-text blocks accompany assistant prose in the same reply, the CLI checks
+flat text and text blocks for conflicts. Clipping on the final assistant turn
+(message/block `clipped`/`truncated` flags, message-level clipping warnings, or
+`… (truncated)` / `... (truncated)` text) or hard page clipping invalidates the
+verdict. Page-level `Oversized transcript text was clipped.` or
+`Oversized tool input was clipped.` warnings from earlier turns do not reject a
+complete, unclipped, validly fenced final `ORCA_WF_REVIEW_JSON` verdict, and are
+included in the error diagnostic if the final turn is missing, unclosed or
+malformed. Missing or invalid text blocks stop the command, including malformed
+text after a valid fence. To recover, use `--report-file path` with
 a trusted UTF-8 copy of the reviewer's fenced reply outside the reviewed
 workspace. This replaces only the transcript read. Settlement, identity
 and baseline checks still apply.

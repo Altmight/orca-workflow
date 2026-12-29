@@ -103,19 +103,31 @@ function reviewPage(page      ) {
   }
   return {rows,limited,next:bookmarks.values().next().value}
 }
-function indicatesClipping(source       ) {
-  if (source?.clipped || source?.truncated) return true
-  if (!source?.warnings && !source?.warning) return false
+const PAGE_ITEM_CLIPPING_WARNING = /^Oversized (?:transcript text|tool input) was clipped\.?$/i
+const NON_TEXT_BLOCKS = new Set(['tool-call','tool-result','image-ref','image','file','reasoning','thinking'])
+
+function scanPageClipping(source       ) {
+  if (source?.clipped || source?.truncated) return {hard:true, item:false}
+  if (!source?.warnings && !source?.warning) return {hard:false, item:false}
   // Scan warning metadata only. A valid review can itself discuss clipping.
-  let clipped = false
+  let hard = false, item = false
   const complete = scanOrcaValues([source.warning,source.warnings],(value,key) => {
-    if ((typeof value === 'string' && /clipp(?:ed|ing)|truncat(?:ed|ion)/i.test(value)) ||
-        (value === true && /clipped|truncated/i.test(key))) clipped = true
+    if (typeof value === 'string') {
+      if (PAGE_ITEM_CLIPPING_WARNING.test(value.trim())) item = true
+      else if (/clipp(?:ed|ing)|truncat(?:ed|ion)/i.test(value)) hard = true
+    } else if (value === true && /clipped|truncated/i.test(key)) {
+      hard = true
+    }
   })
-  return clipped || !complete
+  return {hard:hard || !complete, item}
 }
 
-// Blocks and flat text can coexist. A tool-only block list has no opinion
+function indicatesClipping(source       ) {
+  const result = scanPageClipping(source)
+  return result.hard || result.item
+}
+
+// Blocks and flat text can coexist. Non-text blocks have no opinion
 // about the assistant's prose, and two text views must agree.
 function assistantText(message      )         {
   const views = new Set        ()
@@ -130,8 +142,11 @@ function assistantText(message      )         {
     if (field === 'text' || !Array.isArray(value)) throw new Error(invalidPage)
     const parts           = []
     for (const block of value) {
-      if (block?.type === 'tool-call' || block?.type === 'tool-result') continue
-      if (block?.type !== 'text' || typeof block.text !== 'string') throw new Error(invalidPage)
+      if (!block || typeof block !== 'object' || Array.isArray(block) || typeof block.type !== 'string') {
+        throw new Error(invalidPage)
+      }
+      if (NON_TEXT_BLOCKS.has(block.type)) continue
+      if (block.type !== 'text' || typeof block.text !== 'string') throw new Error(invalidPage)
       parts.push(block.text)
     }
     if (parts.length) add(parts.join('\n'))
@@ -152,7 +167,15 @@ export function lastHelperReply(pages        ) {
 
 export function extractReviewVerdict(pages        ) {
   let text = ''
-  const clipped = pages.some(page => pageSources(page).some(indicatesClipping))
+  let finalClipped = false
+  let pageHardClipped = false, pageItemClipped = false
+  for (const page of pages) {
+    for (const source of pageSources(page)) {
+      const clipping = scanPageClipping(source)
+      if (clipping.hard) pageHardClipped = true
+      if (clipping.item) pageItemClipped = true
+    }
+  }
   const clippingError = 'Orca transcript clipping interrupted ORCA_WF_REVIEW_JSON. Retry with --report-file <path> containing the complete fenced reply.'
   for (const [index,page] of pages.entries()) {
     const {rows,limited} = reviewPage(page)
@@ -165,17 +188,29 @@ export function extractReviewVerdict(pages        ) {
       if (indicatesClipping(message) || [message.blocks,message.content].some(
         blocks => Array.isArray(blocks) && blocks.some(indicatesClipping))) {
         text = '… (truncated)'
+        finalClipped = true
         continue
       }
       // Every assistant message supersedes the prior turn, even across pages
-      // and even when it contains only tool events and no review text.
+      // and even when it contains only non-text blocks and no review text.
+      finalClipped = false
       text = assistantText(message)
     }
   }
-  if (clipped || /(?:…|\.\.\.)\s*\(truncated\)/i.test(text)) throw new Error(clippingError)
-  if (!opening.test(text)) throw new Error(missing + ' in final assistant turn (superseded or retracted). Use --report-file <path>.')
+  if (finalClipped || pageHardClipped || /(?:…|\.\.\.)\s*\(truncated\)/i.test(text)) throw new Error(clippingError)
+  if (!opening.test(text)) {
+    throw new Error(missing + ' in final assistant turn (superseded or retracted). ' +
+      (pageItemClipped ? clippingError : 'Use --report-file <path>.'))
+  }
   if (!text.trimEnd().endsWith('```')) throw new Error('Malformed or superseded review verdict. ' + clippingError)
-  const parsed = parseReviewVerdict(text)
+  let parsed
+  try { parsed = parseReviewVerdict(text) }
+  catch (error) {
+    if (pageItemClipped) {
+      throw new Error((error instanceof Error ? error.message : String(error)) + '. ' + clippingError, {cause:error})
+    }
+    throw error
+  }
   if (!parsed) throw new Error('Malformed ORCA_WF_REVIEW_JSON fence. ' + clippingError)
   return parsed
 }

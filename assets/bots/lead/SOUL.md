@@ -44,7 +44,8 @@ launchers when script execution is restricted.
    and the worktree first. After confirmed exit with failure or no outcome,
    use `orca-wf resume <task-id>` for active dev, research, sub-research or
    review, including `startFailed` at `dispatch_input`. The CLI retries a
-   definite pre-input startup failure once. Stop and redispatch a stale review.
+   definite pre-input startup failure up to twice (releasing and `worker-show`-verifying
+   residual-terminal-only `startFailed` dispatches first). Stop and redispatch a stale review.
    Verify ownership and limit recovery to two attempts, then escalate. Never restart
    a user-cancelled worker. On cancellation use `orca-wf stop`. If liveness is unverifiable, freeze the
    workspace, retain ownership and reconcile before any takeover. Use

@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { orca, orcaCli, retryRead } from '../src/orca-adapter.ts'
+import { checkWorkerWorktree, orca, orcaCli, retryRead, RetryWorktreeConflict, startWorker, workerWorktree } from '../src/orca-adapter.ts'
 import { probeModels } from '../src/models.ts'
 import { repairModelRows } from '../../plugin/src/models.ts'
+import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { transient } from '../../plugin/src/transient.ts'
 
 test('real adapter retries stderr-only transport loss, never transcript text or a mutation', t => {
@@ -280,4 +282,327 @@ test('model probes retain workspace on lookup or transport failure and repair on
   assert.equal(agents.antigravity.models[0].id,'recovered')
   assert.equal(agents.codex.models[0].id,'good')
   assert.equal(agents.dsh.error,'permission denied')
+})
+
+test('probeModels --agent omits unqueried agents instead of emitting empty placeholders', () => {
+  const codexOnly = probeModels('codex', 'project', () => ({ agent: 'codex', models: [{ id: 'gpt-6.3-astra', isDefault: true }] }))
+  assert.deepEqual(Object.keys(codexOnly.agents), ['codex'])
+  assert.equal(codexOnly.agents.codex.models[0].id, 'gpt-6.3-astra')
+  assert.equal(codexOnly.agents.antigravity, undefined)
+  assert.equal(codexOnly.agents.dsh, undefined)
+  const claudeOnly = probeModels('claude', 'project', () => ({ agent: 'claude', models: [{ id: 'claude-sonnet' }] }))
+  assert.deepEqual(Object.keys(claudeOnly.agents), ['claude'])
+  const emptyQueried = probeModels('antigravity', 'project', () => ({ agent: 'antigravity', models: [] }))
+  assert.deepEqual(Object.keys(emptyQueried.agents), ['antigravity'])
+  assert.deepEqual(emptyQueried.agents.antigravity, { agent: 'antigravity', models: [] })
+})
+
+const residualStartFailed = (dispatchId: string, taskId: string, terminal: string, workspace: string) => ({
+  ok: false,
+  result: {
+    dispatchId,
+    taskId,
+    state: 'failed',
+    terminal,
+    workspace,
+    failedStage: 'dispatch_input',
+    lastError: "The dispatch preamble was not delivered (startFailed): Antigravity couldn't start.",
+    residualResources: ['terminal ' + terminal]
+  }
+})
+
+const postReleaseShow = (dispatchId: string, taskId: string, terminal: string, extra: Record<string, any>) => ({
+  ok: true,
+  result: {
+    dispatchId,
+    taskId,
+    state: 'failed',
+    stage: 'dispatch_input',
+    liveness: 'exited',
+    terminal,
+    terminalState: 'released',
+    lastError: "The dispatch preamble was not delivered (startFailed): Antigravity couldn't start.",
+    ...extra
+  }
+})
+
+test('bare folder:<id> cannot spoof a Git repo worktree in checkWorkerWorktree or startWorker retry, while non-Git folders remain allowed', t => {
+  const root = mkdtempSync(join(tmpdir(), 'wf-folder-guard-'))
+  const previous = process.env
+  process.env = { ...previous, GIT_CEILING_DIRECTORIES: root }
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete process.env[key]
+  t.after(() => {
+    process.env = previous
+    rmSync(root, { recursive: true, force: true, maxRetries: 6 })
+  })
+  const nonGitDir = workspaceKey(join(root, 'plain-folder'))
+  const gitDir = workspaceKey(join(root, 'git-repo'))
+  mkdirSync(nonGitDir, { recursive: true })
+  mkdirSync(gitDir, { recursive: true })
+  execFileSync('git', ['init', '--quiet', gitDir])
+
+  const folderId = 'folder:11111111-2222-3333-4444-555555555555'
+  const folderTree = workerWorktree({ result: { workspace: folderId } })
+
+  // Non-Git folder allows bare folder:<id>
+  assert.doesNotThrow(() => checkWorkerWorktree(folderTree, { cwd: nonGitDir, worktree: 'current' }, 'Worker', true))
+
+  // Git repo rejects bare folder:<id> unless explicit id:folder:... selector was given
+  assert.throws(() => checkWorkerWorktree(folderTree, { cwd: gitDir, worktree: 'current' }, 'Worker', false), /worktree mismatch/i)
+  assert.throws(() => checkWorkerWorktree(folderTree, { cwd: gitDir, worktree: 'current' }, 'Worker', true), /worktree mismatch/i)
+  assert.throws(() => checkWorkerWorktree(folderTree, { cwd: gitDir, worktree: 'path:' + gitDir }, 'Worker', true), /worktree mismatch/i)
+  assert.doesNotThrow(() => checkWorkerWorktree(folderTree, { cwd: gitDir, worktree: 'id:' + folderId }, 'Worker', true))
+
+  // startWorker retry: clean startFailed followed by bare folder:<id> is rejected for Git repo, allowed for non-Git folder
+  const cleanStartFailed = { ok: false, failedStage: 'dispatch_input', state: 'failed', started: false, error: 'startFailed' }
+  const runCleanRetry = (cwd: string) => {
+    let attempts = 0
+    return startWorker(
+      () => {
+        attempts++
+        if (attempts === 1) return cleanStartFailed
+        return { ok: true, result: { dispatchId: 'ctx_2', taskId: 'task_2', workspace: folderId } }
+      },
+      ['worker-start', '--worktree', 'current'],
+      cwd,
+      () => {}
+    )
+  }
+  assert.throws(() => runCleanRetry(gitDir), err => err instanceof RetryWorktreeConflict)
+  const nonGitStarted = runCleanRetry(nonGitDir)
+  assert.equal(nonGitStarted.dispatchId, 'ctx_2')
+  assert.equal(nonGitStarted.worktreeId, folderId)
+
+  // Residual startFailed returning bare folder:<id> in a Git repo fails closed before worker-release
+  const calls: string[][] = []
+  assert.throws(() => startWorker(
+    args => {
+      calls.push(args)
+      return residualStartFailed('ctx_git1', 'task_git1', 'structworker_1', folderId)
+    },
+    ['worker-start', '--worktree', 'current'],
+    gitDir,
+    () => {}
+  ), err => err instanceof RetryWorktreeConflict)
+  assert.deepEqual(calls.map(c => c[0]), ['worker-start'])
+})
+
+test('worker-release worktree conflicts throw RetryWorktreeConflict with conflicting paths and prevent retry', t => {
+  const root = mkdtempSync(join(tmpdir(), 'wf-release-tree-'))
+  const previous = process.env
+  process.env = { ...previous, GIT_CEILING_DIRECTORIES: root }
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete process.env[key]
+  t.after(() => {
+    process.env = previous
+    rmSync(root, { recursive: true, force: true, maxRetries: 6 })
+  })
+  const repoDir = workspaceKey(join(root, 'repo'))
+  const otherDir = workspaceKey(join(root, 'other'))
+  const childDir = workspaceKey(join(root, 'child'))
+  const nonGitDir = workspaceKey(join(root, 'plain'))
+  for (const d of [repoDir, otherDir, childDir, nonGitDir]) mkdirSync(d, { recursive: true })
+  execFileSync('git', ['init', '--quiet', repoDir])
+
+  // 1. Conflicting path on worker-release throws RetryWorktreeConflict and preserves both locked & release paths
+  {
+    const calls: string[][] = []
+    let retried = false
+    assert.throws(() => startWorker(
+      args => {
+        calls.push(args)
+        if (args[0] === 'worker-start') return residualStartFailed('ctx_r1', 'task_r1', 'structworker_1', 'repo_1::' + repoDir)
+        if (args[0] === 'worker-release') {
+          return { ok: true, result: { dispatchId: 'ctx_r1', state: 'released', worktree: { path: otherDir, id: 'repo_2::' + otherDir } } }
+        }
+        throw new Error('unexpected call ' + args[0])
+      },
+      ['worker-start', '--worktree', 'current'],
+      repoDir,
+      () => { retried = true }
+    ), err => {
+      assert.ok(err instanceof RetryWorktreeConflict)
+      assert.ok(err.paths?.includes(repoDir))
+      assert.ok(err.paths?.includes(otherDir))
+      return true
+    })
+    assert.deepEqual(calls.map(c => c[0]), ['worker-start', 'worker-release'])
+    assert.equal(retried, false)
+  }
+
+  // 2. Conflicting worktreeId on worker-release (non-Git folder) throws RetryWorktreeConflict
+  {
+    const calls: string[][] = []
+    let retried = false
+    assert.throws(() => startWorker(
+      args => {
+        calls.push(args)
+        if (args[0] === 'worker-start') return residualStartFailed('ctx_f1', 'task_f1', 'structworker_1', 'folder:1111-2222')
+        if (args[0] === 'worker-release') {
+          return { ok: true, result: { dispatchId: 'ctx_f1', state: 'released', workspace: 'folder:9999-8888' } }
+        }
+        throw new Error('unexpected call ' + args[0])
+      },
+      ['worker-start', '--worktree', 'current'],
+      nonGitDir,
+      () => { retried = true }
+    ), err => err instanceof RetryWorktreeConflict)
+    assert.deepEqual(calls.map(c => c[0]), ['worker-start', 'worker-release'])
+    assert.equal(retried, false)
+  }
+
+  // 3. creating (new-child): worker-release pointing back at parent workspace throws RetryWorktreeConflict with both paths
+  {
+    const calls: string[][] = []
+    let retried = false
+    assert.throws(() => startWorker(
+      args => {
+        calls.push(args)
+        if (args[0] === 'worker-start') {
+          return {
+            ...residualStartFailed('ctx_c1', 'task_c1', 'structworker_1', 'repo_1::' + childDir),
+            result: {
+              ...residualStartFailed('ctx_c1', 'task_c1', 'structworker_1', 'repo_1::' + childDir).result,
+              worktree: { path: childDir, id: 'repo_1::' + childDir }
+            }
+          }
+        }
+        if (args[0] === 'worker-release') {
+          return { ok: true, result: { dispatchId: 'ctx_c1', state: 'released', worktree: { path: repoDir } } }
+        }
+        throw new Error('unexpected call ' + args[0])
+      },
+      ['worker-start', '--worktree', 'new-child'],
+      repoDir,
+      () => { retried = true }
+    ), err => {
+      assert.ok(err instanceof RetryWorktreeConflict)
+      assert.ok(err.paths?.includes(childDir))
+      assert.ok(err.paths?.includes(repoDir))
+      return true
+    })
+    assert.deepEqual(calls.map(c => c[0]), ['worker-start', 'worker-release'])
+    assert.equal(retried, false)
+  }
+
+  // 4. Malformed worktree evidence on worker-release throws RetryWorktreeConflict
+  {
+    const calls: string[][] = []
+    assert.throws(() => startWorker(
+      args => {
+        calls.push(args)
+        if (args[0] === 'worker-start') return residualStartFailed('ctx_m1', 'task_m1', 'structworker_1', 'repo_1::' + repoDir)
+        if (args[0] === 'worker-release') {
+          return { ok: true, result: { dispatchId: 'ctx_m1', state: 'released', worktree: { path: 'relative/invalid' } } }
+        }
+        throw new Error('unexpected call ' + args[0])
+      },
+      ['worker-start', '--worktree', 'current'],
+      repoDir,
+      () => {}
+    ), err => err instanceof RetryWorktreeConflict)
+    assert.deepEqual(calls.map(c => c[0]), ['worker-start', 'worker-release'])
+  }
+
+  // 5. Real Orca worker-release omitting workspace fields succeeds cleanly and proceeds to retry
+  {
+    let starts = 0
+    const started = startWorker(
+      args => {
+        if (args[0] === 'worker-start') {
+          starts++
+          if (starts === 1) return residualStartFailed('ctx_ok1', 'task_ok1', 'structworker_1', 'repo_1::' + repoDir)
+          return { ok: true, result: { dispatchId: 'ctx_ok2', taskId: 'task_ok1', workspace: 'repo_1::' + repoDir } }
+        }
+        if (args[0] === 'worker-release') return { ok: true, result: { dispatchId: 'ctx_ok1', state: 'released' } }
+        if (args[0] === 'worker-show') return postReleaseShow('ctx_ok1', 'task_ok1', 'structworker_1', { workspace: 'repo_1::' + repoDir })
+        throw new Error('unexpected call ' + args[0])
+      },
+      ['worker-start', '--worktree', 'current'],
+      repoDir,
+      () => {}
+    )
+    assert.equal(started.dispatchId, 'ctx_ok2')
+  }
+})
+
+test('post-release worker-show worktree path conflict preserves showTree paths on RetryWorktreeConflict', t => {
+  const root = mkdtempSync(join(tmpdir(), 'wf-show-tree-'))
+  const previous = process.env
+  process.env = { ...previous, GIT_CEILING_DIRECTORIES: root }
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete process.env[key]
+  t.after(() => {
+    process.env = previous
+    rmSync(root, { recursive: true, force: true, maxRetries: 6 })
+  })
+  const repoDir = workspaceKey(join(root, 'repo'))
+  const conflictingDir = workspaceKey(join(root, 'conflicting'))
+  const childDir = workspaceKey(join(root, 'child'))
+  for (const d of [repoDir, conflictingDir, childDir]) mkdirSync(d, { recursive: true })
+  execFileSync('git', ['init', '--quiet', repoDir])
+
+  // 1. Existing worktree: worker-show returns a conflicting worktree path -> preserved in RetryWorktreeConflict.paths
+  {
+    const calls: string[][] = []
+    let retried = false
+    assert.throws(() => startWorker(
+      args => {
+        calls.push(args)
+        if (args[0] === 'worker-start') return residualStartFailed('ctx_s1', 'task_s1', 'structworker_1', 'repo_1::' + repoDir)
+        if (args[0] === 'worker-release') return { ok: true, result: { dispatchId: 'ctx_s1', state: 'released' } }
+        if (args[0] === 'worker-show') {
+          return postReleaseShow('ctx_s1', 'task_s1', 'structworker_1', {
+            worktree: { path: conflictingDir, id: 'repo_2::' + conflictingDir }
+          })
+        }
+        throw new Error('unexpected call ' + args[0])
+      },
+      ['worker-start', '--worktree', 'current'],
+      repoDir,
+      () => { retried = true }
+    ), err => {
+      assert.ok(err instanceof RetryWorktreeConflict)
+      assert.ok(err.paths?.includes(repoDir))
+      assert.ok(err.paths?.includes(conflictingDir))
+      return true
+    })
+    assert.deepEqual(calls.map(c => c[0]), ['worker-start', 'worker-release', 'worker-show'])
+    assert.equal(retried, false)
+  }
+
+  // 2. new-child worktree: worker-show returns parent repoDir -> preserved in RetryWorktreeConflict.paths
+  {
+    const calls: string[][] = []
+    let retried = false
+    assert.throws(() => startWorker(
+      args => {
+        calls.push(args)
+        if (args[0] === 'worker-start') {
+          return {
+            ...residualStartFailed('ctx_sc1', 'task_sc1', 'structworker_1', 'repo_1::' + childDir),
+            result: {
+              ...residualStartFailed('ctx_sc1', 'task_sc1', 'structworker_1', 'repo_1::' + childDir).result,
+              worktree: { path: childDir, id: 'repo_1::' + childDir }
+            }
+          }
+        }
+        if (args[0] === 'worker-release') return { ok: true, result: { dispatchId: 'ctx_sc1', state: 'released' } }
+        if (args[0] === 'worker-show') {
+          return postReleaseShow('ctx_sc1', 'task_sc1', 'structworker_1', {
+            worktree: { path: repoDir, id: 'repo_1::' + repoDir }
+          })
+        }
+        throw new Error('unexpected call ' + args[0])
+      },
+      ['worker-start', '--worktree', 'new-child'],
+      repoDir,
+      () => { retried = true }
+    ), err => {
+      assert.ok(err instanceof RetryWorktreeConflict)
+      assert.ok(err.paths?.includes(childDir))
+      assert.ok(err.paths?.includes(repoDir))
+      return true
+    })
+    assert.deepEqual(calls.map(c => c[0]), ['worker-start', 'worker-release', 'worker-show'])
+    assert.equal(retried, false)
+  }
 })
