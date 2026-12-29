@@ -1,4 +1,5 @@
 import type { Bot } from './policy'
+import type { CollaborationHierarchy } from './hierarchy'
 import type { CollaborationProfile, CollaboratorId, Mode, Role, ResolvedCollaboration } from './collaboration'
 
 export type FocusedWorkspaceInfo = {
@@ -64,6 +65,7 @@ export type PanelStateSnapshot = {
   global: CollaborationProfile
   workspaceOverride: CollaborationProfile | null
   effective: ResolvedCollaboration
+  hierarchy: CollaborationHierarchy
   runtime: { activeAgents: number; activeTasks: number; pendingReviews: number; frozenLocks: number; pendingGates: number }
   agents: LiveAgent[]
   totalAgents: number

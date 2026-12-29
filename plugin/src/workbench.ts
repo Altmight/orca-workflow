@@ -1,5 +1,6 @@
 import { collaborators, deriveMode, names, normalizeProfile, resolveRuntimeCollaboration, type Role } from './collaboration.ts'
 import { normalizeRuntimeConfig } from './config.ts'
+import { buildCollaborationHierarchy, taskBot, type HierarchyInput } from './hierarchy.ts'
 import { botName, resolveMode, type Bot, type RuntimeConfig } from './policy.ts'
 import type {
   ActionRequest, FocusedWorkspaceInfo, LiveAgent, WorkflowNotice,
@@ -284,11 +285,12 @@ function freezeNotices(frozen: unknown, localTasks: Map<string, Record<string, u
     const detail = reason || str(task?.summary) || str(task?.note) || str(task?.goal) || '冻结原因未记录'
     return { id: compact(id), reason: compact(detail, 120) }
   })
-  return { frozenItems, frozenLocks: frozenIds.size }
+  return { frozenItems, frozenLocks: frozenIds.size, frozenIds }
 }
 
 export function buildWorkbenchData(stateJson: unknown, input: unknown,
-  focus: FocusedWorkspaceInfo | null, workspaceList: WorkspaceList = []) {
+  focus: FocusedWorkspaceInfo | null, workspaceList: WorkspaceList = [],
+  options?: Pick<HierarchyInput, 'mode' | 'profile' | 'runningAgentCount' | 'agentModels'>) {
   const { config } = normalizeRuntimeConfig(input)
   const state = record(stateJson)
   const tasks = record(state.tasks)
@@ -315,7 +317,8 @@ export function buildWorkbenchData(stateJson: unknown, input: unknown,
   let activeTasks = 0, pendingGates = 0
   for (const [key, value] of Object.entries(tasks)) {
     const task = record(value)
-    if (!local(str(task.workspace)) && !local(str(task.cwd))) continue
+    const owner = focus?.bot && taskBot(task, tasks)
+    if (owner ? owner !== focus?.bot : !local(str(task.workspace)) && !local(str(task.cwd))) continue
     const id = str(task.id) || key
     localTasks.set(id, task)
     const status = str(task.status).toLowerCase()
@@ -336,8 +339,14 @@ export function buildWorkbenchData(stateJson: unknown, input: unknown,
       if (gates.length < 3) gates.push({ id: compact(id), reason: gateReason(task, id, tasks, audit) })
     }
   }
-  const { frozenItems, frozenLocks } = freezeNotices(state.frozen, localTasks, audit, local, config.workspacePaths)
+  const { frozenItems, frozenLocks, frozenIds } = freezeNotices(state.frozen, localTasks, audit, local, config.workspacePaths)
+  const workspace = focus?.key || focus?.path || focus?.workspaceId || ''
+  const bot = focus?.bot ?? botName(workspace)
+  const effective = options ?? resolveRuntimeCollaboration(config, {
+    workspace, workspaceId: focus?.workspaceId, bot, mode: resolveMode(config, workspace, bot)
+  })
   return {
+    hierarchy: buildCollaborationHierarchy({ ...effective, tasks: localTasks, frozenIds, profiles: config.profiles }),
     ...(latestHelper?.fallbackUsed === true ? { helperFallback: compact(
       [str(latestHelper.effectiveAgent) || str(latestHelper.agent), str(latestHelper.effectiveModel) || str(latestHelper.model) || '默认'].join(' · '), 42) } : {}),
     roleActivity, gates, frozenItems,

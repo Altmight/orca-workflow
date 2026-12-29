@@ -390,11 +390,12 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       warnings.push(memory ? 'Orca 存储读取失败，流程状态暂不可用。' :
         'state.json 无法读取或格式损坏，流程状态暂不可用。请修复后刷新。')
     }
-    const { runtimeCounts, ...data } = buildWorkbenchData(state, config, focusedWorkspace, workspaceList)
     let live
     try { live = await host.call('agents.list') } catch { /* Warn below. */ }
     if (!Array.isArray(live?.agents)) warnings.push('Orca 代理状态暂不可用。')
     const { activeAgents, agents, totalAgents } = summarizeAgents(live?.agents, focusedWorkspace)
+    const { runtimeCounts, ...data } = buildWorkbenchData(state, config, focusedWorkspace, workspaceList,
+      { ...effective, agentModels, runningAgentCount: activeAgents })
     return {
       focusedWorkspace, effective, ...data, syncOrca, agentModels, warnings, workflowAvailable, agents, totalAgents,
       global: config.collaboration?.global ?? profileFromMode(config.defaultWorkspaceMode),

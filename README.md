@@ -18,6 +18,35 @@
 
 只有 **Helper** 在启动前明确判定 DSH 不可用时，才按上表顺序从 Codex 模型目录选一个可用模型。回退不改保存的偏好。启动结果不明或会话已经运行时，不会再启动第二个代理接手。
 
+### TEAM 协作层级
+
+```mermaid
+flowchart TD
+    leader["L0 Leader (AGY)"]
+    leader --> research["L1 Research (RO)"]
+    leader --> dev["L1 Dev (RW)"]
+    leader --> review["L1 Review (RO · helper-readonly)"]
+    dev --> sub["L2 Sub-Research (RO · depth=1)"]
+    dev --> writer["L2 Lightweight Helper (RO / serialized subpath RW · depth=1)"]
+    review --> reader["L2 Lightweight Helper (RO · depth=1 · zero-context per-review reuse)"]
+    writer --- flash["DSH Flash"]
+    reader --- flash
+    flash -. 启动前确认不可用 .-> codex["Codex (gpt-6-luna → gpt-6.2-sol)"]
+```
+
+`RO` 表示只读，`RW` 表示在授权路径内写入。Dev 同时只能有一个可写 Helper。Review 每轮从空上下文开始，只在该轮内复用自己的只读 Helper。`d=1` 表示子任务不能继续委派。
+
+侧栏「分工与状态」在空闲时显示**协作层级蓝图**，按生效模式、委派策略和角色分配裁剪。有任务时，**实时执行树**按实际父子关系展示进度，例如 Dev → Review → Helper。展开下方的蓝图可核对配置，展开「底层代理进程」可查看 Orca 代理详情。
+
+安装 CLI 后，可在项目根目录运行以下命令。每个父节点最多展开六个子项，`+N 已完成` 汇总历史任务，`+N 更多` 表示还有未展开的任务。
+
+```sh
+orca-wf status --tree --workspace "$PWD"
+orca-wf status --tree --json --bot lead
+```
+
+加上 `--tree` 时，JSON 会在原有字段之外返回 `hierarchy` 和 `treeText`。按目录查询包含重叠路径，按 Bot 查询包含该 Bot 跨项目派发的任务。省略 `--tree` 时沿用原有摘要和筛选规则。
+
 ## 部署前准备
 
 | 组件 | 要求 |

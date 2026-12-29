@@ -367,6 +367,9 @@ test('plain status reports a writable scope violation without consuming it befor
   assert.match(status.text,/out-of-scope.*src\/unexpected/)
   assert.equal(status.ok,false)
   assert.deepEqual(status.outOfScopePaths,['src/unexpected'])
+  const tree = run('status','--tree','--workspace',cwd,'--json')
+  assert.match(tree.treeText,/子路径RW.*越界 1/)
+  assert.equal(tree.hierarchy.liveRoots[0].children[0].children[0].outOfScopeCount,1)
   assert.match(run('status','--active').text,/src\/unexpected/)
   assert.equal(run('sync','--workspace',cwd + '-unrelated').helpers,undefined)
   const sync = run('sync','--workspace',cwd)
@@ -375,6 +378,96 @@ test('plain status reports a writable scope violation without consuming it befor
   assert.match(sync.text,/out-of-scope.*src\/unexpected/)
   assert.equal(sync.helpers[0].helperTaskId,h.helperTaskId)
   assert.equal(state().audit.filter(a => a.action === 'helper-scope-violation').length,1)
+})
+
+test('status is unchanged unless --tree is requested and an idle tree follows its selected profile', t => {
+  const {run,cwd} = fixture(t)
+  const args = ['status','--workspace',cwd]
+  const legacy = {mode:'team',active:1,pendingReviews:0,reworkRemaining:2,frozen:0,
+    text:'team | active 1 | pending reviews 0 | rework left 2 | frozen locks 0 | dev',
+    scope:'workspace',source:'workspace',collaborationSource:'default'}
+  assert.deepEqual(run(...args),legacy)
+  assert.deepEqual(run(...args,'--json'),legacy)
+  const {hierarchy,treeText,...base} = run(...args,'--tree','--json')
+  assert.deepEqual(base,legacy)
+  assert.equal(hierarchy.activeTaskCount,1)
+  assert.equal(treeText,run(...args,'--tree').text)
+  assert.throws(() => run('mode','show','--tree'),/Unsupported option/)
+  const elsewhere = cwd + '-other'
+  run('mode','set','duo','--workspace',elsewhere)
+  const idle = run('status','--tree','--workspace',elsewhere)
+  assert.equal(idle.hierarchy.view,'blueprint')
+  assert.match(idle.text,/协作层级蓝图 · DUO/)
+  assert.match(idle.text,/├─ research .*DSH .*RO/)
+  assert.match(idle.text,/└─ dev .*DSH .*RW/)
+  assert.doesNotMatch(idle.text,/review|helper|d=1|实时执行树/)
+})
+
+for (const selector of ['--workspace','--bot']) test('tree detail metadata respects ' + selector + ' before limiting', t => {
+  const {run,cwd,state} = fixture(t,false,['--bot','lead'])
+  const other = cwd + '-other'
+  const location = selector === '--workspace' ? other : cwd
+  const scope = [selector,selector === '--workspace' ? join(cwd,'src') : 'lead']
+  const event = (task:string) => ({task,at:new Date().toISOString(),action:'freeze',reason:task + ' reason'})
+  transaction(s => {
+    s.tasks.foreign = {...s.tasks.dev,id:'foreign',workspace:location,cwd:location,collaborationBot:'scholar'}
+    s.locks = {[cwd]:'dev',[other]:'foreign'}
+    s.frozen = {[cwd]:['dev','foreign'],[other]:['foreign'],dev:[],foreign:[]}
+    s.audit = [event('dev'),event('foreign')]
+  })
+  const original = state()
+  for (const flags of [['--active'],['--full'],['--limit','1']]) {
+    const details = run('status','--tree','--json',...scope,...flags)
+    assert.deepEqual(details.audit,[original.audit[0]])
+    assert.deepEqual(details.locks,{[cwd]:'dev'})
+    assert.deepEqual(details.frozen,{[cwd]:['dev'],dev:[]})
+    assert.doesNotMatch(JSON.stringify(details),/foreign/)
+    const legacy = run('status','--json',...scope,...flags)
+    assert.deepEqual(legacy.audit,flags[0] === '--limit' ? original.audit.slice(-1) : original.audit)
+    assert.deepEqual(legacy.locks,original.locks)
+    assert.deepEqual(legacy.frozen,original.frozen)
+  }
+  assert.deepEqual(state(),original)
+})
+
+test('status tree keeps nested review helpers, scoped writers and bot ancestry separate', t => {
+  const {run,cwd,review,helper,mock,calls} = fixture(t,false,['--bot','lead'])
+  mock.state = 'running'
+  const w = helper('dev','--writable','src/a')
+  const writer = run('status','--tree','--bot','lead').hierarchy.liveRoots[0].children[0].children[0]
+  assert.equal(writer.taskId,w.helperTaskId)
+  assert.equal(writer.permissions,'子路径RW')
+  mock.state = 'succeeded'
+  run('settle',w.helperTaskId)
+  const r = review()
+  const h = helper(r.id,'--readonly')
+  mock.state = 'running'
+  transaction(s => {
+    s.tasks.other = {...s.tasks.dev,id:'other',collaborationBot:'scholar',children:[],latestReview:undefined}
+    s.tasks.remote = {...s.tasks[h.helperTaskId],id:'remote',parent:'other',dispatchId:'remote-dispatch'}
+  })
+  const start = calls.length
+  const tree = run('status','--tree','--bot','lead','--json')
+  assert.equal(calls.slice(start).some(args => args.includes('remote-dispatch')),false)
+  assert.equal(tree.scope,'bot:lead')
+  assert.equal(tree.hierarchy.view,'live')
+  assert.equal(tree.hierarchy.activeTaskCount,3)
+  assert.equal(tree.hierarchy.pendingReviewCount,1)
+  assert.equal(tree.hierarchy.runningAgentCount,3)
+  const root = tree.hierarchy.liveRoots[0]
+  assert.equal(root.role,'leader')
+  assert.equal(root.children.length,1)
+  assert.equal(root.children[0].collapsedCompletedCount,1)
+  const [reviewNode] = root.children[0].children
+  assert.equal(reviewNode.taskId,r.id)
+  assert.equal(reviewNode.children[0].taskId,h.helperTaskId)
+  assert.equal(reviewNode.children[0].permissions,'RO')
+  assert.match(tree.treeText,/实时执行树[\s\S]*dev[\s\S]*review[\s\S]*sub-helper .*RO · d=1[\s\S]*\+1 已完成[\s\S]*协作层级蓝图/)
+  assert.doesNotMatch(tree.treeText,/dev-review-|dev-helper-|remote|other/)
+  const pathTree = run('status','--tree','--workspace',join(cwd,'src'),'--json')
+  assert.equal(pathTree.hierarchy.activeTaskCount,5)
+  assert.equal(run('status','--bot','lead','--json').active,5)
+  assert.throws(() => run('status','--tree','--workspace',cwd,'--bot','lead'),/Choose one scope/)
 })
 
 test('rework rotates the reopened worker once and refuses a stale task ID', t => {

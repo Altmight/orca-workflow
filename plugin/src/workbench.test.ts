@@ -183,7 +183,10 @@ test('large histories and long details produce a bounded summary', () => {
   assert.equal(data.roleActivity.research, 1000)
   assert.equal(data.gates.length, 3)
   assert.match(data.gates[0].reason, /…$/)
-  assert.ok(JSON.stringify(data).length < 2048)
+  const { hierarchy, ...summary } = data
+  assert.ok(JSON.stringify(summary).length < 2048)
+  assert.equal(hierarchy.liveRoots[0].overflowChildrenCount, 994)
+  assert.ok(JSON.stringify(hierarchy).length < 4096)
   assert.equal(buildWorkbenchData({ tasks }, fromSettings(), null).runtimeCounts.activeTasks, 0)
 })
 

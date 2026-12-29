@@ -140,7 +140,7 @@ orca-wf status --workspace "$PWD" --json
 or `workspace`), mode `source` (override scope, `default` or `environment`)
 and `collaborationSource` (bot, workspace, `global` or `default`).
 The existing `mode show` field `collaboration.source` keeps its storage labels
-of `workspace` and `global`. On `status`, only `--workspace` filters tasks by
+of `workspace` and `global`. On `status` without `--tree`, only `--workspace` filters tasks by
 directory. `--bot` selects the mode and profile for the summary.
 
 Team defaults to AGY (Antigravity) as Leader / Planner, Codex for development
@@ -347,6 +347,30 @@ attempt count. It does not itself dispatch work. The next rework starts
 fresh. A limit of zero still allows no rework.
 
 ## Status and archive
+
+```sh
+orca-wf status --tree
+orca-wf status --tree --workspace "$PWD"
+orca-wf status --tree --json --bot scholar
+```
+
+The tree shows the effective role blueprint, including permissions, models and
+effort. When work needs attention, the live tree comes first. It follows actual
+parents, so a review and its read-only helper appear under the reviewed dev task.
+Each parent shows at most six children. `+N 已完成` counts past rounds and
+`+N 更多` counts additional live branches. `d=1` means no further delegation.
+Look for `已回退` on a fallback and `越界` on a scope violation.
+
+`--workspace` matches overlapping workspace or working-directory paths.
+With `--tree`, `--bot` selects that bot's tasks across projects, including
+helpers that inherit their parent's scope. With neither selector, the tree
+covers all tasks. Use only one selector per command.
+
+`orca-wf status --tree --json` adds `hierarchy` and `treeText` to the status
+fields. The hierarchy covers the selected scope even when `--active` or
+`--limit` narrows the task detail list. Its `runningAgentCount` counts distinct
+active dispatch IDs in local state. The sidebar gets its count from Orca's live
+agent list. Plain `status` and `status --json` keep their existing output.
 
 `status --active --limit 10 --json` filters to active, frozen, gated and
 pending review tasks. The limit applies separately to tasks and audit

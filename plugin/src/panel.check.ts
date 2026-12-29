@@ -14,11 +14,14 @@ function scenario(global: CollaborationProfile, override?: CollaborationProfile,
   const state = {
     tasks: {
       checkout: { ...task, id: 'checkout', pendingGateId: 'gate_checkout', gateId: 'native_checkout',
-        goal: '修复订单重试', reworkUsed: 2, maxRework: 2, latestReview: 'failed', children: ['failed'] },
+        goal: '修复订单重试', reworkUsed: 2, maxRework: 2, latestReview: 'review', children: ['failed', 'review'] },
       failed: { ...task, role: 'review', parent: 'checkout', status: 'completed', verdict: 'fail', summary: '重试时重复扣款' },
       docs: { ...task, status: 'FROZEN' },
-      review: { ...task, role: 'review' },
-      helper: { ...task, role: 'sub-helper', status: 'completed', fallbackUsed: true, effectiveAgent: 'codex', effectiveModel: 'gpt-6-luna' },
+      review: { ...task, role: 'review', parent: 'checkout' },
+      helper: { ...task, role: 'sub-helper', parent: 'review', goal: '检查重试', helperUses: 2, status: override ? 'active' : 'completed',
+        fallbackUsed: true, effectiveAgent: 'codex', effectiveModel: 'gpt-6-luna' },
+      writer: { ...task, role: 'sub-helper', parent: 'checkout', goal: '补充测试', writable: ['tests'],
+        agent: 'dsh', model: 'deepseek-flash', status: 'stopped', helperResult: { outOfScopePaths: ['other'] } },
       metrics: { ...task, role: 'research' },
       other: { ...task, workspace: 'different', pendingGateId: 'unrelated' }
     },

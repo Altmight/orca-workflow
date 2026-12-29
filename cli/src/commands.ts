@@ -2,6 +2,9 @@ import { join } from 'node:path'
 import { botName, isMode, resolveMode, type Bot } from '../../plugin/src/policy.ts'
 import { loadConfig, locked, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
 import { resolveRuntimeCollaboration, type RuntimeContext } from '../../plugin/src/collaboration.ts'
+import { taskBot } from '../../plugin/src/hierarchy.ts'
+import { scopedTreeMetadata, statusTree } from './status-tree.ts'
+import type { State } from './state.ts'
 import { recipeCatalog } from './recipes.ts'
 import { probeModels } from './models.ts'
 import { syncOrca } from './sync-orca.ts'
@@ -76,10 +79,11 @@ function stop(id: string, call: Adapter, reason: string) {
   }
 }
 
-export function reconcileActiveResearch(call: Adapter, workspaceFilter?: string) {
+export function reconcileActiveResearch(call: Adapter, workspaceFilter?: string,
+  inScope?: (task: Task, state: State) => boolean) {
   const workers = transaction(state => Object.values(state.tasks).filter(t =>
     t.status === 'active' && !t.operation && !isFrozen(state,t) && ['research','sub-research'].includes(t.role) &&
-    t.dispatchId?.trim() && (!workspaceFilter || inWorkspace(t,workspaceFilter))))
+    t.dispatchId?.trim() && (!workspaceFilter || inWorkspace(t,workspaceFilter)) && (!inScope || inScope(t,state))))
   const errors: string[] = []
   const settled = new Map<Task,NonNullable<ReturnType<typeof researchSettlement>>>()
   for (const t of workers) {
@@ -222,9 +226,16 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   if (command === 'stop') return retiring(arg,() => stop(arg,call,o.reason || ''))
   if (command === 'review-result') return retiring(required('review-task'),() => recordVerdict(required('dev-task'),required('review-task'),required('verdict'),required('summary')))
   if (command === 'sync' || command === 'status') {
-    const result = reconcileActiveResearch(call,o.workspace ? workspace : undefined)
+    // Legacy --bot selects the summary profile only. A tree also scopes
+    // reconciliation so another bot's workers and alerts stay untouched.
+    const inScope = o.tree && o.bot ? (t: Task, state: State) => {
+      const bot = taskBot(t, state.tasks)
+      const path = config.workspacePaths[o.bot]
+      return bot ? bot === o.bot : !!path && inWorkspace(t, path)
+    } : undefined
+    const result = reconcileActiveResearch(call,o.workspace ? workspace : undefined,inScope)
     if (command === 'sync') retireHelpers(call,undefined,o.workspace ? workspace : undefined)
-    const helpers = syncHelpers(call,o.workspace ? workspace : undefined,command === 'sync')
+    const helpers = syncHelpers(call,o.workspace ? workspace : undefined,command === 'sync',inScope)
     const violations = helpers.filter(h => h.outOfScopePaths.length)
     const warning = violations.length ? {
       ok:false, outOfScopePaths:violations.flatMap(h => h.outOfScopePaths),
@@ -241,20 +252,27 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
     return transaction(state => {
       const limit = o.limit === undefined ? Infinity : Number(o.limit)
       const latest = <T>(items:T[]) => limit ? items.slice(-limit) : []
-      const filtered = Object.values(state.tasks).filter(t => (!o.workspace || inWorkspace(t,workspace)) &&
-        (!o.active || t.status === 'active' || isFrozen(state,t) || (t.status !== 'stopped' && t.pendingGateId) ||
+      const scoped = Object.values(state.tasks).filter(t => (!o.workspace || inWorkspace(t,workspace)) &&
+        (!inScope || inScope(t,state)))
+      const filtered = scoped.filter(t =>
+        !o.active || t.status === 'active' || isFrozen(state,t) || (t.status !== 'stopped' && t.pendingGateId) ||
           (t.role === 'review' && t.status === 'completed' && t.parent && state.tasks[t.parent]?.status === 'active' &&
-            state.tasks[t.parent].latestReview === t.id)))
+            state.tasks[t.parent].latestReview === t.id))
       const time = (t:Task) => Date.parse(t.updatedAt || t.completedAt || t.createdAt || '') || 0
       if (o.limit !== undefined) filtered.sort((a,b) => time(a) - time(b) ||
         (a.updateSequence ?? 0) - (b.updateSequence ?? 0) || a.id.localeCompare(b.id))
       const tasks = latest(filtered)
-      const {mode,scope,source,collaborationSource} = modeInfo()
+      const {mode,scope,source,collaborationSource,collaboration} = modeInfo()
       const info = {...summary(tasks,mode),scope,source,collaborationSource,...warning}
       if (warning) info.text += ' | ' + warning.reason
       const errors = result.errors.length ? {errors:result.errors} : {}
-      return o.full || o.active || o.limit !== undefined ?
-        {...info,...state,tasks,audit:latest(state.audit),...errors} : {...info,...errors}
+      const detailed = o.full || o.active || o.limit !== undefined
+      const metadata = detailed && o.tree && (o.workspace || o.bot) ? scopedTreeMetadata(state,scoped) : state
+      const status = detailed ?
+        {...info,...metadata,tasks,audit:latest(metadata.audit),...errors} : {...info,...errors}
+      if (!o.tree) return status
+      const tree = statusTree({ mode, profile: collaboration, profiles: config.profiles }, scoped, metadata.frozen)
+      return { ...status, ...tree, text: o.json ? status.text : tree.treeText }
     })
   }
   if (command === 'checkpoint') {

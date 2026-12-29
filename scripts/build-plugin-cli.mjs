@@ -46,6 +46,8 @@ function visit(path) {
 visit(join(root, 'cli/bin/orca-wf.mjs'))
 if (!files.has('cli/src/sub-helper.mjs')) throw Error('Missing sub-helper in CLI dependency graph')
 if (!files.has('cli/src/resume.mjs')) throw Error('Missing resume command in CLI dependency graph')
+if (!files.has('plugin/src/hierarchy.mjs')) throw Error('Missing collaboration hierarchy in CLI dependency graph')
+if (!files.has('cli/src/status-tree.mjs')) throw Error('Missing status tree renderer in CLI dependency graph')
 // verification launches this sibling in another process.
 visit(join(root, 'cli/src/verify-runner.mjs'))
 

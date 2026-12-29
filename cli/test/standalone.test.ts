@@ -23,6 +23,8 @@ test('copied plugin resolves and runs its own JS CLI with only a fake host', t =
   ].join('\n'))
   writeFileSync(join(cwd,'bot'),"console.log(JSON.stringify({ok:true,result:[{name:'lead',agent:'codex'}]}))")
   assert.match(run(cli,'--help'),/orca-wf/)
+  assert.match(run(cli,'status','--tree','--bot','lead'),/├─ dev .*RW/)
+  assert.equal(JSON.parse(run(cli,'status','--tree','--json')).hierarchy.view,'blueprint')
   assert.ok(JSON.parse(run(cli,'recipes','--cwd','.','--json')).recipes.length)
   assert.equal(JSON.parse(run(cli,'models','--json')).agents.codex.models[0].id,'fake')
   assert.equal(JSON.parse(run(cli,'sync-orca','--json')).dryRun,true)

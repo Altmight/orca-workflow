@@ -27,7 +27,8 @@ export const help = [
   '  Rework, finish and advance accept [--fresh] [--escalate] [--model id] [--effort level].',
   '  authorize-rework id --gate id --reason text',
   '  stop id [--reason text] | unfreeze id --reason text',
-  '  status [--full] [--workspace path OR --bot lead|scholar] [--active] [--limit n]',
+  '  status [--tree] [--full] [--workspace path OR --bot lead|scholar] [--active] [--limit n] [--json]',
+  '    --tree shows live tasks and the role blueprint. Add --json for a structured hierarchy.',
   '  prune [--older-than 7d|24h|30m] [--all] [--dry-run] [--keep-audit n]',
   '  sync [--workspace path]',
   '  sync-orca [--bot lead|scholar] [--apply] [--json] (read-only unless --apply)',
@@ -45,7 +46,7 @@ export function parse(args: string[]) {
   const options: Record<string, string> = Object.create(null)
   const writable: string[] = []
   const deps = new Set<string>()
-  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply']
+  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree']
   const expectations = ['expected-current','expected-desired']
   const guards = [...expectations,'expected-model','expected-effort']
   const values = 'review-model review-effort agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
@@ -133,7 +134,7 @@ export function parse(args: string[]) {
     finish:'review-task auto-rework note report-file fresh escalate model effort criteria',
     accept:'note manual-override reason workspace bot',resume:'',reconcile:'reason',
     rework:'feedback feedback-file criteria fresh escalate model effort',
-    'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason',status:'full workspace bot active limit',
+    'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason',status:'full workspace bot active limit tree',
     prune:'older-than all dry-run keep-audit',sync:'workspace',
     'sync-orca':'bot apply expected-current expected-desired expected-model expected-effort',checkpoint:'cwd summary next'
   }

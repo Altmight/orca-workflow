@@ -384,10 +384,11 @@ export function dispatchHelper(input: Input, config: RuntimeConfig, collaboratio
   return output(t)
 }
 
-export function syncHelpers(call: Adapter, workspace?: string, acknowledge = false) {
+export function syncHelpers(call: Adapter, workspace?: string, acknowledge = false,
+  inScope?: (task: Task, state: State) => boolean) {
   const ids = transaction(s => Object.values(s.tasks).filter(t => t.role === 'sub-helper' &&
     (t.status === 'active' || t.scopeViolationPending) && !t.operation &&
-    (!workspace || inWorkspace(t,workspace))).map(t => t.id))
+    (!workspace || inWorkspace(t,workspace)) && (!inScope || inScope(t,s))).map(t => t.id))
   const reports = ids.map(id => settleHelper(id,call))
   // Status can settle the writer and release its slot. Keep the immutable
   // violation for repeated reads until an explicit sync reports it.

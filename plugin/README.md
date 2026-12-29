@@ -10,10 +10,13 @@ Lead and scholar default to team. Ordinary workspaces start off.
 Open **Triad Collaboration** in the right sidebar. One view combines live
 status and configuration.
 
-- **分工与状态** shows the focused workspace, effective mode and saved agent,
-  model and effort for each role. Activity badges and task counts come from
-  the local workflow. Orca reports live agents separately, with up to four
-  names, agent kinds and states plus a count of additional agents.
+- **分工与状态** shows the focused workspace and effective mode. When idle,
+  **协作层级蓝图** lists assigned roles, permissions, models and effort.
+  With active or pending work, **实时执行树** takes the top spot. Expand
+  the blueprint below it to compare the plan with the running agents.
+  Each parent shows up to six children, with separate counts for completed
+  and additional tasks. **底层代理进程** starts closed and lists up to four
+  Orca agents plus the number of additional processes.
 - Gate and freeze notices show the affected task and a short reason.
   The Leader decides on further rework or escalates scope and risk to the owner.
   To authorize a new revision, run
@@ -25,6 +28,11 @@ status and configuration.
   first to compare assignments or the second to preview changes. Confirmation
   triggers a fresh comparison. Each write checks `--expected-current` and
   `--expected-desired` for the confirmed bot.
+
+Run `orca-wf status --tree --workspace "$PWD"` for the project tree or
+`orca-wf status --tree --json --bot lead` for structured bot tasks across
+projects. The CLI and panel share the same hierarchy builder. A `d=1` helper
+cannot delegate. `已回退` flags a fallback and `越界` flags a scope violation.
 
 The worker probes Orca on activation and refreshes workspace-specific catalogs
 on focus changes. Use **刷新模型** to retry or `orca-wf models --json` to
