@@ -22,9 +22,13 @@ export const help = [
   '  finish id [--review-task id] [--auto-rework] [--note text] [--report-file path]',
   '  advance id [--wait] [--timeout seconds] [--allow-empty] [--criteria text] [--auto-rework] [--report-file path] [--note text]',
   '    --review-model id and --review-effort level select only the independent reviewer.',
+  '  autopilot id [--max-rounds n] [--timeout seconds] [--total-timeout seconds] [--poll-ms ms]',
+  '    [--agent id] [--model id] [--effort level] [--fallback-agent id] [--fallback-model id] [--fallback-effort level]',
+  '    [--review-agent id] [--review-model id] [--review-effort level] [--review-fallback-agent id] [--review-fallback-model id] [--review-fallback-effort level]',
+  '    [--auto-authorize] [--criteria text] [--allow-empty] [--note text] [--escalate] [--fresh] [--json]',
   '  resume id (retry an exited dev, research, sub-research or review worker in its original workspace)',
   '  reconcile id --reason text (freeze an abandoned reservation before manual unfreeze)',
-  '  accept id [--note text] [--manual-override --reason text] | rework id (--feedback text | --feedback-file path) [--criteria text]',
+  '  accept id [--note text] [--manual-override --reason text] | rework id (--feedback text | --feedback-file path) [--agent id] [--criteria text]',
   '  Rework, finish and advance accept [--fresh] [--escalate] [--model id] [--effort level].',
   '  authorize-rework id --gate id --reason text',
   '  stop id [--reason text] | unfreeze id --reason text',
@@ -47,11 +51,11 @@ export function parse(args          ) {
   const options                         = Object.create(null)
   const writable           = []
   const deps = new Set        ()
-  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree','global']
+  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','auto-authorize','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree','global']
   const expectations = ['expected-current','expected-desired']
   const guards = [...expectations,'expected-model','expected-effort']
   const unique = [...guards,'repo','recipe','internal-subagents']
-  const values = 'review-model review-effort agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
+  const values = 'review-agent review-model review-effort review-fallback-agent review-fallback-model review-fallback-effort fallback-agent fallback-model fallback-effort max-rounds total-timeout poll-ms agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (!arg.startsWith('--')) { positionals.push(arg); continue }
@@ -92,8 +96,13 @@ export function parse(args          ) {
   }
   const helper = positionals[0] === 'dispatch' && positionals[1] === 'sub-helper'
   if (helper && options.agent && !helperAgents.some(id => id === options.agent)) throw new Error('Invalid helper --agent')
-  if (!helper && options.agent && (positionals[0] !== 'models' || !collaborators.some(id => id === options.agent))) {
-    throw new Error('Expected models --agent antigravity|codex|dsh')
+  if (!helper && options.agent && (!['models','rework','autopilot'].includes(positionals[0]) || !collaborators.some(id => id === options.agent))) {
+    throw new Error('Expected --agent antigravity|codex|dsh for models, rework or autopilot')
+  }
+  for (const key of ['fallback-agent','review-agent','review-fallback-agent']) {
+    if (options[key] && !collaborators.some(id => id === options[key])) {
+      throw new Error('Expected --' + key + ' antigravity|codex|dsh')
+    }
   }
   if (positionals[0] === 'models' && (positionals.length !== 1 || writable.length ||
       Object.keys(options).some(key => !['workspace','agent','json'].includes(key)))) {
@@ -123,6 +132,21 @@ export function parse(args          ) {
   if (options.timeout && (!(Number(options.timeout) > 0) || !Number.isFinite(Number(options.timeout) * 1000))) {
     throw new Error('--timeout must be a positive finite number of ' + (helper ? 'milliseconds' : 'seconds'))
   }
+  if (options['total-timeout'] && (!(Number(options['total-timeout']) > 0) || !Number.isFinite(Number(options['total-timeout']) * 1000))) {
+    throw new Error('--total-timeout must be a positive finite number of seconds')
+  }
+  if (options['max-rounds'] !== undefined) {
+    const n = Number(options['max-rounds'])
+    if (!/^\d+$/.test(options['max-rounds']) || !Number.isSafeInteger(n) || n < 1 || n > 20) {
+      throw new Error('--max-rounds must be an integer from 1 to 20')
+    }
+  }
+  if (options['poll-ms'] !== undefined) {
+    const ms = Number(options['poll-ms'])
+    if (!/^\d+$/.test(options['poll-ms']) || !Number.isSafeInteger(ms) || ms < 1 || ms > 60000) {
+      throw new Error('--poll-ms must be an integer from 1 to 60000')
+    }
+  }
   const allowed                        = {
     mode:positionals[1] === 'set' ? 'workspace bot global internal-subagents' : 'workspace bot',
     models:'agent workspace',recipes:'cwd',
@@ -134,9 +158,10 @@ export function parse(args          ) {
     'dispatch review':'dev-task delegation criteria model effort deps bot workspace',
     'review-result':'dev-task review-task verdict summary',
     advance:'wait timeout allow-empty criteria auto-rework report-file note fresh escalate model effort review-model review-effort bot workspace',
+    autopilot:'max-rounds timeout total-timeout poll-ms agent model effort fallback-agent fallback-model fallback-effort review-agent review-model review-effort review-fallback-agent review-fallback-model review-fallback-effort auto-authorize criteria allow-empty note escalate fresh bot workspace',
     finish:'review-task auto-rework note report-file fresh escalate model effort criteria',
     accept:'note manual-override reason workspace bot',resume:'',reconcile:'reason',
-    rework:'feedback feedback-file criteria fresh escalate model effort',
+    rework:'feedback feedback-file criteria fresh escalate agent model effort',
     'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason',status:'full workspace bot active limit tree',
     prune:'older-than all dry-run keep-audit',sync:'workspace',
     'sync-orca':'bot apply expected-current expected-desired expected-model expected-effort',checkpoint:'cwd summary next'

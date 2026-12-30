@@ -45,12 +45,17 @@ processing keeps its place in the child list. Conflicting task changes
 freeze the task for inspection during recovery.
 
 Stopping a worker requires fresh exit evidence from `worker-show`, including
-a released terminal on a settled worker. The CLI attempts `worker-release`
+a released terminal on a settled worker. When `worker-stop` returns
+`alreadySettled: true` with no contradictions and fresh `worker-show` confirms
+a settled/exited worker (or a clean `alreadyReleased` / `already_released`
+receipt followed by a clean `worker-show`), `stop` releases the lock cleanly
+without freezing. The CLI attempts `worker-release`
 for a settled reclaimable worker, then inspects it again.
 An explicit `running: true`, `active: true` or `exited: false` blocks retry
 and unlock even when another field reports a released terminal.
-A bare `stopped` status, missing evidence or contradictory results freeze the
-task and workspace while retaining the lease. While a workspace is frozen,
+A bare `stopped` status (without `alreadySettled: true`), missing evidence or
+contradictory results (`live`, `openSession`, `active`, `unsafe`, `conflict`,
+or identity mismatch) still freeze the task and workspace while retaining the lease. While a workspace is frozen,
 use an absolute path selector for other worktrees if their names cannot be
 resolved locally.
 If stop cannot be verified, inspect the worker first. Use unfreeze with a
@@ -374,12 +379,50 @@ You can rerun with `--auto-rework` to act on a recorded failure. A blocked
 verdict always requires manual resolution. No call waits for a new worker
 it has just started.
 
+## Unattended autopilot loop
+
+```sh
+orca-wf autopilot parser --max-rounds 6 --timeout 1800 --total-timeout 7200 \
+  --fallback-agent antigravity --review-fallback-agent antigravity --json
+```
+
+`orca-wf autopilot <dev-task>` runs a bounded local state-machine loop (zero
+coordinator wakeups during polling) driving dev settlement, pre-review scope
+and verification gates, fresh independent READ-ONLY review, rework, and final
+acceptance.
+
+- Bounds: `--max-rounds` defaults to `6` (hard cap `20`), `--timeout` defaults
+  to `1800`s per stage, `--total-timeout` defaults to `7200`s overall, and
+  `--poll-ms` overrides polling interval (`1`–`60000` ms).
+- Fallback recovery: on confirmed exit with `usageLimitReached`, `notSignedIn`,
+  or exhausted `startFailed` (after bounded `resume`), `--fallback-agent`
+  (plus optional `--fallback-model` / `--fallback-effort`) switches dev once
+  per distinct target agent without oscillation (`A -> B -> A` is forbidden)
+  and without losing the write lock or duplicating a live worker. For review,
+  `--review-agent` / `--review-model` / `--review-effort` and
+  `--review-fallback-agent` / `--review-fallback-model` /
+  `--review-fallback-effort` cleanly stop a failed review and redispatch one
+  fresh independent review per round.
+- Gates and fail-closed stops: hitting the rework gate returns `gate_required`
+  with `unlockCommand` unless opt-in `--auto-authorize` is set (audited as
+  `autopilot-authorize`). Frozen tasks, `writable_violation`, `blocked` review
+  verdicts, and user-cancelled workers always stop immediately. Returns
+  `{ id, action, rounds, devAgent, reviewAgent, switches, history, summary, text }`.
+
 ## Rework and authorization
 
 ```sh
 orca-wf rework parser --feedback-file fixes.txt --escalate
+orca-wf rework parser --agent antigravity --feedback "Continue on AGY"
 orca-wf authorize-rework parser --gate gate_ID --reason "Approved another revision"
 ```
+
+Use `--agent antigravity|codex|dsh` on `rework` to switch the developer agent
+without leaking the previous agent's model or effort. Changing `--agent` forces
+a fresh launch (`agent_changed`), verifies/releases the prior worker before
+launching, re-resolves model/effort for the new agent (pinning safe defaults),
+resets `effortFallback`, and commits the replacement worker so subsequent
+`finish` and `accept` track it cleanly.
 
 Opt in with `rework --escalate`, `finish --auto-rework --escalate` or
 `advance --auto-rework --escalate`. Each retry raises low → medium → high,
@@ -406,8 +449,11 @@ worker IDs, original `followUpOf`, workspace and failed stage with `worker-show`
 before releasing that terminal. A live terminal can still need cleanup, but
 `settled: false` on the dispatch blocks release. A second read must confirm
 release and exit.
-Only then does `start-failed-clean` leave the original IDs, write lock and rework
-budget intact. Retry explicitly with `orca-wf rework parser --fresh --feedback "…"`.
+Once cleanup is proven (`ConfirmedStartFailure` with `released: true`), `rework`
+performs a single automatic fallback to the fresh launch path (warming the
+Antigravity catalog when applicable) and logs `reopen-start-failed-fallback`.
+If that fresh launch also exhausts `ConfirmedStartFailure`, `start-failed-clean`
+leaves the original IDs, write lock and rework budget intact without freezing.
 A release hint alone cannot authorize cleanup. The CLI checks flags such as
 `isCancelled` and `dispatchInputDelivered`, timestamps such as `inputAcceptedAt`
 and `cancelledAt`, nested results such as `send.result`, and diagnostic text.
@@ -537,13 +583,14 @@ flat text and text blocks for conflicts. A tool-only block array paired with
 flat text is invalid. Errors, cancellation and incomplete generation on the final
 assistant message or its blocks invalidate even a complete-looking fence.
 Clipping on the final assistant turn
-(message/block `clipped`/`truncated` flags, message-level clipping warnings, or
+(message/block `clipped`/`truncated` flags, hard clipping warnings, or
 `… (truncated)` / `... (truncated)` text) or hard page clipping invalidates the
-verdict. Page-level `Oversized transcript text was clipped.` or
-`Oversized tool input was clipped.` warnings from earlier turns do not reject a
-complete, unclipped, validly fenced final `ORCA_WF_REVIEW_JSON` verdict, and are
-included in the error diagnostic if the final turn is missing, unclosed or
-malformed. Missing or invalid text blocks stop the command, including malformed
+verdict. Item-level `Oversized transcript text was clipped.` or
+`Oversized tool input was clipped.` warnings on a page, earlier message, tool
+block, or message do not reject a complete, unclipped, cleanly fenced final
+`ORCA_WF_REVIEW_JSON` verdict that passes all strict JSON/schema checks, and
+still fail closed with the clipping diagnostic if the final turn is truncated,
+missing, unclosed or malformed. Missing or invalid text blocks stop the command, including malformed
 text after a valid fence. To recover, use `--report-file path` with
 a trusted UTF-8 copy of the reviewer's fenced reply outside the reviewed
 workspace. This replaces only the transcript read. Settlement, identity

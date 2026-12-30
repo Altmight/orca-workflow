@@ -149,8 +149,11 @@ function interruptedTurn(source       ) {
     const value = source?.[key]
     return typeof value === 'string' && interrupted.test(value.trim().replace(/[ -]/g,'_'))
   })) return true
-  const result = scanPageClipping(source)
-  return result.hard || result.item
+  return scanPageClipping(source).hard
+}
+
+function itemClippedTurn(source       ) {
+  return scanPageClipping(source).item
 }
 
 // Every representation must agree, including a block list with no prose.
@@ -209,9 +212,10 @@ export function extractReviewVerdict(pages        ) {
     }
     for (const message of rows ?? []) {
       if (message?.role !== 'assistant') continue
+      const nested = [message.blocks,message.content].filter(Array.isArray).flat()
+      if (itemClippedTurn(message) || nested.some(itemClippedTurn)) pageItemClipped = true
       // A clipped turn may have lost all of its text, leaving only tool events.
-      if (interruptedTurn(message) || [message.blocks,message.content].some(
-        blocks => Array.isArray(blocks) && blocks.some(interruptedTurn))) {
+      if (interruptedTurn(message) || nested.some(interruptedTurn)) {
         text = '… (truncated)'
         finalClipped = true
         continue

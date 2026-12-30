@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { preflight } from './dispatch.ts'
+import { collaborators } from '../../plugin/src/collaboration.ts'
+import { preflight, type CollaborationFor } from './dispatch.ts'
 import { dispatchModel, launchModel } from './models.ts'
 import { checkWorkerWorktree, ConfirmedStartFailure, delivery, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isSystemErrorCode, isUncertainSendText, orca, orcaCli, requireRelease,
   recoverReopenedStart, reviewSettled, scanOrcaValues, selectorPath, sendRecoveryPaths, showWorker, startWorker, UNRESUMABLE_MESSAGE,
-  UncertainStart, workerWorktree, type Adapter } from './orca-adapter.ts'
+  UncertainStart, warmAntigravityCatalog, workerWorktree, type Adapter } from './orca-adapter.ts'
 import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, reserve, rotateWorker, startGuards, task, transaction, type State, type Task } from './state.ts'
 import { changedPathsSinceDev, directory, gitRoot, overlaps } from './workspace.ts'
 import { excerpt } from './verification.ts'
@@ -311,12 +312,12 @@ function noReview(state: State, dev: Task) {
   if (running) throw new Error('Active review ' + running.id + '. Wait for its result or run orca-wf stop ' + running.id + ' before rework.')
 }
 
-export function manualRework(id: string, o: Options, call: Adapter, hostCall: Adapter = orcaCli) {
+export function manualRework(id: string, o: Options, call: Adapter, hostCall: Adapter = orcaCli, collaborationFor?: CollaborationFor) {
   const dev = transaction(state => activeDev(state,id))
   const feedback = o['feedback-file'] ? readFileSync(o['feedback-file'],'utf8').replace(/^\uFEFF/,'') : o.feedback
   if (!feedback?.trim()) throw new Error('Missing --feedback or --feedback-file')
   const advice = packet(dev,{source:'manual',summary:feedback})
-  return rework(dev,advice,o,call,hostCall,feedback)
+  return rework(dev,advice,o,call,hostCall,feedback,collaborationFor)
 }
 
 export function escalatedEffort(current?: string, nextAttempt = 1, rev = 1) {
@@ -326,8 +327,13 @@ export function escalatedEffort(current?: string, nextAttempt = 1, rev = 1) {
   return current // Preserve high and agent-specific tiers.
 }
 
-export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapter, hostCall: Adapter = orcaCli, fullFeedback?: string) {
+export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapter, hostCall: Adapter = orcaCli,
+  fullFeedback?: string, collaborationFor?: CollaborationFor) {
   const id = dev.id
+  const freshAgent = (o.agent ?? dev.agent) as Task['agent']
+  if (!collaborators.some(agentId => agentId === freshAgent)) {
+    throw new Error('Invalid --agent: ' + freshAgent)
+  }
   const reserved = transaction(state => {
     const current = activeDev(state,id,dev)
     noReview(state,current)
@@ -335,11 +341,17 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
     return reserve(current,'rework')
   })
   if (!reserved) return humanGate(dev,call,advice.summary)
-  const freshAgent = dev.agent
-  let model: string | undefined = o.model ?? dev.model
-  let effort: string | undefined = o.effort ?? (o.escalate === 'true' || dev.escalate
-    ? escalatedEffort(dev.effort, advice.attempt, advice.rev) : dev.effort)
+  const agentChanged = freshAgent !== dev.agent
+  const resolvedCollab = agentChanged && collaborationFor ? collaborationFor(dev.workspace,dev) : undefined
+  const roleSel = agentChanged && resolvedCollab?.profile.roles.dev === freshAgent
+    ? resolvedCollab.profile.roleModels?.dev : undefined
+  let model: string | undefined = agentChanged ? (o.model ?? roleSel?.model) : (o.model ?? dev.model)
+  let effort: string | undefined = agentChanged
+    ? (o.effort ?? roleSel?.effort ?? (o.escalate === 'true' ? escalatedEffort(undefined, advice.attempt, advice.rev) : undefined))
+    : (o.effort ?? (o.escalate === 'true' || dev.escalate
+      ? escalatedEffort(dev.effort, advice.attempt, advice.rev) : dev.effort))
   let freshReason = o.fresh ? 'flag' : dev.nextReworkFresh ? 'new_revision' :
+    agentChanged ? 'agent_changed' :
     model !== dev.model || effort !== dev.effort ? 'model_or_effort_changed' :
     !dev.dispatchId ? 'session_unresumable' : undefined
   const subject = 'Rework ' + id + ' (rev ' + advice.rev + ' #' + advice.attempt + ')'
@@ -365,21 +377,36 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
     checkWorkerWorktree(tree,{cwd:dev.cwd,worktree:verifiedId ? 'id:' + verifiedId : dev.worktree})
     verifiedId ??= tree.ids.values().next().value
   }
+  let reopenedStartFailed: ConfirmedStartFailure | undefined
   try {
     if (!freshReason) {
       mutation = true
       try {
         response = call(['send','--to','dispatch:' + dev.dispatchId,'--type','handoff','--subject',subject,'--body',body],dev.cwd)
       } catch (error) {
-        recoverReopenedStart(call,error,dev,guards.verify)
-        if (!unresumable(error,dev)) throw error
-        freshReason = 'session_unresumable'
+        try { recoverReopenedStart(call,error,dev,guards.verify) }
+        catch (recovered) {
+          if (recovered instanceof ConfirmedStartFailure && recovered.released) {
+            reopenedStartFailed = recovered
+            freshReason = 'reopen_start_failed'
+          } else throw recovered
+        }
+        if (!freshReason) {
+          if (!unresumable(error,dev)) throw error
+          freshReason = 'session_unresumable'
+        }
       }
       // Injected adapters may return an explicit rejection. Validation of a
       // resolved send must never turn an uncertain outcome into a fresh start.
-      if (response?.ok === false) {
-        recoverReopenedStart(call,response,dev,guards.verify)
-        if (unresumable(response,dev)) freshReason = 'session_unresumable'
+      if (!freshReason && response?.ok === false) {
+        try { recoverReopenedStart(call,response,dev,guards.verify) }
+        catch (recovered) {
+          if (recovered instanceof ConfirmedStartFailure && recovered.released) {
+            reopenedStartFailed = recovered
+            freshReason = 'reopen_start_failed'
+          } else throw recovered
+        }
+        if (!freshReason && unresumable(response,dev)) freshReason = 'session_unresumable'
       }
       if (!freshReason) {
         const tree = workerWorktree(response ?? {},true)
@@ -394,10 +421,23 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       } else mutation = false
     }
     if (freshReason) {
-      model = launchModel(freshAgent,model,effort,hostCall,dev.cwd)
-      if (model && !effort && (model !== dev.model || !dev.effortFallback)) {
-        effort = dispatchModel(freshAgent,model,undefined,hostCall,dev.cwd,true).safeEffort
-        defaulted = !!effort
+      if (reopenedStartFailed && freshAgent === 'antigravity') {
+        warmAntigravityCatalog(hostCall,dev.cwd)
+        guards.verify()
+      }
+      if (agentChanged) {
+        const choice = dispatchModel(freshAgent,model,effort,hostCall,dev.cwd,Boolean(o.model))
+        model = choice.model
+        if (!effort && choice.safeEffort) {
+          effort = choice.safeEffort
+          defaulted = true
+        }
+      } else {
+        model = launchModel(freshAgent,model,effort,hostCall,dev.cwd)
+        if (model && !effort && (model !== dev.model || !dev.effortFallback)) {
+          effort = dispatchModel(freshAgent,model,undefined,hostCall,dev.cwd,true).safeEffort
+          defaulted = !!effort
+        }
       }
       preflight(freshAgent,call,model,hostCall)
       if (dev.dispatchId) {
@@ -443,7 +483,10 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       if (started) {
         rotateWorker(state,t,started.dispatchId,started.taskId)
         Object.assign(t,{agent:freshAgent,model,effort})
-        if (defaulted) t.effortSource = 'model-default'
+        if (agentChanged) {
+          delete t.effortFallback
+          t.effortSource = o.effort ? 'cli' : defaulted ? 'model-default' : roleSel?.effort ? resolvedCollab?.collaborationSource : undefined
+        } else if (defaulted) t.effortSource = 'model-default'
       }
       clearReservation(t)
       delete t.pendingGateId
@@ -453,6 +496,10 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       t.reworkHistory = [...(t.reworkHistory ?? []),{at,rev:advice.rev,attempt:t.reworkUsed,mode:reworkMode,
         dispatchId:t.dispatchId,source:advice.source,summary:advice.summary.slice(0,200)}].slice(-10)
       invalidateReviews(state,t)
+      if (reopenedStartFailed) {
+        state.audit.push({at,task:id,action:'reopen-start-failed-fallback',
+          reason:'Reopened dispatch ' + (reopenedStartFailed.dispatchId ?? 'unknown') + ' cleanly released; fell back to fresh launch'})
+      }
       state.audit.push({at,task:id,action:advice.source === 'review' ? 'finish-rework' : 'rework',
         reason:subject + ' ' + (freshReason ?? reworkMode)})
       return t

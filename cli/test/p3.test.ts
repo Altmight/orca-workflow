@@ -4109,7 +4109,7 @@ test('clipped tool-only assistant turns invalidate an earlier pass',t => {
   assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
 })
 
-test('hard page or final-message clipping warnings fail closed while page-level oversized item warnings allow clean final verdicts',t => {
+test('hard page or final-message clipping warnings fail closed while oversized item warnings allow clean final verdicts',t => {
   const f = setup(t)
   f.dev()
   const review = f.review()
@@ -4119,7 +4119,7 @@ test('hard page or final-message clipping warnings fail closed while page-level 
     {messages,clipped:true},
     {result:{transcript:{messages,warnings:[{details:{code:'TEXT_TRUNCATED'}}]}}},
     {messages,warnings:[{clipped:true}]},
-    {messages:[{...messages[0],warnings}]}
+    {messages:[{...messages[0],warnings:[{message:'Final assistant turn was truncated.'}]}]}
   ]) {
     f.mock['worker-read'] = () => page
     assert.throws(()=>f.run('finish','dev'),/clipping.*--report-file/)
@@ -4128,6 +4128,7 @@ test('hard page or final-message clipping warnings fail closed while page-level 
   }
   for (const broken of [
     {messages:[{role:'assistant',text:fence('pass').slice(0,-4)}],warnings:['Oversized transcript text was clipped.']},
+    {messages:[{role:'assistant',text:fence('pass').slice(0,-4),warnings}]},
     {messages:[{role:'assistant',text:'No fence here'}],warnings:['Oversized tool input was clipped.']},
     {warnings,result:{messages:[{role:'assistant',text:fence('pass').slice(0,-4)}],warnings:[]}}
   ]) {
@@ -4136,6 +4137,7 @@ test('hard page or final-message clipping warnings fail closed while page-level 
   }
   assert.equal(extractReviewVerdict([{messages,warnings:[{message:'Tool unavailable',clipped:false}]}]).verdict,'pass')
   assert.equal(extractReviewVerdict([{messages,warnings:['Oversized transcript text was clipped.','Oversized tool input was clipped.']}]).verdict,'pass')
+  assert.equal(extractReviewVerdict([{messages:[{...messages[0],warnings}]}]).verdict,'pass')
   const report = join(f.root,'complete')
   writeFileSync(report,fence('pass'))
   assert.equal(f.run('finish','dev','--report-file',report).action,'accepted')
@@ -5660,6 +5662,11 @@ test('audit: reopen cleanup proves ownership before release and preserves the de
     }
     let released = false
     f.mock['worker-show'] = () => {
+      const requested = flag(f.calls.at(-1)!,'--dispatch')
+      if (requested === dev.dispatchId) {
+        return {ok:true,result:{dispatchId:dev.dispatchId,taskId:dev.orcaTaskId,state:'succeeded',stage:'settled',
+          liveness:'exited',terminalState:'released',workspace:dev.worktree}}
+      }
       if (kind === 'preOwner') f.edit(s=>{s.tasks.dev.previousOrcaTaskIds=[taskId]})
       const after = realPostReleaseShow(dispatchId,taskId,result.terminal,dev.worktree).result
       const pre = {dispatchId,taskId,terminal:result.terminal,state:'failed',stage:'dispatch_input',workspace:dev.worktree,liveness:'live'}
@@ -5678,19 +5685,25 @@ test('audit: reopen cleanup proves ownership before release and preserves the de
       return kind==='release' ? {ok:true,result:{}} : realReleasedReply(dispatchId)
     }
     if (kind==='clean'||kind==='thrown') {
-      assert.throws(()=>f.retry(),(error:unknown)=>error instanceof ConfirmedStartFailure && /orca-wf rework dev --fresh/.test(error.message))
-      assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send','worker-show','worker-release','worker-show'])
+      const recovered = f.retry()
+      assert.equal(recovered.reworkMode,'fresh')
+      assert.equal(recovered.freshReason,'reopen_start_failed')
+      assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send','worker-show','worker-release','worker-show','worker-show','worker-start'])
       assert.deepEqual(f.state().frozen,{})
-      assert.equal(f.state().audit.at(-1)?.action,'start-failed-clean')
+      assert.equal(f.state().audit.some(row=>row.action==='reopen-start-failed-fallback'),true)
+      const current = f.state().tasks.dev
+      assert.equal(current.operation,undefined)
+      assert.notEqual(current.dispatchId,dev.dispatchId)
+      assert.equal(current.reworkUsed,1)
     } else {
       assert.throws(()=>f.retry(),/FROZEN/,kind)
       assert.equal(released,kind.startsWith('release')||kind.startsWith('post'),kind)
       assert.equal(f.state().audit.some(row=>row.action==='start-failed-clean'),false)
       assert.equal(f.state().tasks.dev.status,'FROZEN')
+      const current = f.state().tasks.dev
+      assert.deepEqual([current.operation,current.dispatchId,current.orcaTaskId,current.worktree,current.reworkUsed],
+        [undefined,dev.dispatchId,dev.orcaTaskId,dev.worktree,0])
     }
-    const current = f.state().tasks.dev
-    assert.deepEqual([current.operation,current.dispatchId,current.orcaTaskId,current.worktree,current.reworkUsed],
-      [undefined,dev.dispatchId,dev.orcaTaskId,dev.worktree,0])
     assert.equal(f.state().locks[f.cwd],'dev')
     f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})
     f.calls.length=0
@@ -5776,18 +5789,26 @@ test('audit: real failed send retains outer delivery evidence alongside the reop
     send.stdout = JSON.stringify({ok:false,...outer,result:{...failed.result,
       delivery:'reopened',followUpOf:dev.dispatchId,deliveryStatus:'not_delivered'}})
     f.mock.send = () => orca(f.calls.at(-1)!,f.cwd)
-    f.mock['worker-show'] = () => f.calls.at(-2)?.[0]==='worker-release'
-      ? realPostReleaseShow('reopen','fresh','term',dev.worktree)
-      : {dispatchId:'reopen',taskId:'fresh',terminal:'term',state:'failed',stage:'dispatch_input',phase:'dispatch_input',
-        workspace:dev.worktree,followUpOf:dev.dispatchId,delivery:'reopened',liveness:{verdict:'live'},exited:false,settled:true,
-        next:'Run worker-release to close the terminal.',sendOutcome:'unsent'}
+    f.mock['worker-show'] = () => {
+      if (flag(f.calls.at(-1)!,'--dispatch') === dev.dispatchId) {
+        return {ok:true,result:{dispatchId:dev.dispatchId,taskId:dev.orcaTaskId,state:'succeeded',stage:'settled',
+          liveness:'exited',terminalState:'released',workspace:dev.worktree}}
+      }
+      return f.calls.at(-2)?.[0]==='worker-release'
+        ? realPostReleaseShow('reopen','fresh','term',dev.worktree)
+        : {dispatchId:'reopen',taskId:'fresh',terminal:'term',state:'failed',stage:'dispatch_input',phase:'dispatch_input',
+          workspace:dev.worktree,followUpOf:dev.dispatchId,delivery:'reopened',liveness:{verdict:'live'},exited:false,settled:true,
+          next:'Run worker-release to close the terminal.',sendOutcome:'unsent'}
+    }
     if (outer.deliveryStatus!=='not_delivered') {
       assert.throws(()=>f.retry(),/FROZEN/)
       assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send'])
     } else {
-      assert.throws(()=>f.retry(),ConfirmedStartFailure)
-      assert.equal(f.state().audit.at(-1)?.action,'start-failed-clean')
-      assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send','worker-show','worker-release','worker-show'])
+      const recovered = f.retry()
+      assert.equal(recovered.reworkMode,'fresh')
+      assert.equal(recovered.freshReason,'reopen_start_failed')
+      assert.equal(f.state().audit.some(row=>row.action==='reopen-start-failed-fallback'),true)
+      assert.deepEqual(f.calls.slice(1).map(a=>a[0]),['send','worker-show','worker-release','worker-show','worker-show','worker-start'])
     }
     assert.equal(f.state().locks[f.cwd],'dev')
     f.edit(s=>{s.tasks={};s.frozen={};s.locks={};s.audit=[]})

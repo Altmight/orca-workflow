@@ -262,8 +262,9 @@ orca-wf finish demo-doc --json
 ### 5. 按结果选择下一步
 
 - **想逐阶段自动推进**时，可用 `orca-wf advance demo-doc --wait --json` 代替上面的手动审阅与验收。每次只推进一个阶段。看到 `review_dispatched` 后再运行一次等待审阅并处理结论。不要重复派审。
-- **审阅失败**时，根据实际反馈返工，例如 `orca-wf rework demo-doc --feedback "补充插件测试的检查范围" --json`。若重开会话时输入未送达，CLI 会在释放终端前后分别核验。仅在看到 `start-failed-clean` 后，才用原反馈加 `--fresh` 重试。此时原 Dev 身份、写锁和返工额度均保留。返工后重新独立审阅。若结果为 `blocked`，先解决阻塞原因。
-- **Dev 崩溃或传输中断**时，先按下文核实退出状态，符合条件再运行 `orca-wf resume demo-doc --json`。已验收的任务无需执行这些命令。
+- **想无人值守跑完整个开发→审阅→返工→验收闭环**时，运行 `orca-wf autopilot demo-doc --max-rounds 6 --fallback-agent antigravity --review-fallback-agent antigravity --json`。它在单进程内轮询，按需执行预审阅门禁、独立只读审阅、返工（支持 `rework --agent <id>` 切代理且不泄漏旧代理模型 ID），并在确认退出后对 `usageLimitReached`、`notSignedIn` 或耗尽的 `startFailed` 执行单次无震荡回退。默认遇到 2/2 返工门禁会停下返回 `gate_required`，只有显式传入 `--auto-authorize` 才自动审批继续；绝不绕过 `writable_violation`、阻塞审阅或用户取消的 worker。
+- **审阅失败**时，根据实际反馈返工，例如 `orca-wf rework demo-doc --feedback "补充插件测试的检查范围" --json`（可加 `--agent antigravity|codex|dsh` 切换开发代理）。若重开会话时输入未送达且终端释放前后双读确认无残留，CLI 会自动预热目录（Antigravity）并单次回退到全新会话启动，记录 `reopen-start-failed-fallback`；清理不明或存在矛盾时仍冻结。返工后重新独立审阅。若结果为 `blocked`，先解决阻塞原因。
+- **Dev 崩溃或传输中断**时，先按下文核实退出状态，符合条件再运行 `orca-wf resume demo-doc --json`。`orca-wf stop` 在收到 `alreadySettled: true` 且 `worker-show` 确认无活终端/矛盾时干净释放锁不再误冻结。已验收的任务无需执行这些命令。
 
 更多示例见 [CLI 手册](cli/README.md)，包括[任务模板与依赖](cli/README.md#task-recipes-and-dependencies)、[返工授权](cli/README.md#rework-and-authorization)和[审阅结果格式](cli/README.md#finish-a-team-review)。
 

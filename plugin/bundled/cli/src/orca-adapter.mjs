@@ -533,6 +533,8 @@ const WORKER_ENVELOPES = new Set([...WORKER_METADATA,...CLEANUP_OPERATIONS])
 const WORKER_DIAGNOSTIC = /(?:reasons?|messages?|summary|details?|failures?|errors?|diagnostics?|causes?|description|notice)$/i
 const UNREPORTED_EXIT = /worker[\s_-]+exited[\s_-]+without[\s_-]+reporting/i
 const FAILED_LIFECYCLE = /^(failed|refused|denied|rejected|error|errored|cancelled|canceled|aborted|stopped)$/
+const RELEASE_REFUSAL = /^(?:refused|denied|rejected)$/
+const RELEASE_REFUSAL_FIELDS = new Set(['status','outcome','releaseState','releaseStatus','release_state','release_status'])
 const WORKER_COMPLETION = /^(?:success|succeeded|done|complete|completed|delivered|accepted)$/i
 
 function structuredOutcome(field        , parent        ) {
@@ -725,7 +727,7 @@ function cleanupRefused(operations                          ) {
 }
 
 function claimsRelease(row                    ) {
-  return row.released === true ||
+  return row.released === true || row.alreadyReleased === true ||
     ['state','status','releaseState','terminalState'].some(k => typeof row[k] === 'string' && RELEASED.test(row[k]))
 }
 
@@ -747,7 +749,9 @@ function evidence(report        , phase                               = 'current
     if (openSessionHint(field,value,parent)) openSession = true
     if (plainRecord(value) && claimsRelease(value)) releaseClaim = true
     if (field === 'live' && value === true) live.add('live')
-    if (cleanupUncertain(field,value,inCleanup) || cleanupFailureHint(field,value,parent)) active = releaseFailed = true
+    const cleanupFailed = cleanupFailureHint(field,value,parent)
+    if (cleanupUncertain(field,value,inCleanup) || cleanupFailed) active = releaseFailed = true
+    if (cleanupFailed) releaseDenied = true
     // Boolean contradictions veto exit even if a different projection reports release.
     if ((value === true && (field === 'running' || field === 'active')) ||
         (field === 'settled' && value !== true) ||
@@ -771,8 +775,12 @@ function evidence(report        , phase                               = 'current
       if (field === 'verdict' && parent === 'liveness') active = true
       return
     }
-    if (!LIFECYCLE_FIELDS.has(field) && !structuredOutcome(field,parent)) return
     const signal = normalizeLifecycle(value)
+    if (signal && RELEASE_REFUSAL.test(signal) &&
+        (RELEASE_REFUSAL_FIELDS.has(field) || (CLEANUP_FIELD.test(field) && !/^terminal$/i.test(field)) || structuredOutcome(field,parent))) {
+      releaseDenied = true
+    }
+    if (!LIFECYCLE_FIELDS.has(field) && !structuredOutcome(field,parent)) return
     if (field === 'liveness' || (field === 'verdict' && parent === 'liveness')) {
       if (signal === 'exited' || signal === 'live') live.add(signal)
       else active = true
@@ -810,7 +818,7 @@ function evidence(report        , phase                               = 'current
   const unsafe = invalid || contradictory || active || refused
   const conflict = unsafe || openSession || live.has('live') || reclaimable
   const canRelease = (reclaimable || live.has('live')) && (settledStage || (state && state !== 'released'))
-  return {invalid, releaseFailed:releaseFailed || releaseDenied || refused, conflict, unsafe, exited, exitOnly, settled, succeeded, state, canRelease:Boolean(canRelease),
+  return {invalid, releaseDenied, releaseFailed:releaseFailed || releaseDenied || refused, conflict, unsafe, exited, exitOnly, settled, succeeded, state, canRelease:Boolean(canRelease),
     failure:veto.failure,retryBlocked:veto.retryBlocked,grace:settledStage && currentReclaimable}
 }
 
@@ -851,8 +859,9 @@ export function requireRelease(report        , worker                           
 
 // Only fresh worker-show evidence can confirm an exit.
 export function exitConfirmed(stop        , show        ) {
+  const stopEv = evidence(stop)
   const current = evidence(show)
-  return !evidence(stop).conflict && !current.conflict && current.exited
+  return !stopEv.conflict && !stopEv.releaseDenied && !current.conflict && !current.releaseDenied && current.exited
 }
 
 function canRetry(current                             ) {
@@ -863,9 +872,36 @@ export function retryConfirmed(show        ) {
   return canRetry(evidence(show))
 }
 
+export function isAlreadySettledStop(stop        )          {
+  if (!stop || typeof stop !== 'object') return false
+  const rows = [stop, ...workerRows(stop)]
+  if (rows.some(row => row.alreadySettled === false)) return false
+  return rows.some(row => row.alreadySettled === true)
+}
+
+export function isAlreadyReleasedReceipt(report        )          {
+  if (!report || typeof report !== 'object') return false
+  const rows = [report, ...workerRows(report)]
+  if (rows.some(row => row.alreadyReleased === false && row.released !== true)) return false
+  return rows.some(row => row.alreadyReleased === true ||
+    ['state','status','releaseState','terminalState','processAction'].some(k =>
+      typeof row[k] === 'string' && /^already_?released$/i.test(row[k].trim())))
+}
+
+export function alreadySettledExitConfirmed(stop        , show        ) {
+  if (!isAlreadySettledStop(stop) && !isAlreadyReleasedReceipt(stop)) return false
+  const stopEv = evidence(stop)
+  const showEv = evidence(show)
+  if (stopEv.unsafe || stopEv.conflict || stopEv.releaseDenied ||
+      showEv.unsafe || showEv.conflict || showEv.releaseDenied) return false
+  return showEv.exited || showEv.settled
+}
+
 export function isSettledReclaimable(stop        , show        ) {
+  const stopEv = evidence(stop)
   const current = evidence(show)
-  return !current.unsafe && !evidence(stop).unsafe && (stop?.alreadySettled === true || current.canRelease)
+  if (current.unsafe || stopEv.unsafe || current.releaseDenied || stopEv.releaseDenied) return false
+  return isAlreadySettledStop(stop) || current.canRelease
 }
 
 export function researchSettlement(show        ) {
@@ -1223,7 +1259,8 @@ function cleanupFailureHint(key        , value         , parent        ) {
   if (!receiptText(key,value,parent)) return false
   const text = normalizeLifecycle(value)
   return /\b(?:(?:failed|unable|failure)\s+to|could\s+not|couldn't|cannot|can't)\s+(?:release|clean\s+up)\b/.test(text) ||
-    /\b(?:release|cleanup)\s+(?:(?:has|was|is)\s+)?(?:failed|failure|denied|unconfirmed|unsuccessful)\b/.test(text) ||
+    /\b(?:refused|denied|rejected)\s+(?:(?:the|to)\s+)?(?:release|clean\s+up|cleanup)\b/.test(text) ||
+    /\b(?:release|cleanup)\s+(?:request\s+)?(?:(?:has\s+been|has|was|is)\s+)?(?:failed|failure|denied|refused|rejected|unconfirmed|unsuccessful)\b/.test(text) ||
     /\b(?:terminal|session)\s+(?:(?:was|is|has\s+been)\s+)?not\s+(?:released|closed|cleaned)\b/.test(text)
 }
 
@@ -1635,6 +1672,182 @@ export function successful(show        , worker                                 
       : recovery + ' if the snapshot is unchanged, or run orca-wf stop ' + worker.id + ' then ' + dispatch
   }
   throw new Error(worker.role + ' worker ' + worker.id + ' ' + result.status + ': ' + result.reason + '. ' + recovery)
+}
+
+
+
+
+
+
+
+
+
+const CLASSIFY_SKIP = new Set([
+  'spec','prompt','goal','body','input','inputs','request','args','argv','command',
+  'transcript','messages','blocks','content','history','previous','previousDispatchIds',
+  'previousOrcaTaskIds','toolOutput','toolResult','tool_output','tool_result','stdout','stderr'
+])
+const CLASSIFY_BRANCHES = new Set([
+  ...WORKER_BRANCHES,'error','errors','failure','failures','lastError','last_error',
+  'diagnostics','diagnostic','detail','details','settlement','status','outcome','state','stage','phase','cause','task'
+])
+const CLASSIFY_TEXT_FIELDS = new Set([
+  'failureKind','failure_kind','stopReason','stop_reason','errorCode','error_code','code',
+  'reason','reasonCode','reason_code','failedStage','failed_stage','error','errors',
+  'failure','failures','lastError','last_error',
+  'errorMessage','error_message','failureReason','failure_reason','failureMessage','failure_message',
+  'detail','details','message','summary','diagnostic','diagnostics','cause'
+])
+const CLASSIFY_ERROR_PARENTS = new Set([
+  'error','errors','failure','failures','lastError','last_error',
+  'diagnostics','diagnostic','detail','details','cause'
+])
+const DETECT_CANCEL_BRANCHES = new Set([...WORKER_ENVELOPES,...CLASSIFY_BRANCHES])
+const TOOL_MESSAGE_TYPE = /^(?:tool[_-]?call|tool[_-]?result|tool[_-]?use|function[_-]?call|function[_-]?result)$/i
+const CANCEL_TEXT = /(?:^|[\s:(\[])(?:user[\s_-]*(?:cancel(?:l?ed|lation)?|stop(?:ped)?|abort(?:ed)?|interrupt(?:ed|ion)?)|(?:cancel(?:l?ed|lation)|aborted|interrupted)(?:[\s_-]+by[\s_-]+user)?|stopped[\s_-]+by[\s_-]+user|ecanceled|err_canceled|operation_cance(?:l|ll)ed|(?:request|task|worker|run|turn|operation|session|dispatch|execution)\s+(?:was\s+)?(?:cancel(?:l?ed)?|aborted|interrupted|stopped\s+by\s+user))(?=$|[\s.,;!?\])])/i
+const USAGE_LIMIT_FLAG = /^(?:usage_?limit(?:_?reached)?|quota_?exceeded|rate_?limit(?:ed)?)$/i
+const NOT_SIGNED_IN_FLAG = /^(?:not_?signed_?in|auth_?required|unauthenticated)$/i
+const USAGE_LIMIT_TEXT = /(?:usage[\s_-]*limit(?:[\s_-]*reached)?|quota[\s_-]*exceeded|rate[\s_-]*limit(?:ed)?|reached\s+its\s+usage\s+limit|out\s+of\s+(?:usage|quota|credits))/i
+const NOT_SIGNED_IN_TEXT = /(?:not[\s_-]*signed[\s_-]*in|auth[\s_-]*required|unauthenticated|isn['’]t\s+signed\s+in|not\s+logged\s+in|login\s+required)/i
+const START_FAILED_CODE = /^(?:start[_-]?failed|dispatch_input)$/i
+
+function isCancellationText(text        )          {
+  return CANCEL_SIGNAL.test(text.replace(/[ _-]/g,'')) || CANCEL_TEXT.test(text)
+}
+
+function detectCancellation(report        )                     {
+  let cancelled
+  const roots                       = [...workerRows(report)]
+  if (report && plainRecord(report) && !roots.includes(report)) roots.push(report)
+  if (!roots.length) return undefined
+  scanOrcaValues(roots,(value,key,parent) => {
+    if (cancelled) return
+    if (typeof value !== 'string' || !value.trim()) return
+    const text = value.trim()
+    const inErrorBranch = CLASSIFY_ERROR_PARENTS.has(parent)
+    if (!CLASSIFY_TEXT_FIELDS.has(key) && !inErrorBranch) return
+    if (isCancellationText(text)) cancelled ??= text.slice(0,240)
+  },(_owner,key,value,parent,cleanupResult) => {
+    if (confirmedCleanup(key,value,cleanupResult)) return 'skip'
+    if (key && CLASSIFY_SKIP.has(key)) return 'skip'
+    if (cancellation(key,value,parent)) {
+      cancelled ??= structuredOutcome(key,parent) ? 'cancelled' : normalizeLifecycle(value) ?? 'cancelled'
+    }
+    if (!key) return true
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return DETECT_CANCEL_BRANCHES.has(key) || CANCEL_SCOPE.test(eventName(key)) ? true : 'skip'
+    }
+    return true
+  },true)
+  return cancelled
+}
+
+function pageMessagesForFailure(page                    )                       {
+  const lists = [page?.messages, page?.result?.messages, page?.transcript?.messages, page?.result?.transcript?.messages]
+  for (const list of lists) {
+    if (Array.isArray(list)) return list.filter(plainRecord)
+  }
+  return []
+}
+
+function messageFailureTexts(msg                    )           {
+  if (msg.role === 'tool') return []
+  if (typeof msg.type === 'string' && TOOL_MESSAGE_TYPE.test(msg.type.trim())) return []
+  if (typeof msg.kind === 'string' && TOOL_MESSAGE_TYPE.test(msg.kind.trim())) return []
+  if (msg.role !== 'assistant' && msg.role !== 'system' && msg.role !== 'error') return []
+  const texts           = []
+  if (typeof msg.error === 'string' && msg.error.trim()) texts.push(msg.error.trim())
+  if (typeof msg.text === 'string' && msg.text.trim()) texts.push(msg.text.trim())
+  if (typeof msg.content === 'string' && msg.content.trim()) texts.push(msg.content.trim())
+  for (const field of ['blocks','content']) {
+    if (!Array.isArray(msg[field])) continue
+    for (const block of msg[field]) {
+      if (!plainRecord(block)) continue
+      if (typeof block.type === 'string' && TOOL_MESSAGE_TYPE.test(block.type.trim())) continue
+      if (typeof block.kind === 'string' && TOOL_MESSAGE_TYPE.test(block.kind.trim())) continue
+      if (typeof block.error === 'string' && block.error.trim()) texts.push(block.error.trim())
+      if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) texts.push(block.text.trim())
+    }
+  }
+  return texts
+}
+
+function detectPagesCancellation(pages                       )                     {
+  if (!Array.isArray(pages) || !pages.length) return undefined
+  for (const page of pages) {
+    for (const msg of pageMessagesForFailure(page)) {
+      for (const text of messageFailureTexts(msg)) {
+        if (isCancellationText(text)) return text.slice(0,240)
+      }
+    }
+  }
+  return undefined
+}
+
+export function classifyWorkerFailure(show        , pages                       )                              {
+  const cancelled = detectCancellation(show)
+  if (cancelled) return {kind:'cancelled',retryBlocked:true,safeToSwitch:false,detail:cancelled}
+  const ev = evidence(show)
+  const settled = settlement(show)
+  if (ev.succeeded && !ev.failure) return {kind:'none',retryBlocked:ev.retryBlocked,safeToSwitch:false,detail:''}
+  const pageCancelled = detectPagesCancellation(pages)
+  if (pageCancelled) return {kind:'cancelled',retryBlocked:true,safeToSwitch:false,detail:pageCancelled}
+  const safeBase = !ev.retryBlocked && !ev.unsafe && !ev.conflict && ev.exited && !ev.succeeded
+  let usageDetail
+  let authDetail
+  let startDetail
+  const roots                       = [...workerRows(show)]
+  if (show && plainRecord(show) && !roots.includes(show)) roots.push(show)
+  scanOrcaValues(roots,(value,key,parent) => {
+    if (value === true) {
+      if (USAGE_LIMIT_FLAG.test(key)) usageDetail ??= key
+      else if (NOT_SIGNED_IN_FLAG.test(key)) authDetail ??= key
+      return
+    }
+    if (typeof value !== 'string' || !value.trim()) return
+    const text = value.trim()
+    const inErrorBranch = CLASSIFY_ERROR_PARENTS.has(parent)
+    if (!CLASSIFY_TEXT_FIELDS.has(key) && !inErrorBranch) return
+    if (USAGE_LIMIT_TEXT.test(text)) usageDetail ??= text
+    else if (NOT_SIGNED_IN_TEXT.test(text)) authDetail ??= text
+    else if (((key === 'failureKind' || key === 'failure_kind' || key === 'stopReason' || key === 'stop_reason' ||
+      key === 'failedStage' || key === 'failed_stage' || key === 'stage') && START_FAILED_CODE.test(text)) ||
+      START_FAILURE_TEXT.test(text)) startDetail ??= text
+  },(_owner,key,value) => {
+    if (!key) return true
+    if (CLASSIFY_SKIP.has(key)) return 'skip'
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return CLASSIFY_BRANCHES.has(key) ? true : 'skip'
+    }
+    return true
+  },true)
+  if (!startDetail && isRetryableStartFailed(show)) startDetail = startFailureDetail(show) ?? 'startFailed'
+  if (!usageDetail && !authDetail && !startDetail && Array.isArray(pages) && pages.length &&
+      safeBase && (settled.status === 'failed' || settled.status === 'exit-only')) {
+    for (const page of pages) {
+      for (const msg of pageMessagesForFailure(page)) {
+        for (const text of messageFailureTexts(msg)) {
+          if (USAGE_LIMIT_TEXT.test(text)) usageDetail ??= text.slice(0,240)
+          else if (NOT_SIGNED_IN_TEXT.test(text)) authDetail ??= text.slice(0,240)
+          else if (START_FAILURE_TEXT.test(text)) startDetail ??= text.slice(0,240)
+        }
+      }
+    }
+  }
+  if (usageDetail) return {kind:'usageLimitReached',retryBlocked:ev.retryBlocked,safeToSwitch:safeBase,detail:usageDetail}
+  if (authDetail) return {kind:'notSignedIn',retryBlocked:ev.retryBlocked,safeToSwitch:safeBase,detail:authDetail}
+  if (startDetail) return {kind:'startFailed',retryBlocked:ev.retryBlocked,safeToSwitch:safeBase,detail:startDetail}
+  if (settled.status === 'failed' || settled.status === 'exit-only' || ev.failure) {
+    return {kind:'other',retryBlocked:ev.retryBlocked,safeToSwitch:false,detail:ev.failure ?? settled.reason}
+  }
+  return {kind:'none',retryBlocked:ev.retryBlocked,safeToSwitch:false,detail:''}
+}
+
+export function warmAntigravityCatalog(hostCall         , cwd        ) {
+  try {
+    hostCall(['agent','models','--agent','antigravity','--worktree','path:' + workspaceKey(cwd)],cwd,
+      {singleAttempt:true,deadline:Date.now() + 8000})
+  } catch { /* Best effort. The launch remains authoritative. */ }
 }
 
 export function selectorPath(selector        ) {

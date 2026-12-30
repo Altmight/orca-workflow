@@ -114,16 +114,19 @@ export function dispatch(input                          , config               ,
   }
   if (dev && (!writable.length || writable.some(x => !x.trim()))) throw new Error('Missing --writable paths')
   const assignment = sub ? 'research' : role
-  const agent = collaboration.roles[assignment]
-  if (agent === 'none') throw new Error('Disabled role: ' + assignment + '. Assign it in Triad Collaboration.')
-  if (!collaborators.some(id => id === agent)) throw new Error('Invalid agent for ' + role + ': ' + agent)
+  const overrideAgent = review && o['review-agent'] ? o['review-agent'] : undefined
+  const rawAgent = overrideAgent ?? collaboration.roles[assignment]
+  if (rawAgent === 'none') throw new Error('Disabled role: ' + assignment + '. Assign it in Triad Collaboration.')
+  if (!collaborators.some(id => id === rawAgent)) throw new Error('Invalid agent for ' + role + ': ' + rawAgent)
+  const agent = rawAgent
   const delegation = review ? o.delegation ?? 'helper-readonly' : dev && mode === 'team' ? o.delegation ?? recipe?.delegation ?? collaboration.delegation ?? 'auto' : 'forbidden'
   if (!(review ? ['helper-readonly','forbidden'] : ['auto','required','forbidden']).includes(delegation)) throw new Error('Invalid delegation')
   const profileKey = dev ? (mode === 'duo' ? 'duoDev' : 'dev') : review ? 'review' : 'research'
   const profile = config.profiles[profileKey]
-  const roleSel = collaboration.roleModels?.[assignment]
-  const selected = o.model ?? recipe?.model ?? roleSel?.model ?? profile?.model
-  let effort = (o.effort ?? recipe?.effort ?? roleSel?.effort ?? profile?.effort)?.trim() || undefined
+  const agentOverridden = Boolean(overrideAgent && overrideAgent !== collaboration.roles[assignment])
+  const roleSel = agentOverridden ? undefined : collaboration.roleModels?.[assignment]
+  const selected = o.model ?? recipe?.model ?? roleSel?.model ?? (agentOverridden ? undefined : profile?.model)
+  let effort = (o.effort ?? recipe?.effort ?? roleSel?.effort ?? (agentOverridden ? undefined : profile?.effort))?.trim() || undefined
   let effortSource = o.effort ? 'cli' : recipe?.effort ? 'recipe:' + recipe.name :
     roleSel?.effort ? collaborationSource : effort ? 'profiles.' + profileKey : undefined
   const item = parent?.item ?? o.item

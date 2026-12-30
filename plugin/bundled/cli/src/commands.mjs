@@ -16,7 +16,8 @@ import { dispatch } from './dispatch.mjs'
 import { dispatchHelper, helperDiff, recordHelperResult, retireHelpers, settleHelper, syncHelpers } from './sub-helper.mjs'
 import { resume } from './resume.mjs'
 import { advance,             } from './advance.mjs'
-import { checkWorkerIdentity, exitConfirmed, isSettledReclaimable, orca, orcaCli, requireRelease, researchSettlement, showWorker,              } from './orca-adapter.mjs'
+import { autopilot } from './autopilot.mjs'
+import { alreadySettledExitConfirmed, checkWorkerIdentity, exitConfirmed, isAlreadyReleasedReceipt, isAlreadySettledStop, isSettledReclaimable, orca, orcaCli, requireRelease, researchSettlement, showWorker,              } from './orca-adapter.mjs'
 import { assertNoHelperWriter, assertWorkerLease, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, reconcile, release, reserve, task, transaction,           } from './state.mjs'
 import { authorize, confirmResolution, manualRework } from './rework.mjs'
 import { accept, finish, recordVerdict } from './review.mjs'
@@ -43,12 +44,15 @@ function stop(id        , call         , reason        ) {
   }
   try { shown = showWorker(call,t) }
   catch (error) { failure ??= String(error) }
-  let confirmed = exitConfirmed(stopped,shown)
+  let confirmed = exitConfirmed(stopped,shown) || alreadySettledExitConfirmed(stopped,shown)
   if (!failure && !confirmed && isSettledReclaimable(stopped,shown)) {
     try {
       transaction(state => assertWorkerLease(state,t))
       const released = requireRelease(call(['worker-release',...args],t.cwd),t)
-      confirmed = exitConfirmed(released,showWorker(call,t))
+      const after = showWorker(call,t)
+      confirmed = exitConfirmed(released,after) ||
+        ((isAlreadySettledStop(stopped) || isAlreadyReleasedReceipt(released)) &&
+          alreadySettledExitConfirmed(isAlreadyReleasedReceipt(released) ? released : stopped, after))
     } catch (error) {
       failure = 'worker-release failed for ' + t.id + ': ' + String(error)
     }
@@ -355,10 +359,11 @@ export function execute(argv          , call          = orca, timing         = {
     return retiring(required('parent-task'),() => dispatchHelper(input,config,collaborationFor,call,hostCall,timing))
   }
   if (command === 'advance') return retiring(arg,() => advance(input,config,collaborationFor,call,timing,hostCall))
+  if (command === 'autopilot') return retiring(arg,() => autopilot(input,config,collaborationFor,call,timing,hostCall,(targetId,reason) => stop(targetId,call,reason)))
   if (command === 'dispatch' && arg === 'review') return retiring(required('dev-task'),() => dispatch(input,config,collaborationFor,call,hostCall))
   if (command === 'dispatch') return dispatch(input,config,collaborationFor,call,hostCall)
   if (command === 'finish') return retiring(arg,() => finish(arg,o,call,undefined,hostCall))
-  if (command === 'rework') return manualRework(arg,o,call,hostCall)
+  if (command === 'rework') return manualRework(arg,o,call,hostCall,collaborationFor)
   if (command === 'authorize-rework') return authorize(arg,required('gate'),required('reason'),call)
   if (command === 'resume') return resume(arg,call,hostCall)
   if (command === 'reconcile') return reconcile(arg,required('reason'))

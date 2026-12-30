@@ -32,13 +32,19 @@ orca-wf finish parser --json
 
 Use `orca-wf sync` for research. Supply UTF-8 goals and trusted verification commands.
 `orca-wf finish <dev-task> [--auto-rework]` accepts a verified fresh pass.
-On failure, opt into automatic feedback or run `orca-wf rework <id> --feedback <text>`.
-Alternatively, use `orca-wf advance <id> --wait --json` one stage at a time
-and inspect each action. Rework requires fresh independent review. Never accept
+On failure, opt into automatic feedback or run `orca-wf rework <id> --feedback <text>`
+(add `--agent antigravity|codex|dsh` to switch dev agents cleanly without leaking prior model IDs).
+Alternatively, use `orca-wf advance <id> --wait --json` one stage at a time, or
+run `orca-wf autopilot <id> [--max-rounds 6] [--fallback-agent <id>] [--review-fallback-agent <id>] [--auto-authorize] --json`
+for a bounded unattended dev -> review -> rework -> accept loop with single-switch
+quota/auth/startFailed recovery (never oscillating, never bypassing `writable_violation`,
+blocked verdicts, frozen locks or user cancellations).
+Rework requires fresh independent review. Never accept
 a failed or blocked review without a fresh pass on the unchanged snapshot.
 At 2/2 reworks the Leader decides autonomously whether to open a new revision
 with `orca-wf authorize-rework <id> --gate <gate-id> --reason "<reason>"`
-or escalate product scope, risk or diminishing returns to the owner. The CLI
+or escalate product scope, risk or diminishing returns to the owner (in `autopilot`,
+gate authorization happens only when `--auto-authorize` is explicitly opted in). The CLI
 automatically attempts native gate resolution. Check `orcaGateResolved` and
 reconcile `orcaGateError` separately because local authorization can succeed
 even when sync fails. The next rework starts fresh.
@@ -56,13 +62,19 @@ dev parent. If all retries are exhausted on confirmed
 `dispatch_input` `startFailed` and final release/`worker-show` verification
 confirms exit and no residuals, the CLI clears the reservation and logs
 `start-failed-clean`. Existing dev locks and rework budgets stay intact.
-For a failed reopen, wait for matching worker reads before and after release.
-After confirmed cleanup retry with `orca-wf rework <id> --fresh --feedback "..."`.
+For a failed reopen, once matching worker reads before and after release confirm
+clean release, `rework` automatically warms Antigravity's catalog (when applicable)
+and falls back once to a fresh launch (`reopen-start-failed-fallback`).
 Ambiguous evidence freezes ownership. Stop and redispatch stale reviews. Resume at most twice before
 escalating. Never restart a user-cancelled worker or duplicate a live worker.
-On stop use `orca-wf stop <id>`. Unverifiable exit freezes ownership. Reconcile
+On stop use `orca-wf stop <id>`: `alreadySettled: true` with clean settled/released
+`worker-show` evidence releases the lock without freezing, while live/openSession/contradictory
+or unverifiable exit still freezes ownership. Reconcile
 with `orca orchestration worker-list` before unfreezing. Once settled use
 `orca-wf checkpoint --cwd <abs> --summary <state> --next <checks>`.
+Item-level `Oversized transcript text/tool input was clipped.` warnings no longer reject
+an intact, strictly valid final `ORCA_WF_REVIEW_JSON` block, while truncated/malformed
+verdicts and hard clipping still fail closed.
 
 When selecting a model without effort—or launching bare `antigravity` with both
 model and effort unset—the CLI probes/warms the catalog and pins the default

@@ -25,16 +25,21 @@ launchers when script execution is restricted.
    task, goal, writable paths and --from-bot. Isolate concurrent work. Only Codex
    dev may use `orca-wf dispatch sub-research` for read-only DSH evidence under
    auto (as needed) or required (at least once). Under forbidden never delegate.
-3. Run `orca-wf advance <id> --json` one stage at a time, or use
-   `orca-wf dispatch review --dev-task <id>` for fresh independent READ-ONLY
-   review with delegation=helper-readonly, then `orca-wf finish <id>`.
+3. Run `orca-wf advance <id> --json` one stage at a time, `orca-wf autopilot <id> --max-rounds 6 [--fallback-agent <id>] [--review-fallback-agent <id>] [--auto-authorize] --json`
+   for a bounded unattended dev/review/rework/accept loop with non-oscillating
+   quota/auth/startFailed fallback, or `orca-wf dispatch review --dev-task <id>`
+   for fresh independent READ-ONLY review with delegation=helper-readonly, then
+   `orca-wf finish <id>`. Use `orca-wf rework <id> --agent <id>` to switch dev
+   agents cleanly without leaking prior model IDs.
    At 2/2 reworks, lead decides whether a new revision is worthwhile. Authorize it
-   with `orca-wf authorize-rework <id> --gate <gate-id> --reason "<reason>"`.
+   with `orca-wf authorize-rework <id> --gate <gate-id> --reason "<reason>"` (in
+   `autopilot`, opt-in `--auto-authorize` only).
    It attempts native gate resolution automatically. Check `orcaGateResolved`
    and reconcile any sync error. Escalate product scope, risk or diminishing
-   returns to the owner. Never bypass a failed or blocked review. Acceptance
-   requires a fresh pass on unchanged work. Reject duplicate JSON keys, tool
-   echoes and interrupted final turns, even if a pass fence looks complete.
+   returns to the owner. Never bypass a failed or blocked review or `writable_violation`.
+   Acceptance requires a fresh pass on unchanged work. Reject duplicate JSON keys, tool
+   echoes, truncated verdicts, hard clipping and interrupted final turns, while
+   item-level oversized clipping warnings allow an intact valid final `ORCA_WF_REVIEW_JSON`.
    Use the fifth role `helper` for repetitive tasks via
    `orca-wf dispatch sub-helper --parent-task <id> --readonly --goal "..." --wait --json`.
    Reviewers cite exit codes and file:line evidence and personally verify critical
@@ -61,11 +66,14 @@ launchers when script execution is restricted.
    worker ownership before releasing any terminal. If all retries still hit confirmed
    `dispatch_input` `startFailed` and final release/`worker-show` verification
    confirms exit and no residuals, the CLI logs `start-failed-clean`. A failed
-   rework reopen needs matching worker reads before and after release. Only after
-   confirmed cleanup, retry with `orca-wf rework <id> --fresh --feedback "..."`.
+   rework reopen needs matching worker reads before and after release; once
+   confirmed clean, `rework` automatically warms Antigravity's catalog (when
+   applicable) and falls back once to a fresh launch (`reopen-start-failed-fallback`).
    The developer keeps its lock and budget. Uncertain cleanup freezes ownership. Stop and redispatch a stale review.
    Verify ownership and limit recovery to two attempts, then escalate. Never restart
-   a user-cancelled worker. On cancellation use `orca-wf stop`. If liveness is unverifiable, freeze the
+   a user-cancelled worker. On cancellation use `orca-wf stop` (`alreadySettled: true`
+   with clean settled/released `worker-show` evidence releases the lock without
+   freezing, while live/openSession/contradictory evidence still freezes). If liveness is unverifiable, freeze the
    workspace, retain ownership and reconcile before any takeover. Use
    `orca-wf checkpoint` only after tasks settle. Verify state and permission on resume.
 
