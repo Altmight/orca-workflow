@@ -399,10 +399,28 @@ test('workspace filtering resolves parent traversals before testing path boundar
   }
 })
 
+test('config accepts missing internalSubagents but flags malformed values even for disabled profiles', () => {
+  const { internalSubagents, ...legacy } = presetProfile('team', false)
+  const read = (profile: unknown) => normalizeRuntimeConfig({collaboration:{
+    version:1,global:profile,workspaces:{project:profile,lead:profile}
+  }})
+  for (const [profile, valid] of [[legacy,true],[{...legacy,internalSubagents:'ask'},true],
+      ...['yes',true,123,null,' allow'].map(value => [{...legacy,internalSubagents:value},false])] as const) {
+    const {config,repaired} = read(profile)
+    assert.equal(repaired,!valid)
+    const store = config.collaboration!
+    for (const saved of [store.global,...Object.values(store.workspaces)]) {
+      assert.equal(saved.internalSubagents,valid && profile !== legacy ? 'ask' : 'deny')
+      assert.equal(saved.enabled,false)
+    }
+  }
+})
+
 test('legacy global, workspace and bot profiles retain presets and gain a separate Flash helper', () => {
   const legacy = (profile: typeof team) => {
     const { helper, ...roles } = profile.roles
-    return {...profile,roles,roleModels:{research:{model:'pro',effort:'high'}}}
+    const { internalSubagents, ...old } = profile
+    return {...old,roles,roleModels:{research:{model:'pro',effort:'high'}}}
   }
   const {config,repaired} = normalizeRuntimeConfig({collaboration:{
     version:1,global:legacy(team),workspaces:{'/work':legacy(duo),'bot:lead':legacy(team)}
@@ -415,5 +433,92 @@ test('legacy global, workspace and bot profiles retain presets and gain a separa
     assert.equal(p.roles.helper,'dsh')
     assert.equal(p.roleModels?.helper?.model,'deepseek-flash')
     assert.deepEqual(p.roleModels?.research,{model:'pro',effort:'high'})
+  }
+})
+
+test('workspace matrix enforces 3-phase bot and workspace alias priority regardless of key order', () => {
+  const leadHome = '/Users/test/.orca/bots/lead'
+  const off = presetProfile('team', false)
+  const custom = {
+    ...team, preset: 'custom' as const,
+    collaborators: ['antigravity', 'codex'] as ('antigravity' | 'codex')[],
+    roles: { leader: 'antigravity' as const, dev: 'codex' as const, review: 'codex' as const, research: 'none' as const, helper: 'none' as const }
+  }
+  const cases: {
+    label: string
+    workspaces: Record<string, typeof team>
+    expectedMode: 'duo' | 'team' | 'off'
+    expectedPreset: 'duo' | 'team' | 'custom'
+    expectedRoles: string
+  }[] = [
+    {
+      label: 'physical bot home beats mapped ID, bot:lead and bare lead',
+      workspaces: { lead: off, 'bot:lead': custom, ws_lead: team, [leadHome]: duo },
+      expectedMode: 'duo', expectedPreset: 'duo', expectedRoles: formatRoleChain(duo)
+    },
+    {
+      label: 'mapped non-bot workspace ID beats bot:lead and bare lead',
+      workspaces: { lead: off, 'bot:lead': custom, ws_lead: team },
+      expectedMode: 'team', expectedPreset: 'team', expectedRoles: formatRoleChain(team)
+    },
+    {
+      label: 'bot:lead beats bare lead',
+      workspaces: { lead: off, 'bot:lead': custom },
+      expectedMode: 'team', expectedPreset: 'custom', expectedRoles: formatRoleChain(custom)
+    },
+    {
+      label: 'bare lead is final fallback',
+      workspaces: { lead: off },
+      expectedMode: 'off', expectedPreset: 'team', expectedRoles: formatRoleChain(off)
+    }
+  ]
+
+  for (const withLeadPath of [false, true]) {
+    for (const c of cases) {
+      const config = fromSettings({ defaultWorkspaceMode: 'team', leadBotMode: 'team' })
+      config.workspacePaths = withLeadPath ? { lead: leadHome, ws_lead: leadHome } : { ws_lead: leadHome }
+      config.collaboration = { version: 1, global: team, workspaces: c.workspaces }
+      const { workspaceMatrix: rows } = buildWorkbenchData({}, config, null)
+      assert.equal(rows.length, 2, `${c.label} (withLeadPath=${withLeadPath}) should not emit duplicate bot rows`)
+      const leadRow = rows.find(row => row.label === 'lead')
+      assert.ok(leadRow)
+      assert.equal(leadRow.mode, c.expectedMode, `${c.label} (withLeadPath=${withLeadPath}) mode`)
+      assert.equal(leadRow.preset, c.expectedPreset, `${c.label} (withLeadPath=${withLeadPath}) preset`)
+      assert.equal(leadRow.rolesSummary, c.expectedRoles, `${c.label} (withLeadPath=${withLeadPath}) roles`)
+      assert.equal(leadRow.source, 'workspace', `${c.label} (withLeadPath=${withLeadPath}) source`)
+    }
+  }
+
+  // Non-bot workspace: canonical physical path beats mapped workspace ID regardless of key order, with no duplicates.
+  const repoConfig = fromSettings({ defaultWorkspaceMode: 'team' })
+  repoConfig.workspacePaths = { ws_repo: '/repo' }
+  repoConfig.collaboration = { version: 1, global: team, workspaces: { ws_repo: off, '/repo': duo } }
+  const { workspaceMatrix: repoRows } = buildWorkbenchData({}, repoConfig, null, [{ id: 'ws_repo', path: '/repo', name: 'Repo' }])
+  assert.equal(repoRows.length, 3)
+  assert.equal(repoRows[2].label, 'Repo')
+  assert.equal(repoRows[2].mode, 'duo')
+  assert.equal(repoRows[2].source, 'workspace')
+
+  // Non-bot workspace with only mapped workspace ID override still resolves as workspace override.
+  const mappedOnly = fromSettings({ defaultWorkspaceMode: 'team' })
+  mappedOnly.workspacePaths = { ws_repo: '/repo' }
+  mappedOnly.workspaceModes = { ws_repo: 'duo' }
+  const { workspaceMatrix: mappedRows } = buildWorkbenchData({}, mappedOnly, null, [{ id: 'ws_repo', path: '/repo', name: 'Repo' }])
+  assert.equal(mappedRows.length, 3)
+  assert.equal(mappedRows[2].mode, 'duo')
+  assert.equal(mappedRows[2].source, 'workspace')
+
+  // Round 8 regression: short bot aliases in workspacePaths.lead never leak into matrix row key or beat physical bot home.
+  for (const badPaths of [{ lead: 'lead' }, { lead: 'bot:lead' }]) {
+    const badConfig = fromSettings({ defaultWorkspaceMode: 'team', leadBotMode: 'team' })
+    badConfig.workspacePaths = badPaths
+    badConfig.collaboration = { version: 1, global: team, workspaces: { lead: off, 'bot:lead': off, [leadHome]: duo } }
+    const { workspaceMatrix: badRows } = buildWorkbenchData({}, badConfig, null)
+    const leadRow = badRows.find(row => row.label === 'lead')
+    assert.ok(leadRow)
+    assert.equal(leadRow.key, 'lead')
+    assert.equal(leadRow.mode, 'duo')
+    assert.equal(leadRow.preset, 'duo')
+    assert.equal(leadRow.source, 'workspace')
   }
 })

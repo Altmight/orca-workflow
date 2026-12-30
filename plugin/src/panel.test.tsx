@@ -84,7 +84,7 @@ test('edits all roster and role controls and saves the exact workspace profile',
     assert.deepEqual(calls, [{
       scope: 'workspace', workspaceKey: 'demo',
       profile: {
-        enabled: true, preset: 'custom', collaborators: ['antigravity', 'codex'],
+        enabled: true, preset: 'custom', internalSubagents: 'deny', collaborators: ['antigravity', 'codex'],
         roles: { leader: 'antigravity', dev: 'codex', review: 'none', research: 'codex', helper: 'none' }, delegation: 'required'
       }
     }])
@@ -107,6 +107,43 @@ test('all four original roles offer every collaborator and allow DSH leadership 
     assert.equal(ui.valueOf(select), 'dsh')
   }
 }))
+
+test('internal AGY policy remains editable in both Off scopes and follows draft, save and reset', async () => {
+  const control = { type: 'Select', label: 'AGY 内部子代理' }
+  const off = presetProfile('team', false)
+  const calls: unknown[] = []
+  let global = off
+  await fixture({
+    'triad.state.get': snapshot(null, global),
+    'triad.config.save': input => {
+      calls.push(input)
+      if (input.scope === 'global') global = input.profile
+      return snapshot(input.scope === 'workspace' ? input.profile : null, global)
+    },
+    'triad.workspace.reset': () => snapshot(null, global)
+  }, async ui => {
+    assert.equal(ui.valueOf(control), 'deny')
+    await ui.select(control, 'ask')
+    await ui.post('triad.state.changed', snapshot({ ...off, internalSubagents: 'allow' }, global))
+    assert.equal(ui.valueOf(control), 'ask')
+    await ui.select(scope, 'global')
+    assert.equal(ui.valueOf(preset), 'off')
+    assert.equal(ui.valueOf(control), 'deny')
+    await ui.select(control, 'allow')
+    await ui.press({ type: 'Button', text: '保存全局默认' })
+    await ui.select(scope, 'workspace')
+    assert.equal(ui.valueOf(control), 'ask')
+    await ui.press(save)
+    assert.deepEqual(calls, [
+      { scope: 'global', profile: { ...off, internalSubagents: 'allow' } },
+      { scope: 'workspace', workspaceKey: 'demo', profile: { ...off, internalSubagents: 'ask' } }
+    ])
+    await ui.press(reset)
+    assert.equal(ui.valueOf(control), 'allow')
+    await ui.select(preset, 'duo')
+    assert.equal(ui.valueOf(control), 'allow')
+  })
+})
 
 test('switches scopes without losing drafts, saves global and resets an override', async () => {
   const calls: unknown[] = []

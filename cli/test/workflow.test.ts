@@ -920,6 +920,460 @@ test('sync-orca skips disabled global collaboration even with a remembered leade
   assert.equal(result.globalDefaultAgent.writable,false)
 })
 
+test('plain status stdout remains byte-identical to f330e0c with and without JSON', t => {
+  const {cwd} = setup(t)
+  const run = (...args:string[]) => execFileSync(process.execPath,[
+    resolve(import.meta.dirname,'../bin/orca-wf.mjs'),'status','--workspace',cwd,...args
+  ],{cwd})
+  const text = 'off | active 0 | pending reviews 0 | rework left 0 | frozen locks 0 | '
+  assert.deepEqual(run(), Buffer.from(text + '\n'))
+  assert.deepEqual(run('--json'), Buffer.from(JSON.stringify({
+    mode:'off',active:0,pendingReviews:0,reworkRemaining:0,frozen:0,text,
+    scope:'workspace',source:'default',collaborationSource:'default'
+  }) + '\n'))
+})
+
+test('mode edits internal policy independently across global, workspace aliases and bots', t => {
+  const {cwd,bin,run} = setup(t)
+  const show = (...args:string[]) => JSON.parse(bin('mode','show',...args).stdout).collaboration
+  const ws = ['--workspace',cwd], bot = ['--bot','lead']
+  assert.equal(show(...ws).internalSubagents,'deny')
+  run('mode','set','--global','--internal-subagents','ask')
+  assert.deepEqual(show(...ws),{...presetProfile('team',false),internalSubagents:'ask',source:'global'})
+  assert.deepEqual(show(...bot),{...presetProfile('team'),internalSubagents:'ask',source:'global'})
+  updateConfig(config => {
+    config.workspacePaths.ws = cwd
+    config.workspacePaths.lead = 'lead-home'
+    config.workspaceModes[cwd] = 'team'
+    config.collaboration!.workspaces.ws = custom
+  })
+  run('mode','set','--workspace','ws','--internal-subagents','allow')
+  assert.deepEqual(show(...ws),{...custom,internalSubagents:'allow',source:'workspace'})
+  run('mode','set','duo',...bot,'--internal-subagents','deny')
+  assert.deepEqual(show(...bot),{...presetProfile('duo'),source:'workspace'})
+  run('mode','set',...bot,'--internal-subagents','ask')
+  assert.equal(loadConfig().collaboration!.workspaces['lead-home'].internalSubagents,'ask')
+  run('mode','set','off',...ws)
+  assert.deepEqual(show(...ws),{...custom,enabled:false,internalSubagents:'allow',source:'workspace'})
+  run('mode','set','team',...ws,'--internal-subagents','deny')
+  assert.deepEqual(show(...ws),{...custom,source:'workspace'})
+  run('mode','set','--global','--internal-subagents','deny')
+  assert.equal(show('--bot','scholar').internalSubagents,'deny')
+  assert.equal(show(...bot).internalSubagents,'ask')
+  run('mode','set','team','--global','--internal-subagents','ask')
+  const saved = loadConfig()
+  assert.equal(saved.collaboration!.globalSaved,undefined)
+  assert.deepEqual(saved.collaboration!.global,{...presetProfile('team'),internalSubagents:'ask'})
+  assert.deepEqual([saved.defaultWorkspaceMode,saved.leadBotMode,saved.scholarBotMode],['team','team','team'])
+  assert.equal(show(...ws).internalSubagents,'deny')
+})
+
+for (const mode of ['team','off'] as const) {
+  test('policy-only edits by physical bot home preserve the bot default of ' + mode, t => {
+    const {root,run} = setup(t)
+    if (mode === 'off') updateConfig(config => {
+      config.defaultWorkspaceMode = 'team'
+      config.leadBotMode = config.scholarBotMode = 'off'
+    })
+    for (const bot of ['lead','scholar'] as const) {
+      const home = workspaceKey(join(root,'.orca','bots',bot))
+      const before = run('mode','show','--bot',bot) as any
+      assert.equal(before.mode,mode)
+      const saved = run('mode','set','--workspace',home,'--internal-subagents','ask') as any
+      assert.equal(saved.mode,mode)
+      for (const scope of [['--bot',bot],['--workspace',home]]) {
+        const after = run('mode','show',...scope) as any
+        assert.equal(after.mode,mode)
+        assert.deepEqual(after.collaboration,{...before.collaboration,source:'workspace',internalSubagents:'ask'})
+      }
+      const config = loadConfig()
+      assert.equal(config.botOverrides[bot],mode)
+      assert.equal(config.workspaceModes[home],mode)
+      assert.equal(config.defaultWorkspaceMode,mode === 'team' ? 'off' : 'team')
+    }
+  })
+}
+
+test('policy-only edits by path migrate mapped IDs without losing Duo settings or unrelated profiles', t => {
+  const {cwd,child,run} = setup(t)
+  const duo = {...presetProfile('duo'),roleModels:{dev:{model:'saved-model',effort:'high'}}}
+  updateConfig(config => {
+    config.workspacePaths = {empty:cwd,project:cwd,other:child}
+    config.workspaceModes = {project:'duo',other:'team'}
+    config.collaboration = {version:1,global:presetProfile('team',false),workspaces:{project:duo,other:custom}}
+  })
+  const before = run('mode','show','--workspace','project') as any
+  assert.equal(before.mode,'duo')
+  const saved = run('mode','set','--workspace',cwd,'--internal-subagents','allow') as any
+  assert.equal(saved.mode,'duo')
+  for (const id of [cwd,'project','empty']) {
+    const after = run('mode','show','--workspace',id) as any
+    assert.equal(after.mode,'duo')
+    assert.deepEqual(after.collaboration,{...before.collaboration,internalSubagents:'allow'})
+  }
+  const config = loadConfig()
+  assert.deepEqual(config.workspacePaths,{empty:cwd,project:cwd,other:child})
+  assert.deepEqual(config.workspaceModes,{[cwd]:'duo',other:'team'})
+  assert.deepEqual(config.collaboration!.workspaces,{[cwd]:{...duo,internalSubagents:'allow'},other:custom})
+})
+
+test('policy-only edits resolve mode and profile aliases independently and prefer canonical overrides', t => {
+  const {cwd,run} = setup(t)
+  updateConfig(config => {
+    config.workspacePaths = {modeId:cwd,profileId:cwd}
+    config.workspaceModes = {modeId:'team'}
+    config.collaboration = {version:1,global:presetProfile('team',false),workspaces:{profileId:custom}}
+  })
+  run('mode','set','--workspace','modeId','--internal-subagents','ask')
+  assert.deepEqual(loadConfig().collaboration!.workspaces,{[cwd]:{...custom,internalSubagents:'ask'}})
+  updateConfig(config => {
+    config.workspaceModes.modeId = 'duo'
+    config.collaboration!.workspaces.profileId = presetProfile('duo')
+  })
+  run('mode','set','--workspace',cwd,'--internal-subagents','deny')
+  assert.deepEqual(loadConfig().workspaceModes,{[cwd]:'team'})
+  assert.deepEqual(loadConfig().collaboration!.workspaces,{[cwd]:custom})
+})
+
+test('policy-only edits distinguish omitted mode maps from deleted legacy overrides', t => {
+  const {cwd,run} = setup(t)
+  mkdirSync(runtimePaths().home,{recursive:true})
+  const legacy = {workspacePaths:{project:cwd},defaultWorkspaceMode:'off',
+    collaboration:{version:1,global:presetProfile('team',false),workspaces:{project:presetProfile('duo')}}}
+  for (const mode of ['duo','off']) {
+    writeFileSync(runtimePaths().config,JSON.stringify({...legacy,...(mode === 'off' && {workspaceModes:{}})}))
+    run('mode','set','--workspace',cwd,'--internal-subagents','ask')
+    assert.deepEqual(loadConfig().workspaceModes,{[cwd]:mode})
+    assert.deepEqual(loadConfig().collaboration!.workspaces,{
+      [cwd]:{...presetProfile('duo',mode !== 'off'),internalSubagents:'ask'}
+    })
+  }
+})
+
+test('mode writes restore omitted maps for every structured override and respect explicit deletions', t => {
+  const {cwd,child,run} = setup(t)
+  mkdirSync(runtimePaths().home,{recursive:true})
+  const global = {...presetProfile('team'),internalSubagents:'allow'}
+  const workspaces = {project:custom,[child]:presetProfile('duo',false),'bot:lead':presetProfile('duo'),scholar:custom}
+  const seed = {workspacePaths:{project:cwd},collaboration:{version:1,global,workspaces}}
+  for (const maps of [{}, {workspaceModes:{project:'off'}}, {botOverrides:{lead:'team'}}]) {
+    for (const edit of [['--global','--internal-subagents','allow'], ['duo','--workspace','other']]) {
+      writeFileSync(runtimePaths().config,JSON.stringify({...seed,...maps}))
+      run('mode','set',...edit)
+      const config = loadConfig()
+      assert.deepEqual(config.collaboration!.workspaces,workspaces)
+      assert.deepEqual(config.botOverrides,maps.botOverrides ?? {lead:'duo',scholar:'team'})
+      assert.equal(config.workspaceModes.project,maps.workspaceModes ? 'off' : 'team')
+      assert.equal(config.workspaceModes[child],maps.workspaceModes ? undefined : 'off')
+      if (edit[0] === 'duo') assert.equal(config.workspaceModes.other,'duo')
+    }
+  }
+})
+
+test('seeding omitted bot modes prefers a physical home over a stale short alias', t => {
+  const {root,run} = setup(t)
+  const home = workspaceKey(join(root,'.orca','bots','lead'))
+  mkdirSync(runtimePaths().home,{recursive:true})
+  const workspaces = {lead:presetProfile('team'),[home]:presetProfile('duo',false)}
+  writeFileSync(runtimePaths().config,JSON.stringify({collaboration:{version:1,global:presetProfile('team'),workspaces}}))
+  run('mode','set','--bot','lead','--internal-subagents','deny')
+  const config = loadConfig()
+  assert.deepEqual(config.botOverrides,{lead:'off'})
+  assert.deepEqual(config.collaboration!.workspaces,{[home]:workspaces[home]})
+})
+
+test('bot policy edits replace physical home overrides before the plugin discovers workspace paths', t => {
+  const {root,run,bin} = setup(t)
+  const guard = resolve(import.meta.dirname,'../../assets/agy-hooks/triad-local-guard/guard.mjs')
+  for (const bot of ['lead','scholar'] as const) {
+    const path = workspaceKey(join(root,'.orca','bots',bot))
+    const home = ['--workspace',path], named = ['--bot',bot]
+    const swarm = (cwd:string) => JSON.parse(execFileSync(process.execPath,[guard],{
+      env:{...process.env,HOME:root,USERPROFILE:root,ORCA_BOT_NAME:bot},
+      input:JSON.stringify({cwd,toolCall:{name:'swarm',args:{}}}),encoding:'utf8'
+    })).decision
+    run('mode','set','duo',...home,'--internal-subagents','allow')
+    assert.equal(swarm(path),undefined)
+    // A pre-migration disk file can contain a physical workspace with no ID mapping.
+    updateConfig(config => {
+      delete config.workspacePaths[bot]
+      delete config.botOverrides[bot]
+    })
+    run('mode','set',...named,'--internal-subagents','deny')
+    assert.equal(swarm(path),'deny')
+    assert.equal(swarm(root),'deny')
+    for (const scope of [named,home]) {
+      const show = JSON.parse(bin('mode','show',...scope).stdout)
+      assert.deepEqual([show.mode,show.collaboration.internalSubagents],['duo','deny'])
+    }
+    const config = loadConfig()
+    assert.equal(config.workspacePaths[bot],path)
+    assert.equal(config.botOverrides[bot],'duo')
+    assert.equal(config.workspaceModes[path],'duo')
+    for (const alias of [bot,'bot:' + bot]) {
+      assert.equal(config.collaboration!.workspaces[alias],undefined)
+      assert.equal(config.workspaceModes[alias],undefined)
+    }
+    run('mode','set',...home,'--internal-subagents','ask')
+    assert.equal(swarm(root),'force_ask')
+    assert.equal(JSON.parse(bin('mode','show',...named).stdout).collaboration.internalSubagents,'ask')
+    run('mode','set','off',...named,'--internal-subagents','allow')
+    assert.equal(swarm(path),undefined)
+    assert.deepEqual(loadConfig().collaboration!.workspaces[path],{...presetProfile('duo',false),internalSubagents:'allow'})
+  }
+})
+
+test('discovering a physical home preserves a custom policy profile created under a bot name', t => {
+  const {root,run} = setup(t)
+  const path = workspaceKey(join(root,'.orca','bots','lead'))
+  updateConfig(config => {
+    config.collaboration = {version:1,global:presetProfile('team',false),workspaces:{'bot:lead':custom}}
+    config.botOverrides.lead = 'team'
+  })
+  run('mode','set','--bot','lead','--internal-subagents','allow')
+  run('mode','set','--workspace',path,'--internal-subagents','deny')
+  assert.deepEqual(loadConfig().collaboration!.workspaces,{[path]:custom})
+  assert.deepEqual(loadConfig().workspaceModes,{[path]:'team'})
+})
+
+test('mode show and guard.mjs agree on unmapped physical bot homes and reverse workspace ID aliases', t => {
+  const {root,cwd,bin} = setup(t)
+  const guard = resolve(import.meta.dirname,'../../assets/agy-hooks/triad-local-guard/guard.mjs')
+  const swarm = (dir:string, extra:Record<string,string> = {}) => JSON.parse(execFileSync(process.execPath,[guard],{
+    env:{...process.env,HOME:root,USERPROFILE:root,...extra},
+    input:JSON.stringify({cwd:dir,toolCall:{name:'swarm',args:{}}}),encoding:'utf8'
+  })).decision
+  const allow = {...presetProfile('team'),internalSubagents:'allow' as const}
+  const deny = {...presetProfile('team'),internalSubagents:'deny' as const}
+
+  // Case (a): global deny + unmapped physical ~/.orca/bots/lead override set to allow (no workspacePaths.lead)
+  for (const bot of ['lead','scholar'] as const) {
+    const botHome = workspaceKey(join(root,'.orca','bots',bot))
+    updateConfig(config => {
+      config.workspacePaths = {}
+      config.workspaceModes = {}
+      config.botOverrides = {}
+      config.collaboration = {version:1,global:deny,workspaces:{[botHome]:allow}}
+    })
+    assert.equal(swarm(botHome),undefined)
+    assert.equal(swarm(botHome,{ORCA_BOT_NAME:bot}),undefined)
+    assert.equal(swarm(cwd,{ORCA_BOT_NAME:bot}),undefined)
+    for (const args of [['--bot',bot],['--workspace',botHome]]) {
+      const shown = JSON.parse(bin('mode','show',...args).stdout)
+      assert.equal(shown.collaboration.internalSubagents,'allow',args.join(' '))
+      assert.equal(shown.collaboration.source,'workspace',args.join(' '))
+    }
+    // Symmetric case: legacy 'bot:<name>' override queried by physical bot home without ORCA_BOT_NAME
+    updateConfig(config => {
+      config.collaboration = {version:1,global:deny,workspaces:{['bot:' + bot]:allow}}
+    })
+    assert.equal(swarm(botHome),undefined)
+    assert.equal(JSON.parse(bin('mode','show','--workspace',botHome).stdout).collaboration.internalSubagents,'allow')
+  }
+
+  // Case (b): global deny + mapped ID workspacePaths[id] = physicalPath with override under ID
+  const id = 'identity:wt2:parity-test'
+  updateConfig(config => {
+    config.workspacePaths = {[id]:cwd}
+    config.workspaceModes = {[id]:'duo'}
+    config.botOverrides = {}
+    config.collaboration = {version:1,global:deny,workspaces:{[id]:{...presetProfile('duo'),internalSubagents:'allow'}}}
+  })
+  assert.equal(swarm(cwd),undefined)
+  assert.equal(swarm(id),undefined)
+  for (const target of [cwd,id]) {
+    const shown = JSON.parse(bin('mode','show','--workspace',target).stdout)
+    assert.equal(shown.mode,'duo',target)
+    assert.equal(shown.source,'workspace',target)
+    assert.equal(shown.collaboration.internalSubagents,'allow',target)
+    assert.equal(shown.collaboration.source,'workspace',target)
+  }
+  // Canonical physical override still beats a stale mapped ID in both mode show and guard.mjs
+  updateConfig(config => {
+    config.workspaceModes[cwd] = 'team'
+    config.collaboration!.workspaces[cwd] = deny
+  })
+  assert.equal(swarm(cwd),'deny')
+  assert.equal(swarm(id),'deny')
+  for (const target of [cwd,id]) {
+    const shown = JSON.parse(bin('mode','show','--workspace',target).stdout)
+    assert.equal(shown.mode,'team',target)
+    assert.equal(shown.collaboration.internalSubagents,'deny',target)
+  }
+
+  // Round 5 cross-layer parity: canonical bot home beats stale lead / bot:lead, and opaque ID -> bot home agrees everywhere
+  const ask = {...presetProfile('team'),internalSubagents:'ask' as const}
+  const decisionOf = (p:string) => p === 'allow' ? undefined : p === 'ask' ? 'force_ask' : 'deny'
+  const showEnv = (extra:Record<string,string>, ...args:string[]) => JSON.parse(spawnSync(
+    process.execPath,[resolve(import.meta.dirname,'../bin/orca-wf.mjs'),'mode','show',...args,'--json'],
+    {cwd,encoding:'utf8',env:{...process.env,HOME:root,USERPROFILE:root,...extra}}
+  ).stdout).collaboration.internalSubagents
+  const leadHome = workspaceKey(join(root,'.orca','bots','lead'))
+  const botFolderId = 'folder:c624a82f-2448-43f4-95de-a0aea4e22942'
+  const cases: { label:string; paths:Record<string,string>; workspaces:Record<string,ReturnType<typeof presetProfile>>; expected:'allow'|'ask'|'deny' }[] = [
+    {
+      label:'unmapped canonical bot home beats stale lead and bot:lead',
+      paths:{}, workspaces:{[leadHome]:deny,'bot:lead':allow,lead:allow}, expected:'deny'
+    },
+    {
+      label:'mapped canonical bot home beats opaque ID, bot:lead and lead',
+      paths:{[botFolderId]:leadHome}, workspaces:{[leadHome]:deny,[botFolderId]:allow,'bot:lead':allow,lead:allow}, expected:'deny'
+    },
+    {
+      label:'opaque ID mapped to bot home beats legacy bot:lead and lead',
+      paths:{[botFolderId]:leadHome}, workspaces:{[botFolderId]:allow,'bot:lead':ask,lead:deny}, expected:'allow'
+    },
+    {
+      label:'opaque ID mapped to bot home falls back to legacy bot:lead before bare lead',
+      paths:{[botFolderId]:leadHome}, workspaces:{'bot:lead':ask,lead:allow}, expected:'ask'
+    },
+    {
+      label:'opaque ID mapped to bot home falls back to legacy bare lead',
+      paths:{[botFolderId]:leadHome}, workspaces:{lead:allow}, expected:'allow'
+    }
+  ]
+  for (const scenario of cases) {
+    updateConfig(config => {
+      config.workspacePaths = {...scenario.paths}
+      config.workspaceModes = {}
+      config.botOverrides = {}
+      config.collaboration = {version:1,global:scenario.expected === 'deny' ? allow : deny,workspaces:{...scenario.workspaces}}
+    })
+    const expectedDecision = decisionOf(scenario.expected)
+    const probes: { tag:string; cli:string; guard:string|undefined }[] = [
+      { tag:'--bot lead', cli:showEnv({},'--bot','lead'), guard:swarm(cwd,{ORCA_BOT_NAME:'lead'}) },
+      { tag:'--workspace leadHome', cli:showEnv({},'--workspace',leadHome), guard:swarm(leadHome) },
+      { tag:'--workspace lead', cli:showEnv({},'--workspace','lead'), guard:swarm('lead') },
+      { tag:'--workspace bot:lead', cli:showEnv({},'--workspace','bot:lead'), guard:swarm('bot:lead') },
+      { tag:'TRIAD_WF_WORKSPACE=lead', cli:showEnv({TRIAD_WF_WORKSPACE:'lead'}), guard:swarm(cwd,{TRIAD_WF_WORKSPACE:'lead'}) },
+      { tag:'TRIAD_WF_WORKSPACE=bot:lead', cli:showEnv({TRIAD_WF_WORKSPACE:'bot:lead'}), guard:swarm(cwd,{TRIAD_WF_WORKSPACE:'bot:lead'}) }
+    ]
+    if (scenario.paths[botFolderId]) {
+      probes.push(
+        { tag:'--workspace botFolderId', cli:showEnv({},'--workspace',botFolderId), guard:swarm(botFolderId) },
+        { tag:'TRIAD_WF_WORKSPACE=botFolderId', cli:showEnv({TRIAD_WF_WORKSPACE:botFolderId}), guard:swarm(cwd,{TRIAD_WF_WORKSPACE:botFolderId}) }
+      )
+    }
+    for (const probe of probes) {
+      assert.equal(probe.cli,scenario.expected,scenario.label + ' [cli ' + probe.tag + ']')
+      assert.equal(probe.guard,expectedDecision,scenario.label + ' [guard ' + probe.tag + ']')
+    }
+  }
+})
+
+test('mode set migrates bot aliases in strict 3-phase priority order regardless of JSON key order', t => {
+  const {root,cwd,run} = setup(t)
+  const leadHome = workspaceKey(join(root,'.orca','bots','lead'))
+  const folderId = 'folder:lead-priority-test'
+  const allowDuo = {...presetProfile('duo'),internalSubagents:'allow' as const}
+  const allowOff = {...presetProfile('duo',false),internalSubagents:'allow' as const}
+  const customDeny = {...custom,internalSubagents:'deny' as const}
+
+  // Phase 2 (mapped opaque ID) beats Phase 3 (bot:lead > lead) regardless of JSON key insertion order or selector.
+  for (const order of [
+    {lead:allowOff,'bot:lead':allowDuo,[folderId]:customDeny},
+    {'bot:lead':allowDuo,lead:allowOff,[folderId]:customDeny},
+    {[folderId]:customDeny,'bot:lead':allowDuo,lead:allowOff}
+  ]) {
+    for (const scope of [['--bot','lead'],['--workspace',folderId]]) {
+      updateConfig(config => {
+        config.workspacePaths = {[folderId]:leadHome}
+        config.workspaceModes = {lead:'off','bot:lead':'duo',[folderId]:'team'}
+        config.botOverrides = {}
+        config.collaboration = {version:1,global:presetProfile('team'),workspaces:{...order}}
+      })
+      run('mode','set',...scope,'--internal-subagents','ask')
+      const config = loadConfig()
+      assert.deepEqual(config.collaboration!.workspaces,{[leadHome]:{...custom,internalSubagents:'ask'}},scope.join(' '))
+      assert.deepEqual(config.workspaceModes,{[leadHome]:'team'},scope.join(' '))
+      assert.equal(config.botOverrides.lead,'team',scope.join(' '))
+      assert.equal(config.workspacePaths[folderId],leadHome,scope.join(' '))
+      assert.equal(config.workspacePaths.lead,leadHome,scope.join(' '))
+    }
+  }
+
+  // Phase 1 (canonical physical bot home) beats Phase 2 (mapped opaque ID) > bot:lead > lead even when lead comes first.
+  updateConfig(config => {
+    config.workspacePaths = {[folderId]:leadHome}
+    config.workspaceModes = {lead:'off','bot:lead':'duo',[folderId]:'duo',[leadHome]:'team'}
+    config.botOverrides = {}
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{
+      lead:allowOff,'bot:lead':allowDuo,[folderId]:allowDuo,[leadHome]:customDeny
+    }}
+  })
+  run('mode','set','--bot','lead','--internal-subagents','ask')
+  assert.deepEqual(loadConfig().collaboration!.workspaces,{[leadHome]:{...custom,internalSubagents:'ask'}})
+  assert.equal(loadConfig().botOverrides.lead,'team')
+
+  // Phase 3 without a physical path: bot:lead beats bare lead even when bare lead appears first.
+  updateConfig(config => {
+    config.workspacePaths = {}
+    config.workspaceModes = {lead:'duo','bot:lead':'team'}
+    config.botOverrides = {}
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{lead:allowDuo,'bot:lead':customDeny}}
+  })
+  run('mode','set','--bot','lead','--internal-subagents','ask')
+  assert.deepEqual(loadConfig().collaboration!.workspaces,{lead:{...custom,internalSubagents:'ask'}})
+  assert.deepEqual(loadConfig().workspaceModes,{lead:'team'})
+  assert.equal(loadConfig().botOverrides.lead,'team')
+
+  // seedMissingModes also respects 3-phase bot priority when botOverrides is absent on disk.
+  const {config:configFile} = runtimePaths()
+  writeFileSync(configFile,JSON.stringify({
+    workspacePaths:{[folderId]:leadHome},
+    workspaceModes:{},
+    collaboration:{version:1,global:presetProfile('team'),workspaces:{lead:allowDuo,'bot:lead':allowOff,[folderId]:customDeny}}
+  }))
+  run('mode','set','--workspace',cwd,'--internal-subagents','allow')
+  assert.equal(loadConfig().botOverrides.lead,'team')
+
+  // Round 8 regression: short bot aliases in workspacePaths[bot] / workspacePaths['bot:'+bot] must never delete or fail open over physical bot home.
+  const badPathCases: Record<string,string>[] = [
+    {lead:'lead'},
+    {lead:'bot:lead'},
+    {lead:' Bot:Lead '},
+    {'bot:lead':'lead'},
+    {'bot:lead':'bot:lead'}
+  ]
+  for (const badPaths of badPathCases) {
+    const tag = JSON.stringify(badPaths)
+    updateConfig(config => {
+      config.workspacePaths = {...badPaths}
+      config.workspaceModes = {lead:'off','bot:lead':'duo',[leadHome]:'team'}
+      config.botOverrides = {}
+      config.collaboration = {
+        version:1,
+        global:presetProfile('team'),
+        workspaces:{lead:allowOff,'bot:lead':allowDuo,[leadHome]:customDeny}
+      }
+    })
+    for (const selector of [['--bot','lead'],['--workspace','lead'],['--workspace','bot:lead'],['--workspace',leadHome]]) {
+      const shown = run('mode','show',...selector,'--json') as {collaboration:{internalSubagents:string}}
+      assert.equal(shown.collaboration.internalSubagents,'deny',tag + ' mode show ' + selector.join(' '))
+    }
+    run('mode','set','--bot','lead','--internal-subagents','ask')
+    const after = loadConfig()
+    assert.deepEqual(after.collaboration!.workspaces,{[leadHome]:{...custom,internalSubagents:'ask'}},tag + ' workspaces')
+    assert.deepEqual(after.workspaceModes,{[leadHome]:'team'},tag + ' workspaceModes')
+    assert.equal(after.botOverrides.lead,'team',tag + ' botOverrides')
+    assert.equal(after.workspacePaths.lead,leadHome,tag + ' workspacePaths.lead')
+  }
+})
+
+test('invalid internal policy, command and conflicting scopes leave no config', t => {
+  const {run,cwd} = setup(t)
+  for (const value of ['yes','ALLOW','true',' deny','allow ','']) {
+    assert.throws(() => run('mode','set','team','--internal-subagents',value),/--internal-subagents/)
+  }
+  const policy = ['--internal-subagents','allow']
+  for (const args of [['mode','set'],['mode','set','--global','--bot','lead',...policy],
+    ['mode','set','--global','--workspace',cwd,...policy],['mode','set',...policy,...policy],
+    ['mode','set','bad',...policy],['mode','show',...policy],['status',...policy]]) {
+    assert.throws(() => run(...args))
+  }
+  assert.equal(existsSync(runtimePaths().config),false)
+})
+
 test('mode and status reject mixed scopes without writes and resolve bot and workspace independently', t => {
   const {bin,cwd} = setup(t)
   process.env.ORCA_BOT_NAME = 'scholar'

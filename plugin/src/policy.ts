@@ -54,9 +54,224 @@ export function botName(value?: string | null): Bot | undefined {
   return match?.[1].toLowerCase() as Bot | undefined
 }
 
+const windowsHost = (globalThis as { process?: { platform?: string } }).process?.platform === 'win32'
+
+// Pure path canonicalization for cross-host and browser-safe comparisons.
+// Opaque Orca IDs (non-absolute strings) return '' and only match verbatim.
+export function normalizeWorkspacePath(value: string) {
+  const path = value.replaceAll('\\', '/')
+  const drive = /^[a-z]:\//i.exec(path)
+  const unc = /^\/\/([^/]+)\/+([^/]+)(?:\/|$)/.exec(path)
+  if (!drive && !path.startsWith('/')) return ''
+  const root = drive ? drive[0] : unc ? '//' + unc[1] + '/' + unc[2] + '/' : '/'
+  const segments: string[] = []
+  // The root lives outside the stack, so '..' cannot remove a drive or UNC share.
+  const tail = path.slice(drive?.[0].length ?? unc?.[0].length ?? 1)
+  for (const part of tail.split('/')) {
+    if (!part || part === '.') continue
+    if (part === '..') segments.pop()
+    else segments.push(part)
+  }
+  const result = root + segments.join('/')
+  return drive || unc || windowsHost ? result.toLowerCase() : result
+}
+
+export function isBotHomePath(value: string, bot?: Bot) {
+  const detected = /[\\/]bots[\\/]/i.test(value) ? botName(value) : undefined
+  return !!detected && (!bot || detected === bot)
+}
+
+export type WorkspaceKeyQuery = {
+  workspace?: string
+  workspaceId?: string
+  bot?: Bot
+  botHome?: string
+  canonicalize?: (value: string) => string
+}
+
+export function isShortBotAlias(value: string, bot?: Bot) {
+  const detected = botName(value)
+  return !!detected && (!bot || detected === bot) && !isBotHomePath(value, detected)
+}
+
+export type WorkspaceAliasRankOptions = {
+  canonicalKey: string
+  bot?: Bot
+  preferredId?: string
+  canonicalize?: (value: string) => string
+}
+
+// Single source of truth for 3-phase alias priority during migration/reconcile:
+// canonical physical bot home > mapped non-bot workspace IDs > bot:<name> > bare <name>.
+export function workspaceAliasRank(
+  config: RuntimeConfig,
+  alias: string,
+  options: WorkspaceAliasRankOptions
+): number {
+  const { canonicalKey, preferredId } = options
+  const canon = options.canonicalize ?? ((value: string) => normalizeWorkspacePath(value) || value)
+  const same = (a: string, b: string) =>
+    a === b || canon(a) === canon(b) ||
+    (!!normalizeWorkspacePath(a) && normalizeWorkspacePath(a) === normalizeWorkspacePath(b))
+  const targetBot = options.bot ?? resolveTargetBot(config, alias, canonicalKey, undefined, options.canonicalize)
+  if (targetBot) {
+    const botMapped = Object.hasOwn(config.workspacePaths, targetBot) && config.workspacePaths[targetBot] &&
+      !isShortBotAlias(config.workspacePaths[targetBot])
+      ? config.workspacePaths[targetBot]
+      : undefined
+    const isPhysical = (value?: string): boolean =>
+      !!value && !isShortBotAlias(value) &&
+      (isBotHomePath(value, targetBot) || (!!botMapped && same(botMapped, value)))
+    // Phase 1: canonical physical bot home (exact canonical key > equivalent spelling > other bot home).
+    if (isPhysical(alias)) return alias === canonicalKey ? 0 : same(alias, canonicalKey) ? 1 : 2
+    // Phase 3: legacy short bot aliases (bot:<name> > other prefixed short aliases > bare <name>).
+    if (isShortBotAlias(alias, targetBot)) {
+      if (alias === 'bot:' + targetBot) return 5
+      if (alias.toLowerCase() === 'bot:' + targetBot) return 6
+      if (alias === targetBot) return 8
+      if (alias.toLowerCase() === targetBot) return 9
+      return 7
+    }
+    // Phase 2: mapped non-bot workspace IDs pointing to that bot home (explicit query ID first).
+    return preferredId && alias === preferredId ? 3 : 4
+  }
+  // Non-bot workspace: canonical physical path > equivalent physical spellings > explicit ID > mapped IDs.
+  if (alias === canonicalKey) return 0
+  if (normalizeWorkspacePath(alias) && same(alias, canonicalKey)) return 1
+  if (preferredId && alias === preferredId) return 2
+  return 3
+}
+
+function mappedPath(paths: Record<string, string>, value: string | undefined, canon: (input: string) => string) {
+  if (!value) return undefined
+  if (Object.hasOwn(paths, value) && paths[value]) return paths[value]
+  const key = canon(value)
+  return Object.hasOwn(paths, key) && paths[key] ? paths[key] : undefined
+}
+
+export function resolveTargetBot(
+  config: RuntimeConfig,
+  workspace?: string,
+  workspaceId?: string,
+  bot?: Bot,
+  canonicalize?: (value: string) => string
+): Bot | undefined {
+  if (bot) return bot
+  const canon = canonicalize ?? ((value: string) => normalizeWorkspacePath(value) || value)
+  const same = (a: string, b: string) => a === b || canon(a) === canon(b)
+  const paths = config.workspacePaths
+  for (const candidate of [workspace, workspaceId]) {
+    if (!candidate) continue
+    const direct = botName(candidate)
+    if (direct) return direct
+    const mapped = mappedPath(paths, candidate, canon)
+    const mappedBot = botName(mapped)
+    if (mappedBot) return mappedBot
+    const target = mapped ?? candidate
+    const matched = (['lead', 'scholar'] as const).find(name => {
+      const botPath = Object.hasOwn(paths, name) ? paths[name] : undefined
+      return !!botPath && !isShortBotAlias(botPath) && same(botPath, target)
+    })
+    if (matched) return matched
+  }
+  return undefined
+}
+
+export function findWorkspaceKey<T>(
+  config: RuntimeConfig,
+  map: Record<string, T> | undefined,
+  query: WorkspaceKeyQuery
+): string | undefined {
+  if (!map) return undefined
+  const canon = query.canonicalize ?? ((value: string) => normalizeWorkspacePath(value) || value)
+  const same = (a: string, b: string) => a === b || canon(a) === canon(b)
+  const paths = config.workspacePaths
+  const lookup = (candidate?: string): string | undefined => {
+    if (!candidate) return undefined
+    if (Object.hasOwn(map, candidate)) return candidate
+    const normalized = canon(candidate)
+    if (Object.hasOwn(map, normalized)) return normalized
+    if (normalizeWorkspacePath(candidate)) {
+      for (const key of Object.keys(map)) if (same(key, candidate)) return key
+    }
+    return undefined
+  }
+  const targetBot = resolveTargetBot(config, query.workspace, query.workspaceId, query.bot, query.canonicalize)
+  if (targetBot) {
+    const discovered = [
+      ...Object.values(paths), ...Object.keys(map),
+      ...Object.keys(config.collaboration?.workspaces ?? {}), ...Object.keys(config.workspaceModes)
+    ].filter(path => isBotHomePath(path, targetBot))
+    const preferredDiscovered = query.botHome
+      ? [
+          ...discovered.filter(path => same(path, query.botHome!)),
+          ...discovered.filter(path => !same(path, query.botHome!))
+        ]
+      : discovered
+    const botMapped = Object.hasOwn(paths, targetBot) && paths[targetBot] && !isShortBotAlias(paths[targetBot])
+      ? paths[targetBot] : undefined
+    const isBotPhysical = (value?: string): value is string =>
+      !!value && !isShortBotAlias(value) && (isBotHomePath(value, targetBot) || (!!botMapped && same(botMapped, value)))
+    const explicitPhysical = [
+      query.workspace, mappedPath(paths, query.workspace, canon),
+      query.workspaceId, mappedPath(paths, query.workspaceId, canon)
+    ].filter(isBotPhysical)
+    const physicalCandidates = [botMapped, ...explicitPhysical, query.botHome, ...preferredDiscovered]
+      .filter((value): value is string => !!value)
+    // Phase 1: canonical physical bot home keys win over ID aliases and legacy short names.
+    for (const candidate of physicalCandidates) {
+      const mapped = mappedPath(paths, candidate, canon)
+      const hit = (mapped && !isShortBotAlias(mapped) ? lookup(mapped) : undefined) ?? lookup(candidate)
+      if (hit) return hit
+    }
+    // Phase 2: non-bot workspace IDs mapped to a bot home (explicit query IDs first, then reverse aliases).
+    for (const candidate of [query.workspace, query.workspaceId]) {
+      if (!candidate || isBotPhysical(candidate) || isShortBotAlias(candidate, targetBot)) continue
+      if (!isBotPhysical(mappedPath(paths, candidate, canon))) continue
+      const hit = lookup(candidate)
+      if (hit) return hit
+    }
+    for (const candidate of physicalCandidates) {
+      const mapped = mappedPath(paths, candidate, canon)
+      const target = canon(mapped && !isShortBotAlias(mapped) ? mapped : candidate)
+      for (const [id, value] of Object.entries(paths)) {
+        if (!value || isShortBotAlias(id, targetBot) || isShortBotAlias(value) || !same(value, target)) continue
+        const hit = lookup(id)
+        if (hit) return hit
+      }
+    }
+    // Phase 3: legacy short bot aliases (bot:<name> before bare <name>).
+    return lookup('bot:' + targetBot) ?? lookup(targetBot)
+  }
+  const lookupNonBot = (candidate?: string): string | undefined => {
+    if (!candidate) return undefined
+    const key = canon(candidate)
+    const mapped = mappedPath(paths, candidate, canon)
+    const target = mapped ? canon(mapped) : key
+    // Canonical physical keys win over mapped IDs; reverse aliases resolve pre-migration overrides.
+    for (const id of [mapped, target, key, candidate]) {
+      const found = lookup(id)
+      if (found) return found
+    }
+    for (const [id, value] of Object.entries(paths)) {
+      if (value && same(value, target)) {
+        const found = lookup(id)
+        if (found) return found
+      }
+    }
+    return undefined
+  }
+  for (const candidate of [query.workspace, query.workspaceId]) {
+    const found = lookupNonBot(candidate)
+    if (found) return found
+  }
+  return undefined
+}
+
 export function resolveMode(config: RuntimeConfig, workspace: string, bot?: Bot): Mode {
   if (bot) return config.botOverrides[bot] ?? (bot === 'lead' ? config.leadBotMode : config.scholarBotMode)
-  const value = config.workspaceModes[config.workspacePaths[workspace] ?? workspace] ?? config.workspaceModes[workspace]
+  const key = findWorkspaceKey(config, config.workspaceModes, { workspace })
+  const value = key ? config.workspaceModes[key] : undefined
   return isMode(value) ? value : config.defaultWorkspaceMode
 }
 

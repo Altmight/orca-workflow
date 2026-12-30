@@ -172,7 +172,17 @@ orca-wf status
 
 指定模型但未设置 effort，或以默认设置启动 `antigravity`（模型与 effort 均未指定）时，CLI 会先探测并预热模型目录：对裸 `antigravity` 自动锁定默认模型并显式传入安全默认 effort（依次优先 `high`、`medium`、`low`，保留显式指定且受支持的 `xhigh`），任务记录为 `effortSource: "model-default"`。目录不可用、返回空列表或默认模型无可选档位时优雅降级并省略对应参数；Codex/DSH 默认模型行为保持不变。
 
-CLI 的 `mode set` 仅接受 `team`、`duo`、`off`。**CUSTOM 在侧栏设置**。下例把当前目录的绝对路径作为工作区，请在目标项目根目录执行。`"$PWD"` 在 PowerShell、Bash 和 Zsh 中均可使用。
+**AGY 内部子代理** 在「当前工作区」和「全局默认」中均可修改，OFF 时也生效。默认「禁止」拦截 `invoke_subagent`、`define_subagent`、`run_workflow` 和 `swarm`，仅放行 `invoke_subagent` 调用 `image-generator`，定义同名代理仍受限。「每次询问确认」需逐次获得所有者批准，「允许调用」放行原生委派。修改子代理的操作和 `send_message` 也受该策略约束，子代理回复根会话时可直接发送。
+
+已启用的新版 `triad-local-guard` 每次调用都会读取配置，保存后立即生效，无需重启 Bot。可用 `node scripts/doctor.mjs --json` 核对守卫是否启用及三个文件的 SHA-256。工作区或 Bot 覆盖优先于全局默认。可单独修改策略，用 `mode show --json` 查看 `collaboration.internalSubagents`。
+
+```sh
+orca-wf mode set --global --internal-subagents deny
+orca-wf mode set --bot lead --internal-subagents ask
+orca-wf mode set --workspace "$PWD" --internal-subagents deny
+```
+
+CLI 的 `mode set` 可指定 `team`、`duo`、`off`。**CUSTOM 在侧栏设置**。下例把当前目录的绝对路径作为工作区，请在目标项目根目录执行。`"$PWD"` 在 PowerShell、Bash 和 Zsh 中均可使用。
 
 ```sh
 orca-wf mode set team --workspace "$PWD"

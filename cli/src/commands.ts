@@ -1,7 +1,10 @@
 import { join } from 'node:path'
-import { botName, isMode, resolveMode, type Bot } from '../../plugin/src/policy.ts'
-import { loadConfig, locked, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
-import { resolveRuntimeCollaboration, type RuntimeContext } from '../../plugin/src/collaboration.ts'
+import { botName, findWorkspaceKey, isMode, isShortBotAlias, resolveMode, resolveTargetBot, workspaceAliasRank, type Bot, type RuntimeConfig } from '../../plugin/src/policy.ts'
+import { botHomeKey, botWorkspacePath, isMap, loadConfig, locked, updateConfig, workspaceKey } from '../../plugin/src/runtime.ts'
+import {
+  deriveMode, isInternalSubagentPolicy, normalizeStore, profileFromMode,
+  resolveRuntimeCollaboration, type RuntimeContext
+} from '../../plugin/src/collaboration.ts'
 import { taskBot } from '../../plugin/src/hierarchy.ts'
 import { scopedTreeMetadata, statusTree } from './status-tree.ts'
 import type { State } from './state.ts'
@@ -129,6 +132,87 @@ function summary(tasks: Task[], mode: string) {
   return {mode, active:active.length, pendingReviews:pending, reworkRemaining:remaining, frozen, text}
 }
 
+// updateConfig writes both legacy maps. On restart a missing key in a saved
+// map means deletion, so seed omitted maps for *all* profiles before editing
+// one scope. Never backfill a supplied map, even if it is empty.
+function seedMissingModes(config: RuntimeConfig, source: unknown) {
+  if (!config.collaboration || !isMap(source)) return
+  const workspacesMissing = !Object.hasOwn(source, 'workspaceModes')
+  const botsMissing = !Object.hasOwn(source, 'botOverrides')
+  if (!workspacesMissing && !botsMissing) return
+
+  const { workspaces } = normalizeStore(config.collaboration, config.defaultWorkspaceMode)
+  const homes = {lead:botWorkspacePath(config, 'lead'), scholar:botWorkspacePath(config, 'scholar')}
+  const botRanks = new Map<Bot, number>()
+  for (const [key, profile] of Object.entries(workspaces)) {
+    const mapped = Object.hasOwn(config.workspacePaths, key) ? config.workspacePaths[key] : undefined
+    const path = mapped && !isShortBotAlias(mapped) ? mapped : key
+    const bot = resolveTargetBot(config, key, path, undefined, workspaceKey) ??
+      (['lead','scholar'] as const).find(name => homes[name] && workspaceKey(homes[name]!) === workspaceKey(path))
+    const mode = deriveMode(profile)
+    // Follow the same 3-phase bot priority as the worker and guard.
+    if (bot && botsMissing) {
+      const canonicalKey = homes[bot] ? workspaceKey(homes[bot]!) : bot
+      const rank = workspaceAliasRank(config, key, { canonicalKey, bot, canonicalize: workspaceKey })
+      const currentRank = botRanks.get(bot)
+      if (currentRank === undefined || rank < currentRank) {
+        const modeKey = !workspacesMissing
+          ? findWorkspaceKey(config, config.workspaceModes, { workspace: key, bot, botHome: botHomeKey(bot), canonicalize: workspaceKey })
+          : undefined
+        const saved = modeKey ? config.workspaceModes[modeKey] : undefined
+        config.botOverrides[bot] = isMode(saved) ? saved : mode
+        botRanks.set(bot, rank)
+      }
+    }
+    if (workspacesMissing) {
+      const mirrored = bot && !botsMissing ? config.botOverrides[bot] : mode
+      if (isMode(mirrored)) config.workspaceModes[key] = mirrored
+    }
+  }
+}
+
+// Resolve the selector under the write lock. The mode and profile may have
+// been saved under different IDs before the plugin learned the physical path.
+function policyWorkspace(config: RuntimeConfig, context: string, bot?: Bot) {
+  const paths = config.workspacePaths
+  const mappedContext = Object.hasOwn(paths, context) ? paths[context] : undefined
+  const workspace = workspaceKey(mappedContext && !isShortBotAlias(mappedContext) ? mappedContext : context)
+  const target = resolveTargetBot(config, workspace, context, bot, workspaceKey)
+  let key = workspace
+  const candidates = new Set<string>()
+  if (target) {
+    const path = botWorkspacePath(config, target) ??
+      (!bot && !isShortBotAlias(workspace) ? workspace : undefined)
+    if (path) paths[target] = workspaceKey(path)
+    else if (Object.hasOwn(paths, target) && isShortBotAlias(paths[target])) delete paths[target]
+    key = path ? paths[target] : target
+    candidates.add('bot:' + target)
+    candidates.add(target)
+  }
+  candidates.add(key)
+  if (!bot) candidates.add(context)
+  for (const [id, path] of Object.entries(paths)) {
+    if (path !== key && workspaceKey(path) !== key) continue
+    paths[id] = key
+    candidates.add(id)
+  }
+  for (const existing of [
+    ...Object.keys(config.workspaceModes),
+    ...Object.keys(config.collaboration?.workspaces ?? {})
+  ]) {
+    if (existing === key || workspaceKey(existing) === key) candidates.add(existing)
+    else if (target && resolveTargetBot(config, existing, undefined, undefined, workspaceKey) === target) {
+      candidates.add(existing)
+    }
+  }
+  const preferredId = !bot ? context : undefined
+  const aliases = [...candidates].sort((a, b) =>
+    workspaceAliasRank(config, a, { canonicalKey: key, bot: target, preferredId, canonicalize: workspaceKey }) -
+    workspaceAliasRank(config, b, { canonicalKey: key, bot: target, preferredId, canonicalize: workspaceKey })
+  )
+  return {key, target, aliases}
+}
+
 export function execute(argv: string[], call: Adapter = orca, timing: Timing = {}, hostCall = orcaCli) {
   const input = parse(argv)
   const {positionals:[command, arg, value], options:o, required} = input
@@ -151,8 +235,11 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   const envId = process.env.ORCA_WF_WORKSPACE || process.env.TRIAD_WF_WORKSPACE
   const envMode = process.env.ORCA_WF_MODE || process.env.TRIAD_WF_MODE
   const context = workspaceKey(o.workspace || envId || process.cwd())
-  const workspace = config.workspacePaths[context] ?? context
+  const mappedContext = Object.hasOwn(config.workspacePaths, context) ? config.workspacePaths[context] : undefined
+  const workspace = mappedContext && !isShortBotAlias(mappedContext) ? mappedContext : context
   const contextFor = (cwd: string, parent?: Task): RuntimeContext & {source:string} => {
+    const modeKeyFor = (ws: string, id?: string) =>
+      findWorkspaceKey(config, config.workspaceModes, { workspace: ws, workspaceId: id, canonicalize: workspaceKey })
     // Preserve the original selector across worker environments. The source
     // alone can be global even when the parent was dispatched under a bot.
     if (parent && !o.bot && !o.workspace) {
@@ -161,32 +248,36 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
       const workspaceId = parent.collaborationWorkspaceId
       if (workspaceId || parent.collaborationSource === 'workspace') {
         const key = workspaceId ?? cwd
-        const fromEnv = envId === key && isMode(envMode) && config.workspaceModes[cwd] === undefined &&
-          config.workspaceModes[key] === undefined && (config.workspacePaths[key] ?? workspaceKey(process.cwd())) === cwd
+        const fromEnv = envId === key && isMode(envMode) && !modeKeyFor(cwd, workspaceId) &&
+          (config.workspacePaths[key] ?? workspaceKey(process.cwd())) === cwd
         return {workspace:cwd,workspaceId,mode:fromEnv ? envMode : resolveMode(config,key),source:fromEnv ? 'environment' : 'workspace'}
       }
     }
     const workspaceId = cwd === workspace || (envId && cwd === workspaceKey(process.cwd())) ? context : undefined
-    const bot = botName(o.bot) ?? botName(process.env.ORCA_BOT_NAME) ?? botName(envId) ??
-      botName(config.workspacePaths[envId ?? '']) ?? botName(process.cwd())
-    if (bot && !o.workspace && (o.bot || o['from-bot'] || config.workspaceModes[cwd] === undefined ||
+    const explicitBot = o.workspace ? resolveTargetBot(config, cwd, context, undefined, workspaceKey) : undefined
+    const bot = explicitBot ?? (!o.workspace ? (botName(o.bot) ?? botName(process.env.ORCA_BOT_NAME) ??
+      resolveTargetBot(config, cwd, envId, undefined, workspaceKey) ?? botName(process.cwd())) : undefined)
+    if (bot && (explicitBot || o.bot || o['from-bot'] || !modeKeyFor(cwd) ||
         cwd === workspace || cwd === workspaceKey(process.cwd()))) {
-      return {workspace:cwd, bot, mode:resolveMode(config,cwd,bot),source:config.botOverrides[bot] ? 'bot:' + bot : 'default'}
+      return {workspace:cwd, workspaceId:explicitBot ? workspaceId : undefined, bot, mode:resolveMode(config,cwd,bot),source:config.botOverrides[bot] ? 'bot:' + bot : 'default'}
     }
-    if (!o.workspace && envId && config.workspaceModes[envId] && workspaceKey(process.cwd()) === cwd &&
-        !config.workspaceModes[cwd]) return {workspace:cwd, workspaceId:envId, mode:resolveMode(config,envId),source:'workspace'}
-    if (!o.workspace && envId && isMode(envMode) && config.workspaceModes[cwd] === undefined &&
-        config.workspaceModes[envId] === undefined && (config.workspacePaths[envId] ?? workspaceKey(process.cwd())) === cwd) {
+    if (!o.workspace && envId && workspaceKey(process.cwd()) === cwd && !modeKeyFor(cwd) &&
+        modeKeyFor(envId)) return {workspace:cwd, workspaceId:envId, mode:resolveMode(config,envId),source:'workspace'}
+    if (!o.workspace && envId && isMode(envMode) && !modeKeyFor(cwd, envId) &&
+        (config.workspacePaths[envId] ?? workspaceKey(process.cwd())) === cwd) {
       return {workspace:cwd, workspaceId:envId, mode:envMode,source:'environment'}
     }
     const key = workspaceId && config.workspacePaths[workspaceId] === cwd ? workspaceId : cwd
-    return {workspace:cwd, workspaceId, mode:resolveMode(config,key),
-      source:config.workspaceModes[cwd] || config.workspaceModes[key] ? 'workspace' : 'default'}
+    const matchedModeKey = modeKeyFor(key, workspaceId)
+    return {workspace:cwd, workspaceId, mode:matchedModeKey ? config.workspaceModes[matchedModeKey] : resolveMode(config,key),
+      source:matchedModeKey ? 'workspace' : 'default'}
   }
   const modeFor = (cwd: string) => contextFor(cwd).mode
   const collaborationFor = (cwd: string, parent?: Task) => {
     const ctx = contextFor(cwd,parent)
-    const resolved = resolveRuntimeCollaboration(config,ctx)
+    const resolved = resolveRuntimeCollaboration(config,{
+      ...ctx, botHome:ctx.bot ? botHomeKey(ctx.bot) : undefined, canonicalize:workspaceKey
+    })
     const scope = ctx.bot ? 'bot:' + ctx.bot : 'workspace'
     const collaborationSource = resolved.hasWorkspaceOverride ? scope :
       config.collaboration && !(ctx.bot && config.collaboration.globalSaved === false) ? 'global' : 'default'
@@ -200,13 +291,53 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   if (command === 'mode') {
     const bot = o.bot as Bot | undefined
     if (arg === 'set') {
-      if (!isMode(value)) throw new Error('Expected team, duo or off')
-      updateConfig(current => {
-        if (bot) current.botOverrides[bot] = value
-        else current.workspaceModes[workspace] = value
+      const policy = o['internal-subagents']
+      if (policy !== undefined && !isInternalSubagentPolicy(policy)) throw new Error('Expected --internal-subagents deny, ask or allow')
+      if (!isMode(value) && (value !== undefined || !policy)) throw new Error('Expected team, duo or off')
+      const scope = o.global ? 'global' : bot ? 'bot:' + bot : 'workspace'
+      const updated = updateConfig((current, source) => {
+        seedMissingModes(current, source)
+        // Keep mode-only edits on the legacy maps.
+        if (!o.global && !policy) {
+          if (bot) current.botOverrides[bot] = value
+          else current.workspaceModes[workspace] = value
+          return
+        }
+        const store = current.collaboration ??= { ...normalizeStore(null, current.defaultWorkspaceMode), globalSaved:false }
+        if (o.global) {
+          if (value) {
+            store.global = profileFromMode(value, store.global)
+            delete store.globalSaved
+            current.defaultWorkspaceMode = current.leadBotMode = current.scholarBotMode = value
+          }
+          if (policy) store.global.internalSubagents = policy
+          return
+        }
+        const {key,target,aliases} = policyWorkspace(current, context, bot)
+        // Migrate each map independently in strict 3-phase priority order before
+        // resolving the effective profile, retaining the ID-to-path mappings.
+        const modeWinner = aliases.find(alias => Object.hasOwn(current.workspaceModes,alias))
+        const profileWinner = aliases.find(alias => Object.hasOwn(store.workspaces,alias))
+        const migratedMode = modeWinner ? current.workspaceModes[modeWinner] : undefined
+        const migratedProfile = profileWinner ? store.workspaces[profileWinner] : undefined
+        for (const alias of aliases) {
+          if (alias === key) continue
+          delete store.workspaces[alias]
+          delete current.workspaceModes[alias]
+        }
+        if (migratedMode !== undefined) current.workspaceModes[key] = migratedMode
+        if (migratedProfile !== undefined) store.workspaces[key] = migratedProfile
+        const mode = value ?? (target && current.botOverrides[target]) ?? current.workspaceModes[key] ??
+          resolveMode(current, key, target)
+        const {profile} = resolveRuntimeCollaboration(current, {
+          workspace:key, bot:target, mode, botHome:target ? botHomeKey(target) : undefined, canonicalize:workspaceKey
+        })
+        if (target) current.botOverrides[target] = mode
+        current.workspaceModes[key] = mode
+        store.workspaces[key] = { ...profile, internalSubagents:policy }
       })
-      const scope = bot ? 'bot:' + bot : 'workspace'
-      return {workspace,bot,mode:value,scope,source:scope}
+      const mode = o.global ? updated.defaultWorkspaceMode : resolveMode(updated, context, bot)
+      return {workspace,bot,mode,scope,source:scope,...(policy && {internalSubagents:policy})}
     }
     if (arg && arg !== 'show') throw new Error('Expected mode show or set')
     return {workspace,bot,...modeInfo()}
@@ -239,7 +370,8 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
     // reconciliation so another bot's workers and alerts stay untouched.
     const inScope = o.tree && o.bot ? (t: Task, state: State) => {
       const bot = taskBot(t, state.tasks)
-      const path = config.workspacePaths[o.bot]
+      const mapped = Object.hasOwn(config.workspacePaths, o.bot) ? config.workspacePaths[o.bot] : undefined
+      const path = mapped && !isShortBotAlias(mapped) ? mapped : undefined
       return bot ? bot === o.bot : !!path && inWorkspace(t, path)
     } : undefined
     const result = reconcileActiveResearch(call,o.workspace ? workspace : undefined,inScope)

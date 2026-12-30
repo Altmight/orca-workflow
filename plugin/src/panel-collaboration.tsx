@@ -4,7 +4,7 @@ import {
 } from 'orca'
 import {
   helperModel, missingTeamReviewer, applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, retainAssignedModels, collaborators, eligible, names, presetProfile,
-  type CollaborationProfile, type DelegationPolicy, type Role, type RoleAgent
+  type CollaborationProfile, type DelegationPolicy, type InternalSubagentPolicy, type Role, type RoleAgent
 } from './collaboration'
 import type { PanelStateSnapshot, Scope, SyncOrcaPreview, AgentModelsState } from './protocol'
 import { flashModel } from './models'
@@ -135,9 +135,16 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
     ]} onChange={value => {
       if (value === 'off') edit({ ...profile, enabled: false })
       else if (value === profile.preset) edit({ ...profile, enabled: true })
-      else if (value === 'team' || value === 'duo') edit(retainAssignedModels(profile, presetProfile(value)))
-      else edit({ ...profile, enabled: true, preset: 'custom' })
+      else if (value === 'team' || value === 'duo') {
+        edit(retainAssignedModels(profile, { ...presetProfile(value), internalSubagents: profile.internalSubagents }))
+      } else edit({ ...profile, enabled: true, preset: 'custom' })
     }} />
+    <Select label="AGY 内部子代理" value={profile.internalSubagents} disabled={busy} options={[
+      { value: 'deny', label: '禁止（仅放行图片生成）' },
+      { value: 'ask', label: '每次询问确认' },
+      { value: 'allow', label: '允许调用' }
+    ]} onChange={value => edit({ ...profile, internalSubagents: value as InternalSubagentPolicy })} />
+    <Text muted size="sm">保存后 triad-local-guard 立即生效。「禁止」会拦截 invoke_subagent、define_subagent、run_workflow 和 swarm，仅放行 invoke_subagent 调用 image-generator。</Text>
     {profile.enabled && <Card title="参与协作者">
       <Stack gap="md">
         <Stack gap="sm">

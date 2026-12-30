@@ -490,6 +490,31 @@ for (const manager of ['pnpm','npm']) test('doctor detects partial hooks and rep
   assert.ok(installs[1].includes('dsh-hooks-claude-code@'+(version[1] || '2.3.4')))
 })
 
+test('doctor requires an enabled guard and byte-identical hook files', t => {
+  const {run,put,read} = fixture(t)
+  const inspect = () => run('doctor').checks.find(c => c.name === 'triad-local-guard')
+  const enable = (enabled: unknown) => put('agy/config.json',JSON.stringify({plugins:{'triad-local-guard':{enabled}}}))
+  run('bootstrap','--apply')
+  enable(true)
+  assert.equal(inspect().ok,true)
+  for (const enabled of [false,'true',undefined]) {
+    enable(enabled)
+    const check = inspect()
+    assert.deepEqual([check.ok,check.enabled,check.drift],[false,false,false])
+  }
+  enable(true)
+  for (const name of ['guard.mjs','hooks.json','plugin.json']) {
+    const file = 'agy/plugins/triad-local-guard/' + name
+    const original = read(file)
+    put(file,original + ' ')
+    const check = inspect()
+    assert.deepEqual([check.ok,check.enabled,check.drift],[false,true,true])
+    assert.deepEqual(check.files.filter(f => f.drift).map(f => f.name),[name])
+    assert.equal(read(file),original + ' ')
+    put(file,original)
+  }
+})
+
 test('doctor compares template hashes without overwriting customizations', t => {
   const {put,run,read} = fixture(t)
   const lead = 'orca/bots/lead/SOUL.md'

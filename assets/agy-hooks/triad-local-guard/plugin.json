@@ -1,5 +1,5 @@
 {
   "name": "triad-local-guard",
   "version": "1.0.0",
-  "description": "Ask before native delegation and large blind code reads."
+  "description": "Enforce Triad's internal AGY delegation policy and ask before large blind code reads."
 }

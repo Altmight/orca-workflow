@@ -140,9 +140,19 @@ await main({fix:{type:'boolean'},'dsh-version':{type:'string'}}, async (flags,fi
     return {ok:matches.some(item => item && item.enabled !== false && item.status !== 'disabled')}
   })
   for (const name of skills) check(name,() => ({ok:existsSync(join(agents,'skills',name,'SKILL.md'))}))
-  check('triad-local-guard',() => ({ok:existsSync(join(targets.guard,'guard.mjs'))}))
-  for (const name of ['lead','scholar']) check(name,() => ({ok:existsSync(join(bot(name),'SOUL.md'))}))
   const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
+  check('triad-local-guard',() => {
+    const enabled = json(targets.agy).plugins?.['triad-local-guard']?.enabled === true
+    const files = ['guard.mjs','hooks.json','plugin.json'].map(name => {
+      const expected = hash(join(assets,'agy-hooks','triad-local-guard',name))
+      const path = join(targets.guard,name)
+      const actual = existsSync(path) ? hash(path) : null
+      return {name,expected,actual,drift:expected !== actual}
+    })
+    const drift = files.some(file => file.drift)
+    return {ok:enabled && !drift,enabled,drift,files}
+  })
+  for (const name of ['lead','scholar']) check(name,() => ({ok:existsSync(join(bot(name),'SOUL.md'))}))
   for (const [template,installed] of [
     ['bots/lead/SOUL.md',targets.lead],
     ['skills/orca-triad-workflow/SKILL.md',join(targets['skills/orca-triad-workflow'],'SKILL.md')]

@@ -1,4 +1,4 @@
-import { collaborators, normalizeStore, type CollaborationProfile, type CollaborationStore } from './collaboration.ts'
+import { collaborators, DEFAULT_INTERNAL_SUBAGENTS, normalizeStore, type CollaborationProfile, type CollaborationStore } from './collaboration.ts'
 import { fromSettings, isMode, type RuntimeConfig } from './policy.ts'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -29,6 +29,9 @@ const savedAgents = new Set<unknown>([...collaborators, ...legacyAgents])
 function matchesProfile(input: unknown, profile: CollaborationProfile) {
   if (matches(input, profile)) return true
   if (!isRecord(input) || !isRecord(input.roles) || !Array.isArray(input.collaborators)) return false
+  if (!Object.hasOwn(input, 'internalSubagents')) {
+    return matchesProfile({ ...input, internalSubagents: DEFAULT_INTERNAL_SUBAGENTS }, profile)
+  }
   if (!Object.hasOwn(input.roles, 'helper') && Object.hasOwn(input.roles, 'leader')) {
     // Only fill the new fields. Other malformed metadata must still trigger repair.
     const models = input.roleModels === undefined || isRecord(input.roleModels)

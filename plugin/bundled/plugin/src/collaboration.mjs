@@ -1,4 +1,4 @@
-
+import { findWorkspaceKey, resolveTargetBot,                              } from './policy.mjs'
 
 export const collaborators = ['antigravity', 'codex', 'dsh']
 export const helperAgents = [...collaborators, 'claude']
@@ -12,6 +12,12 @@ export function helperSelection(profile                      ) {
 }
 
 
+
+
+export const DEFAULT_INTERNAL_SUBAGENTS                         = 'deny'
+export function isInternalSubagentPolicy(value         )                                  {
+  return value === 'deny' || value === 'ask' || value === 'allow'
+}
 
 
 
@@ -50,17 +56,18 @@ export const eligible                                 = {
 
 export function presetProfile(preset                , enabled = true)                       {
   return preset === 'duo' ? {
-    enabled, preset, collaborators: ['antigravity', 'dsh'],
+    enabled, preset, internalSubagents: DEFAULT_INTERNAL_SUBAGENTS, collaborators: ['antigravity', 'dsh'],
     roles: { leader: 'antigravity', dev: 'dsh', review: 'none', research: 'dsh', helper: 'dsh' }, delegation: 'forbidden'
   } : {
-    enabled, preset, collaborators: [...collaborators],
+    enabled, preset, internalSubagents: DEFAULT_INTERNAL_SUBAGENTS, collaborators: [...collaborators],
     roles: { leader: 'antigravity', dev: 'codex', review: 'codex', research: 'dsh', helper: 'dsh' }, delegation: 'auto'
   }
 }
 
 export function profileFromMode(mode      , fallback = presetProfile('team'))                       {
   const remembered = { ...normalizeProfile(fallback), enabled: mode !== 'off' }
-  return mode === 'off' || deriveMode(remembered) === mode ? remembered : presetProfile(mode)
+  return mode === 'off' || deriveMode(remembered) === mode ? remembered
+    : { ...presetProfile(mode), internalSubagents: remembered.internalSubagents }
 }
 
 function record(input         )                          {
@@ -105,6 +112,8 @@ export function retainAssignedModels(previous                      , next       
 export function normalizeProfile(input         , fallback = presetProfile('team'))                       {
   const data = record(input)
   const enabled = typeof data.enabled === 'boolean' ? data.enabled : fallback.enabled
+  const internalSubagents = isInternalSubagentPolicy(data.internalSubagents)
+    ? data.internalSubagents : DEFAULT_INTERNAL_SUBAGENTS
   const preset = data.preset === 'team' || data.preset === 'duo' || data.preset === 'custom'
     ? data.preset : fallback.preset
   const saved = record(data.roles)
@@ -112,6 +121,7 @@ export function normalizeProfile(input         , fallback = presetProfile('team'
     ? { ...record(data.roleModels), helper: { model: helperModel } } : data.roleModels
   if (preset !== 'custom') {
     const profile = presetProfile(preset, enabled)
+    profile.internalSubagents = internalSubagents
     if (saved.helper === 'none' || helperAgents.some(id => id === saved.helper)) profile.roles.helper = saved.helper
     return withModels(profile, models)
   }
@@ -135,7 +145,7 @@ export function normalizeProfile(input         , fallback = presetProfile('team'
   }
   const { delegation } = data
   return withModels({
-    enabled, preset, collaborators: roster,
+    enabled, preset, internalSubagents, collaborators: roster,
     roles: { leader: assign('leader'), dev: assign('dev'), review: assign('review'), research: assign('research'), helper: assign('helper') },
     delegation: delegation === 'auto' || delegation === 'required' || delegation === 'forbidden'
       ? delegation : fallback.delegation
@@ -209,19 +219,28 @@ export function resolveCollaboration(params
 
 
 
+
+
+
+
+
+
+
 export function resolveRuntimeCollaboration(config               , context                )                        {
-  const { workspace, workspaceId, bot, mode } = context
+  const { workspace, workspaceId, bot, mode, botHome, canonicalize } = context
   if (!config.collaboration) {
     return { profile: profileFromMode(mode), mode, source: 'global', hasWorkspaceOverride: false }
   }
   const store = normalizeStore(config.collaboration, config.defaultWorkspaceMode)
-  if (bot && config.collaboration.globalSaved === false) {
-    store.global = profileFromMode(bot === 'lead' ? config.leadBotMode : config.scholarBotMode)
+  const targetBot = resolveTargetBot(config, workspace, workspaceId, bot, canonicalize)
+  if (targetBot && config.collaboration.globalSaved === false) {
+    const defaults = profileFromMode(targetBot === 'lead' ? config.leadBotMode : config.scholarBotMode)
+    store.global = { ...defaults, internalSubagents: store.global.internalSubagents }
   }
-  // The plugin migrates short bot names to physical paths once focus supplies one.
-  const keys = bot ? ['bot:' + bot, config.workspacePaths[bot], bot]
-    : [workspace, config.workspacePaths[workspace], workspaceId]
-  const workspaceKey = keys.find(key => key && Object.hasOwn(store.workspaces, key))
+  // Match canonical physical keys, unmapped bot homes, and reverse workspacePaths aliases.
+  const workspaceKey = findWorkspaceKey(config, store.workspaces, {
+    workspace, workspaceId, bot: targetBot, botHome, canonicalize
+  })
   const resolved = resolveCollaboration({ store, workspaceKey, fallbackMode: mode })
   const matched = resolved.profile
   const profile = mode === 'off' ? { ...matched, enabled: false }
@@ -248,9 +267,11 @@ export function formatPromptPolicyAddendum({ profile, mode }                    
   if (!profile.enabled || mode === 'off') return null
   const defaults = presetProfile(mode)
   const { leader, dev, review, research } = profile.roles
-  if (profile.delegation === defaults.delegation && profile.collaborators.join() === defaults.collaborators.join() &&
+  if (profile.internalSubagents === DEFAULT_INTERNAL_SUBAGENTS &&
+      profile.delegation === defaults.delegation && profile.collaborators.join() === defaults.collaborators.join() &&
       leader === defaults.roles.leader && dev === defaults.roles.dev &&
       review === defaults.roles.review && research === defaults.roles.research && profile.roles.helper === defaults.roles.helper) return null
   return 'Triad leader=' + leader + ' collaborators=' + (profile.collaborators.join('+') || 'none') +
-    ' dev=' + dev + ' review=' + review + ' research=' + research + ' helper=' + profile.roles.helper + ' researchDelegation=' + profile.delegation
+    ' dev=' + dev + ' review=' + review + ' research=' + research + ' helper=' + profile.roles.helper + ' researchDelegation=' + profile.delegation +
+    (profile.internalSubagents === DEFAULT_INTERNAL_SUBAGENTS ? '' : ' internalSubagents=' + profile.internalSubagents)
 }

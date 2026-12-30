@@ -4,7 +4,8 @@ export const help = [
   'orca-wf <command> [--json]',
   '  models [--agent antigravity|codex|dsh] [--workspace path] [--json]',
   '  recipes [--cwd path] [--json]',
-  '  mode [show|set team|duo|off] [--workspace path|id OR --bot lead|scholar]',
+  '  mode [show] [--workspace path|id OR --bot lead|scholar]',
+  '  mode set [team|duo|off] [--internal-subagents deny|ask|allow] [--workspace path|id OR --bot lead|scholar OR --global]',
   '  dispatch research --cwd abs --task id --goal text [--item n] [--worktree selector]',
   '  dispatch dev --cwd abs --task id --goal text [--recipe name] [--writable paths...] [--delegation auto|required|forbidden]',
   '    [--max-rework n] [--criteria text]',
@@ -46,9 +47,10 @@ export function parse(args          ) {
   const options                         = Object.create(null)
   const writable           = []
   const deps = new Set        ()
-  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree']
+  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree','global']
   const expectations = ['expected-current','expected-desired']
   const guards = [...expectations,'expected-model','expected-effort']
+  const unique = [...guards,'repo','recipe','internal-subagents']
   const values = 'review-model review-effort agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
@@ -56,7 +58,7 @@ export function parse(args          ) {
     const key = arg.slice(2)
     if (booleans.includes(key)) options[key] = 'true'
     else {
-      if (!values.includes(key) && !guards.includes(key) && !['repo','recipe','writable','deps'].includes(key)) {
+      if (!values.includes(key) && !unique.includes(key) && !['writable','deps'].includes(key)) {
         throw new Error('Unknown option ' + arg)
       }
       if (!args[i+1]?.trim() || args[i+1].startsWith('--')) throw new Error('Missing value for ' + arg)
@@ -65,7 +67,7 @@ export function parse(args          ) {
           if (!token.trim()) throw new Error('Empty dependency in --deps')
           deps.add(token.trim())
         }
-      } else if (guards.includes(key) || key === 'repo' || key === 'recipe') {
+      } else if (unique.includes(key)) {
         const value = args[++i]
         if (value !== value.trim() || key in options) throw new Error('Invalid or duplicate ' + arg)
         options[key] = value
@@ -122,7 +124,8 @@ export function parse(args          ) {
     throw new Error('--timeout must be a positive finite number of ' + (helper ? 'milliseconds' : 'seconds'))
   }
   const allowed                        = {
-    mode:'workspace bot', models:'agent workspace',recipes:'cwd',
+    mode:positionals[1] === 'set' ? 'workspace bot global internal-subagents' : 'workspace bot',
+    models:'agent workspace',recipes:'cwd',
     'dispatch dev':'task cwd goal goal-file writable verify-cmd recipe max-rework criteria delegation escalate isolate high-risk from-bot item worktree name repo model effort deps bot workspace',
     'dispatch research':'task cwd goal goal-file item worktree name repo model effort deps bot workspace',
     'dispatch sub-research':'parent-task goal goal-file cwd model effort deps bot workspace',
@@ -143,6 +146,7 @@ export function parse(args          ) {
     throw new Error('Choose one scope. Use --bot <name> for a bot-level override or --workspace <path> for a workspace override.')
   }
   if (options.bot && !['lead','scholar'].includes(options.bot)) throw new Error('Unknown bot')
+  if (options.global && (options.bot || options.workspace)) throw new Error('Choose only one of --global, --bot or --workspace')
   if (command === 'dispatch review' && options['goal-file']) throw new Error('Unsupported option --goal-file for review. Use --criteria')
   if (Object.hasOwn(allowed,command)) {
     const keys = new Set(['json',...allowed[command].split(' ')])

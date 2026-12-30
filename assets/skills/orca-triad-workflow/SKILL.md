@@ -10,6 +10,12 @@ inspection and context-governance for Session Checkpoint rollover.
 
 ## AGY coordinator
 
+Never silently fall back to AGY tools (`invoke_subagent`, `define_subagent`,
+`run_workflow`, `swarm`). Follow the workspace or bot `internalSubagents`
+policy. The default `deny` blocks native delegation, `ask` requires owner
+approval each time, and `allow` permits it. Only `invoke_subagent` with
+`TypeName=image-generator` is exempt.
+
 Use team for the full cycle. Check `orca-wf mode show` and
 `orca-wf status --full --json` from the intended workspace. Keep small tasks
 local. Assign unique task IDs and disjoint ownership. For example, in a POSIX shell:

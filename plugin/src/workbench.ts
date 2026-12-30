@@ -1,7 +1,7 @@
 import { collaborators, deriveMode, names, normalizeProfile, resolveRuntimeCollaboration, type Role } from './collaboration.ts'
 import { normalizeRuntimeConfig } from './config.ts'
 import { buildCollaborationHierarchy, taskBot, type HierarchyInput } from './hierarchy.ts'
-import { botName, resolveMode, type Bot, type RuntimeConfig } from './policy.ts'
+import { findWorkspaceKey, isShortBotAlias, normalizeWorkspacePath, resolveMode, resolveTargetBot, type Bot, type RuntimeConfig } from './policy.ts'
 import type {
   ActionRequest, FocusedWorkspaceInfo, LiveAgent, WorkflowNotice,
   SyncOrcaChanges, SyncOrcaExpectedChange, SyncOrcaPreview, WorkspaceMatrixRow
@@ -108,64 +108,63 @@ export type WorkspaceList = { id: string; path: string; name: string }[]
 function matrix(config: RuntimeConfig, focus: FocusedWorkspaceInfo | null, list: WorkspaceList) {
   const bots: Bot[] = ['lead', 'scholar']
   const paths = config.workspacePaths
-  const botOf = (key: string) => botName(key) ?? bots.find(bot => paths[bot] === key)
+  const same = (a: string, b?: string) => !!b && (a === b || workspaceKey(a) === workspaceKey(b))
+  const botOf = (key: string, workspaceId?: string) =>
+    resolveTargetBot(config, key, workspaceId, undefined, workspaceKey)
   const focused = focus?.key || focus?.path || focus?.workspaceId || ''
-  const focusedBot = focus?.bot ?? botOf(focused)
+  const focusedBot = focus?.bot ?? botOf(focused, focus?.workspaceId)
   const rows: WorkspaceMatrixRow[] = []
   function add(key: string, label: string, isFocused: boolean, bot?: Bot) {
     const workspace = bot ?? key
-    const override = config.collaboration?.workspaces[key]
-    const mode = override ? deriveMode(override) : resolveMode(config, workspace, bot)
-    const resolved = resolveRuntimeCollaboration(config, { workspace, mode, bot })
-    const profile = override ?? resolved.profile
-    const local = override || (bot ? config.botOverrides[bot] : config.workspaceModes[key])
+    const overrideKey = findWorkspaceKey(config, config.collaboration?.workspaces, {
+      workspace: key, bot, canonicalize: workspaceKey
+    })
+    const override = overrideKey ? config.collaboration?.workspaces[overrideKey] : undefined
+    const modeKey = bot ? undefined : findWorkspaceKey(config, config.workspaceModes, {
+      workspace: key, canonicalize: workspaceKey
+    })
+    const explicitMode = bot ? config.botOverrides[bot] : (modeKey ? config.workspaceModes[modeKey] : undefined)
+    const mode = explicitMode ?? (override ? deriveMode(override) : resolveMode(config, workspace, bot))
+    const resolved = resolveRuntimeCollaboration(config, {
+      workspace: key, bot, mode, canonicalize: workspaceKey
+    })
+    const profile = resolved.profile
+    const local = resolved.hasWorkspaceOverride || !!explicitMode
     rows.push({ key, label, kind: bot ? 'bot' : 'workspace', mode, preset: profile.preset,
       enabled: profile.enabled, rolesSummary: formatRoleChain(profile), isFocused,
       source: local ? 'workspace' : resolved.source })
   }
-  for (const bot of bots) add(paths[bot] ?? bot, bot, focusedBot === bot, bot)
+  for (const bot of bots) {
+    const mapped = Object.hasOwn(paths, bot) && paths[bot] && !isShortBotAlias(paths[bot]) ? paths[bot] : undefined
+    add(mapped ?? bot, bot, focusedBot === bot, bot)
+  }
   const labels = new Map<string, string>()
   for (const row of list) {
     for (const key of [row.id, row.path, paths[row.id]]) if (key) labels.set(workspaceKey(key), row.name)
   }
   const keys = [...Object.keys(config.collaboration?.workspaces ?? {}), ...Object.keys(config.workspaceModes), focused]
-  for (const key of new Set(keys.map(id => paths[id] ?? id))) {
-    if (!key || botOf(key) || (focusedBot && key === focused)) continue
-    const current = key === focused || key === paths[focused]
-    add(key, (current && focus?.displayName) || labels.get(workspaceKey(key)) || key, current)
+  const seen = new Set<string>()
+  for (const id of keys) {
+    const key = paths[id] ?? paths[workspaceKey(id)] ?? id
+    if (!key || botOf(key, id) || (focusedBot && same(key, focused))) continue
+    const normalized = workspaceKey(key)
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    const current = same(key, focused) || same(key, paths[focused])
+    add(key, (current && focus?.displayName) || labels.get(normalized) || key, current)
   }
   return rows
 }
 
-// Opaque Orca IDs only match exactly. The same code also loads in the browser panel.
-const windowsHost = (globalThis as { process?: { platform?: string } }).process?.platform === 'win32'
-function normalizePath(value: string) {
-  const path = value.replaceAll('\\', '/')
-  const drive = /^[a-z]:\//i.exec(path)
-  const unc = /^\/\/([^/]+)\/+([^/]+)(?:\/|$)/.exec(path)
-  if (!drive && !path.startsWith('/')) return ''
-  const root = drive ? drive[0] : unc ? '//' + unc[1] + '/' + unc[2] + '/' : '/'
-  const segments: string[] = []
-  // The root lives outside the stack, so '..' cannot remove a drive or UNC share.
-  const tail = path.slice(drive?.[0].length ?? unc?.[0].length ?? 1)
-  for (const part of tail.split('/')) {
-    if (!part || part === '.') continue
-    if (part === '..') segments.pop()
-    else segments.push(part)
-  }
-  const result = root + segments.join('/')
-  return drive || unc || windowsHost ? result.toLowerCase() : result
-}
-
 // Match drive and UNC paths even when rendering fixtures on a different host.
 function workspaceKey(value: string) {
-  return normalizePath(value) || value
+  return normalizeWorkspacePath(value) || value
 }
 
 export function pathsOverlap(a: string, b: string): boolean {
   if (!a || !b) return false
   if (a === b) return true
-  const left = normalizePath(a), right = normalizePath(b)
+  const left = normalizeWorkspacePath(a), right = normalizeWorkspacePath(b)
   if (!left || !right || left.startsWith('//') !== right.startsWith('//')) return false
   const prefix = (path: string) => path.endsWith('/') ? path : path + '/'
   return left === right || left.startsWith(prefix(right)) || right.startsWith(prefix(left))
@@ -344,9 +343,10 @@ export function buildWorkbenchData(stateJson: unknown, input: unknown,
   }
   const { frozenItems, frozenLocks, frozenIds } = freezeNotices(state.frozen, localTasks, audit, local, config.workspacePaths)
   const workspace = focus?.key || focus?.path || focus?.workspaceId || ''
-  const bot = focus?.bot ?? botName(workspace)
+  const bot = resolveTargetBot(config, workspace, focus?.workspaceId, focus?.bot ?? undefined, workspaceKey)
   const effective = options ?? resolveRuntimeCollaboration(config, {
-    workspace, workspaceId: focus?.workspaceId, bot, mode: resolveMode(config, workspace, bot)
+    workspace, workspaceId: focus?.workspaceId, bot, mode: resolveMode(config, workspace, bot),
+    canonicalize: workspaceKey
   })
   return {
     hierarchy: buildCollaborationHierarchy({ ...effective, tasks: localTasks, frozenIds, profiles: config.profiles }),

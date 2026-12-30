@@ -1,6 +1,6 @@
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { botName, fromSettings, isMode, modes, promptPolicy, resolveMode, taggedLaunch, type Bot, type RuntimeConfig as Config } from './policy.ts'
-import { readJson, createStateReader, isMap, runtimePaths, updateConfig, workspaceKey as canonicalPath } from './runtime.ts'
+import { botName, findWorkspaceKey, fromSettings, isMode, isShortBotAlias, modes, promptPolicy, resolveMode, resolveTargetBot, taggedLaunch, workspaceAliasRank, type Bot, type RuntimeConfig as Config } from './policy.ts'
+import { botHomeKey, botWorkspacePath, readJson, createStateReader, isMap, runtimePaths, updateConfig, workspaceKey as canonicalPath } from './runtime.ts'
 import { normalizeRuntimeConfig } from './config.ts'
 import {
   deriveMode, formatPromptPolicyAddendum, formatStatusBar, normalizeProfile, normalizeStore, profileFromMode,
@@ -146,15 +146,23 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
   }
 
   function botFor(config: Config, key: string) {
-    return botName(key) ?? botName(config.workspacePaths[key]) ??
-      bots.find(bot => config.workspacePaths[bot] === key) ??
+    return resolveTargetBot(config, key, undefined, undefined, workspaceKey) ??
       (active.id === key ? active.bot : undefined)
   }
 
   function keyFor(config: Config, id: string) {
-    const path = config.workspacePaths[id] ?? workspaceKey(id.split('::').at(-1) || id)
-    const bot = botFor(config, id) ?? botName(path)
-    return bot ? config.workspacePaths[bot] ?? bot : path
+    const mapped = Object.hasOwn(config.workspacePaths, id) ? config.workspacePaths[id] : undefined
+    const path = mapped && !isShortBotAlias(mapped) ? mapped : workspaceKey(id.split('::').at(-1) || id)
+    const bot = botFor(config, id) ?? botName(mapped) ?? botName(path)
+    return bot ? botWorkspacePath(config, bot) ?? bot : path
+  }
+
+  function aliasRank(config: Config, alias: string, canonicalKey: string, bot?: Bot) {
+    return workspaceAliasRank(config, alias, {
+      canonicalKey,
+      bot: bot ?? botFor(config, alias) ?? botFor(config, canonicalKey),
+      canonicalize: workspaceKey
+    })
   }
 
   function applyPaths(config: Config) {
@@ -162,18 +170,19 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     for (const [id, path] of pendingPaths) {
       paths[id] = path
       const bot = botName(path) ?? botName(id)
-      if (bot) paths[bot] = path
+      if (bot && !isShortBotAlias(path)) paths[bot] = path
     }
     // Use one physical key per bot once a canonical path is known. Retain
     // the short name as a lookup in workspacePaths, never as a second override.
-    for (const path of [...Object.values(paths), ...Object.keys(config.collaboration?.workspaces ?? {}),
-                        ...Object.keys(config.workspaceModes)]) {
-      const bot = botName(path)
-      if (bot && /[\\/]bots[\\/]/i.test(path)) paths[bot] ??= workspaceKey(path)
+    for (const bot of bots) {
+      const path = botWorkspacePath(config, bot)
+      const current = Object.hasOwn(paths, bot) ? paths[bot] : undefined
+      if (path && (!current || isShortBotAlias(current))) paths[bot] = workspaceKey(path)
+      else if (!path && current && isShortBotAlias(current)) delete paths[bot]
     }
   }
 
-  // The CLI updates only mode fields. After a restart the structured disk
+  // Mode-only CLI edits leave structured profiles untouched. After a restart the disk
   // profiles still describe the last mirrored modes. Unmatched legacy aliases
   // have no such baseline and must not override a restored profile.
   function diskBaseline(config: Config, source: unknown): ModeMaps | undefined {
@@ -184,11 +193,19 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     // or an invalid entry discarded by normalization carries no such signal.
     const tracked = (map: unknown, key: string) =>
       isMap(map) && (!Object.hasOwn(map, key) || isMode(map[key]))
+    const botRanks = new Map<Bot, number>()
     for (const [key, profile] of Object.entries(config.collaboration.workspaces)) {
       const bot = botFor(config, key)
       const mode = deriveMode(profile)
       if (tracked(source.workspaceModes, key)) workspaceModes[key] = mode
-      if (bot && tracked(source.botOverrides, bot)) botOverrides[bot] = mode
+      if (bot && tracked(source.botOverrides, bot)) {
+        const rank = aliasRank(config, key, keyFor(config, bot), bot)
+        const currentRank = botRanks.get(bot)
+        if (currentRank === undefined || rank < currentRank) {
+          botOverrides[bot] = mode
+          botRanks.set(bot, rank)
+        }
+      }
     }
     return { workspaceModes, botOverrides }
   }
@@ -200,31 +217,58 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       if (botFor(config, key)) continue
       if (!Object.hasOwn(config.workspaceModes, key)) edits.set(keyFor(config, key), undefined)
     }
+    const editRanks = new Map<string, number>()
     for (const [key, mode] of Object.entries(config.workspaceModes)) {
       if (!isMode(mode) || botFor(config, key)) continue
-      if (mode !== baseline.workspaceModes[key]) edits.set(keyFor(config, key), mode)
+      if (mode !== baseline.workspaceModes[key]) {
+        const canonical = keyFor(config, key)
+        const rank = aliasRank(config, key, canonical)
+        const currentRank = editRanks.get(canonical)
+        if (currentRank === undefined || rank < currentRank) {
+          edits.set(canonical, mode)
+          editRanks.set(canonical, rank)
+        }
+      }
     }
     for (const bot of bots) {
       const key = keyFor(config, bot)
       const disk = config.botOverrides[bot]
       const before = baseline.botOverrides[bot]
-      const changedAliases: Mode[] = []
+      let changedAlias: { mode: Mode; rank: number } | undefined
       for (const [alias, mode] of Object.entries(config.workspaceModes)) {
         if (!isMode(mode) || botFor(config, alias) !== bot) continue
-        if (mode !== baseline.workspaceModes[alias]) changedAliases.push(mode)
+        if (mode !== baseline.workspaceModes[alias]) {
+          const rank = aliasRank(config, alias, key, bot)
+          if (!changedAlias || rank < changedAlias.rank) changedAlias = { mode, rank }
+        }
       }
       if (disk !== before) {
         // A direct --bot edit wins if both CLI maps changed for the same bot.
         if (isMode(disk)) edits.set(key, disk)
-        else if (changedAliases.length && !locked) for (const mode of changedAliases) edits.set(key, mode)
+        else if (changedAlias && !locked) edits.set(key, changedAlias.mode)
         else edits.set(key, undefined)
-      } else if (changedAliases.length && !locked) {
+      } else if (changedAlias && !locked) {
         // Propagate alias-only edits only when the mirror can persist them.
         // While locked, botOverrides remains the authoritative CLI mode.
-        for (const mode of changedAliases) edits.set(key, mode)
+        edits.set(key, changedAlias.mode)
       }
     }
     return edits
+  }
+
+  function canonicalProfiles(config: Config, source: CollaborationStore['workspaces']) {
+    const profiles: CollaborationStore['workspaces'] = Object.create(null)
+    const ranks = new Map<string, number>()
+    for (const [alias, profile] of Object.entries(source)) {
+      const key = keyFor(config, alias)
+      const rank = aliasRank(config, alias, key)
+      const currentRank = ranks.get(key)
+      if (currentRank === undefined || rank < currentRank) {
+        profiles[key] = profile
+        ranks.set(key, rank)
+      }
+    }
+    return profiles
   }
 
   function reconcile(config: Config, baseline: ModeMaps | undefined, legacy?: unknown, locked = false) {
@@ -232,21 +276,22 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     const edits = externalEdits(config, baseline, locked)
     const edited = edits.size > 0
     const store = config.collaboration ??= normalizeStore(null, config.defaultWorkspaceMode)
-    const profiles: CollaborationStore['workspaces'] = Object.create(null)
-    for (const [alias, profile] of Object.entries(store.workspaces)) {
-      const key = keyFor(config, alias)
-      if (alias === key || !profiles[key]) profiles[key] = profile
-    }
+    const profiles = canonicalProfiles(config, store.workspaces)
     // A read-only snapshot or first restore cannot rely on a previous mirror.
     // Overlay explicit CLI modes even when a structured profile already exists.
     // This projection alone must never schedule a write.
     if (locked || !last) {
-      for (const [alias, mode] of Object.entries(config.workspaceModes)) {
+      const modeEntries = Object.entries(config.workspaceModes).sort(([a], [b]) =>
+        aliasRank(config, a, keyFor(config, a)) - aliasRank(config, b, keyFor(config, b))
+      )
+      const overlaid = new Set<string>()
+      for (const [alias, mode] of modeEntries) {
         const key = keyFor(config, alias)
         if (botFor(config, alias)) {
           // Only a writable first restore can migrate an unmatched legacy bot alias.
           if (!locked) profiles[key] ??= profileFromMode(mode, store.global)
-        } else {
+        } else if (!overlaid.has(key)) {
+          overlaid.add(key)
           edits.set(key, config.workspaceModes[key] ?? mode)
         }
       }
@@ -261,7 +306,10 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     // Storage's legacy mode map is only a lowest-priority fallback for keys
     // not already restored, present in the disk baseline, or externally edited.
     if (!last && legacy && typeof legacy === 'object') {
-      for (const [alias, mode] of Object.entries(legacy)) {
+      const legacyEntries = Object.entries(legacy).sort(([a], [b]) =>
+        aliasRank(config, a, keyFor(config, a)) - aliasRank(config, b, keyFor(config, b))
+      )
+      for (const [alias, mode] of legacyEntries) {
         if (!isMode(mode)) continue
         const key = keyFor(config, alias)
         if (Object.hasOwn(profiles, key) || edits.has(key)) continue
@@ -275,7 +323,11 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     for (const [key, mode] of edits) {
       if (mode === undefined) delete profiles[key]
       else if (!profiles[key] || deriveMode(profiles[key]) !== mode) {
-        const previous = profiles[key] ?? fallback.collaboration?.workspaces[key] ?? store.global
+        const bot = botFor(config, key)
+        const fallbackKey = !profiles[key] ? findWorkspaceKey(config, fallback.collaboration?.workspaces, {
+          workspace: key, bot, botHome: bot ? botHomeKey(bot) : undefined, canonicalize: workspaceKey
+        }) : undefined
+        const previous = profiles[key] ?? (fallbackKey ? fallback.collaboration?.workspaces[fallbackKey] : undefined) ?? store.global
         profiles[key] = profileFromMode(mode, previous)
       }
     }
@@ -309,6 +361,10 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       // Hooks can use the last successful mirror. Writes always re-read under lock.
       const config = structuredClone(fallback)
       applyPaths(config)
+      if (config.collaboration) {
+        config.collaboration.workspaces = canonicalProfiles(config, config.collaboration.workspaces)
+        syncModes(config)
+      }
       return { config, edited: false, warning: 'runtime-config.json 无法读取或格式损坏，暂用上次配置或默认值。请修复后刷新。' }
     }
   }
@@ -348,9 +404,10 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
 
   function resolve(config: Config, target: Target) {
     const key = keyFor(config, target.bot ?? target.id)
-    const bot = target.bot ?? botName(key)
+    const bot = target.bot ?? botFor(config, key) ?? botFor(config, target.id)
     return resolveRuntimeCollaboration(config, {
-      workspace: key, workspaceId: target.id, bot, mode: resolveMode(config, key, bot)
+      workspace: key, workspaceId: target.id, bot, mode: resolveMode(config, key, bot),
+      botHome: bot ? botHomeKey(bot) : undefined, canonicalize: canonicalPath
     })
   }
 
@@ -377,9 +434,11 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       }
     }
     const effective = resolve(config, active)
+    const activePath = Object.hasOwn(config.workspacePaths, active.id) && !isShortBotAlias(config.workspacePaths[active.id])
+      ? config.workspacePaths[active.id] : null
     const focusedWorkspace = focused ? {
       workspaceId: active.id, displayName: focused.displayName, branch: focused.branch,
-      key: keyFor(config, active.id), path: config.workspacePaths[active.id] ?? null, bot: active.bot ?? null
+      key: keyFor(config, active.id), path: activePath, bot: active.bot ?? null
     } : null
     let workflowAvailable = !startupWarning
     let state: unknown
@@ -442,16 +501,26 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
     }
     await writeConfig(current => {
       if (!last) {
-        const input = saved ?? current.collaboration
+        // A CLI global mode save clears globalSaved:false. Restore its complete
+        // profile, including the enabled flag, before consulting Settings.
+        const disk = current.collaboration
+        const input = disk && disk.globalSaved !== false ? disk : saved ?? disk
         const restored = normalizeStore(input, defaults.defaultWorkspaceMode)
-        if (saved && current.collaboration) {
-          const previous = normalizeStore(current.collaboration, defaults.defaultWorkspaceMode)
-          restored.workspaces = { ...restored.workspaces, ...previous.workspaces }
+        current.collaboration = restored
+        if (saved && disk) {
+          const previous = normalizeStore(saved, defaults.defaultWorkspaceMode)
+          restored.global.internalSubagents = disk.global.internalSubagents
+          // Discover paths from both sources, then give disk precedence even
+          // when storage used a physical path and the CLI used a short name.
+          restored.workspaces = { ...previous.workspaces, ...disk.workspaces }
+          applyPaths(current)
+          restored.workspaces = {
+            ...canonicalProfiles(current, previous.workspaces), ...canonicalProfiles(current, disk.workspaces)
+          }
         }
         if (!input || (typeof input === 'object' && 'globalSaved' in input && input.globalSaved === false)) {
           restored.globalSaved = false
         }
-        current.collaboration = restored
       }
       const store = current.collaboration!
       if ((changed === 'defaultWorkspaceMode' || store.globalSaved === false) &&
@@ -489,7 +558,8 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
         orca.log('Workspace paths will sync on the next write. ' + String(error))
       }
     }
-    const target = loadConfig().workspacePaths[id] ?? (id || undefined)
+    const mappedTarget = loadConfig().workspacePaths[id]
+    const target = (mappedTarget && !isShortBotAlias(mappedTarget) ? mappedTarget : undefined) ?? (id || undefined)
     if (switched || target !== focusedPath || agentModels.status === 'idle') {
       focusedPath = target
       void probe()
@@ -728,6 +798,7 @@ export async function activateWorker(orca: OrcaWorkerApi, runner: Runner) {
       ...event.env,
       ...(/\[(?:triad-wf|orca-wf) role=(?:sub-)?helper\b/i.test(event.command) ? { TRIAD_WF_ROLE: 'sub-helper' } : {}),
       TRIAD_WF_MODE: mode, TRIAD_WF_WORKSPACE: target.id,
+      TRIAD_WF_INTERNAL_SUBAGENTS: profile.internalSubagents,
       TRIAD_WF_LEADER: profile.roles.leader, TRIAD_WF_COLLABORATORS: profile.collaborators.join(',')
     } })
   })

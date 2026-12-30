@@ -6,7 +6,7 @@ import { mkdtempSync, utimesSync, readdirSync, readFileSync, rmSync, unlinkSync 
 import process from 'node:process'
 import { delimiter, join, resolve } from 'node:path'
 import * as main from './worker.ts'
-import { createStateReader, loadConfig, locked, runtimePaths, atomicWrite, workspaceKey, updateConfig, readJson } from './runtime.ts'
+import { botHomeKey, createStateReader, loadConfig, locked, runtimePaths, atomicWrite, workspaceKey, updateConfig, readJson } from './runtime.ts'
 import { buildWorkbenchData } from './workbench.ts'
 import { fromSettings, reviewHeader, resolveMode } from './policy.ts'
 import scenarios from './panel.check.ts'
@@ -104,7 +104,7 @@ test('launch tags, terminal context and review constraints', () => fixture(async
   const result = await worker.hooks.fire('agent.launch.before', launch)
   assert.deepEqual(worker.logs, [])
   assert.deepEqual(result, {
-    kind:'continue', event:{...launch,env:{ TRIAD_WF_MODE:'duo', TRIAD_WF_WORKSPACE:'project', TRIAD_WF_LEADER:'antigravity', TRIAD_WF_COLLABORATORS:'antigravity,dsh' }}
+    kind:'continue', event:{...launch,env:{ TRIAD_WF_MODE:'duo', TRIAD_WF_WORKSPACE:'project', TRIAD_WF_LEADER:'antigravity', TRIAD_WF_INTERNAL_SUBAGENTS:'deny', TRIAD_WF_COLLABORATORS:'antigravity,dsh' }}
   })
   await worker.emit('workspace.changed', {context:context('other')})
   const text = '[triad-wf role=review] check'
@@ -1330,6 +1330,34 @@ test('stale workspace writes are rejected and global saves work without focus', 
   assert.deepEqual(runtimeStore().workspaces, {})
 }))
 
+test('launch and orchestration prompts reflect the current internal policy, including Off and reset', () => fixture(async worker => {
+  const start = async () => {
+    const result = await worker.hooks.fire('agent.launch.before', launch)
+    assert.equal(result.kind, 'continue')
+    return result.event.env.TRIAD_WF_INTERNAL_SUBAGENTS
+  }
+  assert.equal(await start(), 'ask')
+  const profile = { ...presetProfile('team'), internalSubagents: 'allow' as const }
+  await worker.request('triad.config.save', { scope: 'workspace', profile })
+  assert.equal(await start(), 'allow')
+  const text = '[triad-wf role=dev] build'
+  const result = await worker.hooks.fire('agent.prompt.before', prompt(text))
+  assert.equal(result.kind, 'continue')
+  assert.equal(result.event.prompt.split('\n').length, 2)
+  assert.match(result.event.prompt, /internalSubagents=allow$/)
+  for (const event of [prompt('[triad-wf role=sub-helper delegation=forbidden]'),
+      { ...prompt(text), inputKind: 'driving' as const }]) {
+    assert.deepEqual(await worker.hooks.fire('agent.prompt.before', event), {kind:'continue',event})
+  }
+  await worker.request('triad.workspace.reset', {workspaceKey:'project'})
+  assert.equal(await start(), 'ask')
+  assert.equal(loadConfig().defaultWorkspaceMode,'off')
+}, {storage:{collaborationConfig:{version:1,global:presetProfile('team',false),workspaces:{}}}}, () => {
+  updateConfig(config => {
+    config.collaboration = {version:1,global:{...presetProfile('team',false),internalSubagents:'ask'},workspaces:{}}
+  })
+}))
+
 test('custom role addendum preserves the review guard and skips non-orchestration prompts', () => fixture(async worker => {
   await worker.request('triad.config.save', { scope: 'workspace', profile: custom })
   const started = await worker.hooks.fire('agent.launch.before', launch)
@@ -1357,6 +1385,30 @@ test('worker retries transient runtime locks and fails boundedly without writing
   assert.equal(loadConfig().workspaceModes.project, 'team')
   assert.deepEqual(worker.host.data().storage.collaborationConfig, runtimeStore())
 }))
+
+for (const inherited of [true,false]) {
+  test('offline CLI global team and ask survive stale ' + (inherited ? 'Settings' : 'saved') + ' Off on restart', () =>
+    fixture(async (worker, api) => {
+      const expected = { ...presetProfile('team'), internalSubagents:'ask' as const }
+      const state = await worker.request('triad.state.get')
+      assert.deepEqual(state.global, expected)
+      assert.equal(state.effective.mode, 'team')
+      assert.equal(runtimeStore().globalSaved, undefined)
+      await api.settings.set('effortDev','medium')
+      await worker.request('triad.state.get')
+      const disk = loadConfig()
+      assert.deepEqual([disk.defaultWorkspaceMode,disk.leadBotMode,disk.scholarBotMode], ['team','team','team'])
+      assert.deepEqual(disk.collaboration!.global, expected)
+      assert.deepEqual(worker.host.data().storage.collaborationConfig, disk.collaboration)
+    }, { storage:{collaborationConfig:{
+      version:1, global:presetProfile('team',false), workspaces:{}, ...(inherited && {globalSaved:false})
+    }} }, () => {
+      updateConfig(config => {
+        config.defaultWorkspaceMode = config.leadBotMode = config.scholarBotMode = 'team'
+        config.collaboration = {version:1,global:{...presetProfile('team'),internalSubagents:'ask'},workspaces:{}}
+      })
+    }))
+}
 
 test('activation can rebuild the runtime mirror from saved panel profiles', () => fixture(async worker => {
   await worker.request('triad.config.save', { scope: 'global', profile: custom })
@@ -1506,6 +1558,162 @@ const leadList = {
   workspaces: [{ id: 'opaque', path: leadPath, hostId: 'local', branch: 'main', name: 'bot', kind: 'folder' }],
   truncated: false
 }
+
+for (const edit of [['--global'], ['--workspace','other'], ['--bot','scholar']]) {
+  test('offline ' + edit.join(' ') + ' policy edit preserves structured-only restrictions on restart', async () => {
+    const commands = '../bundled/cli/src/commands.mjs'
+    const { execute } = await import(commands)
+    const project = presetProfile('duo', false)
+    const lead = { ...presetProfile('team'), internalSubagents:'ask' as const }
+    const global = { ...presetProfile('team'), internalSubagents:'allow' as const }
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      assert.deepEqual(state.warnings, [])
+      assert.deepEqual(state.workspaceOverride, project)
+      assert.deepEqual(runtimeStore().workspaces[leadPath], lead)
+      assert.deepEqual(worker.host.data().storage.collaborationConfig, runtimeStore())
+      for (const [workspaceId, expected] of [['project','deny'], ['lead','ask']]) {
+        const started = await worker.hooks.fire('agent.launch.before', { ...launch, workspaceId })
+        assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_INTERNAL_SUBAGENTS, expected)
+      }
+    }, { results:{'workspace.list':leadList} }, () => {
+      atomicWrite(runtimePaths().config, JSON.stringify({
+        workspacePaths:{opaque:leadPath},
+        collaboration:{version:1, global:edit[0] === '--global' ? presetProfile('team') : global, workspaces:{project, opaque:lead}}
+      }))
+      execute(['mode','set',...edit,'--internal-subagents','allow'])
+    })
+  })
+}
+
+test('an offline bot policy edit supersedes stale storage under a different bot alias on restart', () =>
+  fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.deepEqual(state.workspaceOverride, presetProfile('duo'))
+    assert.deepEqual(runtimeStore().workspaces, { [leadPath]: presetProfile('duo') })
+    assert.deepEqual(loadConfig().workspaceModes, { [leadPath]:'duo' })
+    assert.deepEqual(worker.host.data().storage.collaborationConfig, runtimeStore())
+  }, {
+    storage:{collaborationConfig:{version:1,global:presetProfile('team'),workspaces:{
+      [leadPath]:{...presetProfile('duo'),internalSubagents:'allow'}
+    }}},
+    results:{'workspace.readContext':context('lead')}
+  }, () => {
+    updateConfig(config => {
+      config.botOverrides.lead = 'duo'
+      config.collaboration = {version:1,global:presetProfile('team'),workspaces:{lead:presetProfile('duo')}}
+    })
+  }))
+
+test('reconcile and canonicalProfiles enforce 3-phase bot priority independent of JSON key order', async () => {
+  const allowDuo = { ...presetProfile('duo'), internalSubagents: 'allow' as const }
+  const askTeam = { ...presetProfile('team'), internalSubagents: 'ask' as const }
+  const denyCustom = { ...custom, internalSubagents: 'deny' as const }
+
+  // 1) Stale lead (allow) before bot:lead (deny) with no physical path yet -> bot:lead wins, never downgrades deny -> allow.
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.deepEqual(state.warnings, [])
+    assert.deepEqual(runtimeStore().workspaces, { lead: denyCustom })
+    assert.equal(loadConfig().botOverrides.lead, 'team')
+    const started = await worker.hooks.fire('agent.launch.before', { ...launch, workspaceId: 'lead' })
+    assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_INTERNAL_SUBAGENTS, 'deny')
+  }, { results: { 'workspace.readContext': context('lead') } }, () => {
+    atomicWrite(runtimePaths().config, JSON.stringify({
+      workspacePaths: {},
+      collaboration: { version: 1, global: presetProfile('team'), workspaces: { lead: allowDuo, 'bot:lead': denyCustom } }
+    }))
+  })
+
+  // 2) Stale lead (allow) and bot:lead (ask) before opaque mapped ID (deny) -> opaque mapped ID wins.
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.deepEqual(state.warnings, [])
+    assert.deepEqual(runtimeStore().workspaces, { [leadPath]: denyCustom })
+    assert.equal(loadConfig().botOverrides.lead, 'team')
+    const started = await worker.hooks.fire('agent.launch.before', { ...launch, workspaceId: 'opaque' })
+    assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_INTERNAL_SUBAGENTS, 'deny')
+  }, { results: { 'workspace.readContext': context('opaque'), 'workspace.list': leadList } }, () => {
+    atomicWrite(runtimePaths().config, JSON.stringify({
+      workspacePaths: { opaque: leadPath },
+      collaboration: {
+        version: 1,
+        global: presetProfile('team'),
+        workspaces: { lead: allowDuo, 'bot:lead': askTeam, opaque: denyCustom }
+      }
+    }))
+  })
+
+  // 3) Stale lead (allow), bot:lead (ask), and opaque mapped ID (allow) before canonical physical home (deny) -> physical home wins.
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.deepEqual(state.warnings, [])
+    assert.deepEqual(runtimeStore().workspaces, { [leadPath]: denyCustom })
+    assert.equal(loadConfig().botOverrides.lead, 'team')
+    const started = await worker.hooks.fire('agent.launch.before', { ...launch, workspaceId: 'opaque' })
+    assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_INTERNAL_SUBAGENTS, 'deny')
+  }, { results: { 'workspace.readContext': context('opaque'), 'workspace.list': leadList } }, () => {
+    atomicWrite(runtimePaths().config, JSON.stringify({
+      workspacePaths: { opaque: leadPath },
+      workspaceModes: {},
+      botOverrides: { lead: 'team' },
+      collaboration: {
+        version: 1,
+        global: presetProfile('team'),
+        workspaces: { lead: allowDuo, 'bot:lead': askTeam, opaque: allowDuo, [leadPath]: denyCustom }
+      }
+    }))
+  })
+
+  // 4) Reverse order in diskBaseline: canonical physical home (team, deny) before stale lead (duo, allow) with botOverrides.lead=team.
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.deepEqual(state.warnings, [])
+    assert.deepEqual(runtimeStore().workspaces, { [leadPath]: denyCustom })
+    assert.equal(loadConfig().botOverrides.lead, 'team')
+  }, { results: { 'workspace.readContext': context('opaque'), 'workspace.list': leadList } }, () => {
+    atomicWrite(runtimePaths().config, JSON.stringify({
+      workspacePaths: { opaque: leadPath },
+      workspaceModes: { [leadPath]: 'team', lead: 'duo' },
+      botOverrides: { lead: 'team' },
+      collaboration: {
+        version: 1,
+        global: presetProfile('team'),
+        workspaces: { [leadPath]: denyCustom, lead: allowDuo }
+      }
+    }))
+  })
+
+  // 5) Round 8 regression: short bot aliases in workspacePaths.lead / workspacePaths['bot:lead'] must never hijack canonical physical home or downgrade deny -> allow.
+  for (const badPaths of [
+    { lead: 'lead' },
+    { lead: 'bot:lead' },
+    { lead: ' Bot:Lead ' },
+    { 'bot:lead': 'lead', lead: 'bot:lead' }
+  ]) {
+    const tag = JSON.stringify(badPaths)
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      assert.deepEqual(state.warnings, [], tag)
+      assert.deepEqual(runtimeStore().workspaces, { [leadPath]: denyCustom }, tag + ' canonical physical home preserved')
+      assert.equal(loadConfig().workspacePaths.lead, leadPath, tag + ' workspacePaths.lead repaired to physical home')
+      assert.equal(loadConfig().botOverrides.lead, 'team', tag + ' botOverrides.lead')
+      const started = await worker.hooks.fire('agent.launch.before', { ...launch, workspaceId: 'lead' })
+      assert.equal(started.kind === 'continue' && started.event.env.TRIAD_WF_INTERNAL_SUBAGENTS, 'deny', tag + ' hook env')
+    }, { results: { 'workspace.readContext': context('lead') } }, () => {
+      atomicWrite(runtimePaths().config, JSON.stringify({
+        workspacePaths: badPaths,
+        workspaceModes: { lead: 'duo', 'bot:lead': 'duo', [leadPath]: 'team' },
+        botOverrides: { lead: 'team' },
+        collaboration: {
+          version: 1,
+          global: presetProfile('team'),
+          workspaces: { lead: allowDuo, 'bot:lead': allowDuo, [leadPath]: denyCustom }
+        }
+      }))
+    })
+  }
+})
 
 test('a structured short bot override wins over a legacy canonical path on restore and focus', () =>
   fixture(async (worker, api) => {
@@ -1931,7 +2139,7 @@ test('read-only status, launch and prompt honor botOverrides off when a locked c
     assert.deepEqual(await worker.hooks.fire('agent.launch.before', tagged), {
       kind: 'continue',
       event: { ...tagged, env: { TRIAD_WF_MODE: 'off', TRIAD_WF_WORKSPACE: 'lead',
-        TRIAD_WF_LEADER: 'antigravity', TRIAD_WF_COLLABORATORS: 'antigravity,dsh' } }
+        TRIAD_WF_LEADER: 'antigravity', TRIAD_WF_INTERNAL_SUBAGENTS: 'deny', TRIAD_WF_COLLABORATORS: 'antigravity,dsh' } }
     })
     assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev]'))).kind, 'deny')
     unlinkSync(lock)
@@ -1952,7 +2160,7 @@ test('read-only status, launch and prompt honor botOverrides duo when a locked c
     assert.deepEqual(await worker.hooks.fire('agent.launch.before', untagged), {
       kind: 'continue',
       event: { ...untagged, env: { TRIAD_WF_MODE: 'duo', TRIAD_WF_WORKSPACE: 'lead',
-        TRIAD_WF_LEADER: 'antigravity', TRIAD_WF_COLLABORATORS: 'antigravity,dsh' } }
+        TRIAD_WF_LEADER: 'antigravity', TRIAD_WF_INTERNAL_SUBAGENTS: 'deny', TRIAD_WF_COLLABORATORS: 'antigravity,dsh' } }
     })
     assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev]'))).kind, 'continue')
     unlinkSync(lock)
@@ -2803,3 +3011,107 @@ test('review has one narrow read-only option and helper headers cannot delegate'
   assert.equal((await fire('[triad-wf role=review delegation=helper-readonly]')).kind,'deny')
   assert.equal((await fire('[triad-wf role=sub-helper delegation=forbidden]')).kind,'continue')
 }))
+
+test('corrupt runtime-config fallback enforces 3-phase bot alias priority in matrix and effective state', async () => {
+  const leadHome = botHomeKey('lead')
+  const off = presetProfile('team', false)
+  const duo = presetProfile('duo')
+  const team = presetProfile('team')
+  const customBot = {
+    ...team, preset: 'custom' as const,
+    collaborators: ['antigravity', 'codex'] as ('antigravity' | 'codex')[],
+    roles: { leader: 'antigravity' as const, dev: 'codex' as const, review: 'codex' as const, research: 'none' as const, helper: 'none' as const }
+  }
+  const leadListEntry = { id: 'ws_lead', path: leadHome, hostId: 'local', branch: 'main', name: 'Lead Bot', kind: 'folder' }
+  const cases: {
+    label: string
+    workspaces: Record<string, typeof team>
+    list: (typeof leadListEntry)[]
+    expectedMode: 'duo' | 'team' | 'off'
+    expectedPreset: 'duo' | 'team' | 'custom'
+  }[] = [
+    {
+      label: 'physical bot home beats mapped ID, bot:lead and bare lead',
+      workspaces: { lead: off, 'bot:lead': customBot, ws_lead: team, [leadHome]: duo },
+      list: [leadListEntry],
+      expectedMode: 'duo', expectedPreset: 'duo'
+    },
+    {
+      label: 'mapped non-bot workspace ID beats bot:lead and bare lead',
+      workspaces: { lead: off, 'bot:lead': customBot, ws_lead: team },
+      list: [leadListEntry],
+      expectedMode: 'team', expectedPreset: 'team'
+    },
+    {
+      label: 'bot:lead beats bare lead without physical path',
+      workspaces: { lead: off, 'bot:lead': customBot },
+      list: [],
+      expectedMode: 'team', expectedPreset: 'custom'
+    },
+    {
+      label: 'bare lead is final fallback',
+      workspaces: { lead: off },
+      list: [],
+      expectedMode: 'off', expectedPreset: 'team'
+    }
+  ]
+
+  for (const c of cases) {
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      assert.match(state.warnings.join(' '), /runtime-config\.json/)
+      const leadRow = state.workspaceMatrix.find(row => row.label === 'lead')
+      assert.ok(leadRow, c.label)
+      assert.equal(leadRow.mode, c.expectedMode, `${c.label}: matrix mode`)
+      assert.equal(leadRow.preset, c.expectedPreset, `${c.label}: matrix preset`)
+      assert.equal(leadRow.source, 'workspace', `${c.label}: matrix source`)
+      assert.equal(state.effective.mode, c.expectedMode, `${c.label}: effective mode`)
+      assert.equal(state.effective.profile.preset, c.expectedPreset, `${c.label}: effective preset`)
+      assert.equal(state.effective.source, 'workspace', `${c.label}: effective source`)
+    }, {
+      results: {
+        'workspace.readContext': context(c.list.length ? 'ws_lead' : 'lead'),
+        'workspace.list': { workspaces: c.list, truncated: false }
+      },
+      storage: {
+        collaborationConfig: { version: 1, global: team, workspaces: c.workspaces }
+      }
+    }, () => {
+      atomicWrite(runtimePaths().config, '{')
+    })
+  }
+})
+
+test('locked mode-only disk edit reuses storage fallback role assignments in 3-phase priority order', async () => {
+  const leadHome = botHomeKey('lead')
+  const team = presetProfile('team')
+  const bareCustom = { ...team, preset: 'custom' as const, delegation: 'forbidden' as const, internalSubagents: 'deny' as const }
+  const prefixedCustom = { ...team, preset: 'custom' as const, delegation: 'required' as const, internalSubagents: 'ask' as const }
+  const physicalCustom = { ...team, preset: 'custom' as const, delegation: 'auto' as const, internalSubagents: 'allow' as const }
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.effective.mode, 'off')
+    assert.equal(state.effective.profile.internalSubagents, 'allow')
+    assert.equal(state.effective.profile.delegation, 'auto')
+    const leadRow = state.workspaceMatrix.find(row => row.label === 'lead')
+    assert.equal(leadRow?.mode, 'off')
+    assert.equal(leadRow?.preset, 'custom')
+  }, {
+    results: {
+      'workspace.readContext': context('ws_lead'),
+      'workspace.list': {
+        workspaces: [{ id: 'ws_lead', path: leadHome, hostId: 'local', branch: 'main', name: 'Lead Bot', kind: 'folder' }],
+        truncated: false
+      }
+    },
+    storage: {
+      collaborationConfig: {
+        version: 1, global: team,
+        workspaces: { lead: bareCustom, 'bot:lead': prefixedCustom, [leadHome]: physicalCustom }
+      }
+    }
+  }, () => {
+    atomicWrite(runtimePaths().config, JSON.stringify({ botOverrides: { lead: 'off' } }))
+    atomicWrite(runtimePaths().config + '.lock', 'busy')
+  })
+})

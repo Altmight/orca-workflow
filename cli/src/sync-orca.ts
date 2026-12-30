@@ -1,5 +1,6 @@
 import { normalizeStore, resolveRuntimeCollaboration, type CollaborationProfile, type RoleModelSelection } from '../../plugin/src/collaboration.ts'
 import { resolveMode, type Bot, type RuntimeConfig } from '../../plugin/src/policy.ts'
+import { botHomeKey, workspaceKey } from '../../plugin/src/runtime.ts'
 import { checkBotChain, collectBotIdentities, exactToken, getOuterEnvelope, hostResult, hostRows, orcaCli } from './orca-adapter.ts'
 
 function desiredLeader(profile: CollaborationProfile) {
@@ -57,7 +58,7 @@ export function syncOrca(config: RuntimeConfig, options: SyncOptions, runCli = o
   const selections = new Map<Bot, RoleModelSelection>()
   const bots = targets.map(bot => {
     const { profile, source } = resolveRuntimeCollaboration(config, {
-      bot, workspace: bot, mode: resolveMode(config,bot,bot)
+      bot, workspace: bot, mode: resolveMode(config,bot,bot), botHome: botHomeKey(bot), canonicalize: workspaceKey
     })
     if (profile.roleModels?.leader) selections.set(bot, profile.roleModels.leader)
     const desired = desiredLeader(profile)

@@ -173,6 +173,30 @@ source, roster, roles and delegation. Select `--workspace path|id` or
 A compatible mode preserves custom roles. A different mode uses its preset.
 Turning collaboration off blocks dispatch.
 
+The **AGY 内部子代理** selector stays active even in Off mode. Read
+`collaboration.internalSubagents` with `mode show --json`. Set it separately
+to keep the current mode, or include it when switching modes.
+
+```sh
+orca-wf mode set --global --internal-subagents deny
+orca-wf mode set --bot lead --internal-subagents ask
+orca-wf mode set --workspace "$PWD" --internal-subagents deny
+orca-wf mode set team --workspace "$PWD" --internal-subagents allow
+```
+
+The enabled `triad-local-guard` reloads the setting on every call. Workspace
+and bot overrides take priority over global settings. The default `deny` blocks
+native AGY delegation, `ask` requires owner approval each time, and `allow`
+permits it. This covers `invoke_subagent`, `define_subagent`, `run_workflow`,
+`swarm`, mutating `manage_subagents` and messages other than child replies to
+the root. Only invoking `image-generator` is exempt. Defining a subagent with
+that name remains gated. Malformed arguments always fail closed.
+
+The guard uses `TRIAD_WF_INTERNAL_SUBAGENTS` only if the runtime file is
+absent. Unreadable files and missing or invalid saved policies default to
+`deny`. Run `node scripts/doctor.mjs --json` to check guard enablement and
+file hashes. Use `orca-wf dispatch` for tracked work.
+
 Choose one scope per invocation. Combining `--bot` and `--workspace` fails
 before changing settings. A bot override applies to that bot across projects.
 An explicit workspace query ignores the bot context.

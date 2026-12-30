@@ -2,8 +2,9 @@ import { assert, test } from 'orca/testing'
 import {
   activeRoleAgents, applyCollaboratorToggle, applyRoleChange, applyRoleModelChange, deriveMode, formatPromptPolicyAddendum, formatStatusBar,
   collaborators, eligible, normalizeProfile, normalizeStore, presetProfile, profileFromMode, resolveCollaboration,
-  type CollaborationProfile
+  resolveRuntimeCollaboration, type CollaborationProfile
 } from './collaboration.ts'
+import { fromSettings, resolveMode, type RuntimeConfig } from './policy.ts'
 
 const team = presetProfile('team')
 const duo = presetProfile('duo')
@@ -13,11 +14,11 @@ const resolve = (global: CollaborationProfile) => resolveCollaboration({
 
 test('presets enforce the canonical roster, roles and delegation and remember solo preferences', () => {
   assert.deepEqual(team, {
-    enabled: true, preset: 'team', collaborators: ['antigravity', 'codex', 'dsh'],
+    enabled: true, preset: 'team', internalSubagents: 'deny', collaborators: ['antigravity', 'codex', 'dsh'],
     roles: { leader: 'antigravity', dev: 'codex', review: 'codex', research: 'dsh', helper: 'dsh' }, delegation: 'auto'
   })
   assert.deepEqual(duo, {
-    enabled: true, preset: 'duo', collaborators: ['antigravity', 'dsh'],
+    enabled: true, preset: 'duo', internalSubagents: 'deny', collaborators: ['antigravity', 'dsh'],
     roles: { leader: 'antigravity', dev: 'dsh', review: 'none', research: 'dsh', helper: 'dsh' }, delegation: 'forbidden'
   })
   assert.deepEqual(normalizeProfile({ ...duo, preset: 'team' }), team)
@@ -165,6 +166,18 @@ test('bounded status bar preserves scope, roles and panel hint even with long wo
 })
 
 test('only nonstandard enabled policies add a single line to orchestration prompts', () => {
+  for (const profile of [team, duo, normalizeProfile({ ...team, preset: 'custom' })]) {
+    for (const internalSubagents of ['ask', 'allow'] as const) {
+      const saved = normalizeProfile({ ...profile, internalSubagents })
+      const line = formatPromptPolicyAddendum(resolve(saved))
+      assert.ok(line && !line.includes('\n') && line.endsWith('internalSubagents=' + internalSubagents))
+      assert.equal(formatPromptPolicyAddendum(resolve(profileFromMode('off', saved))), null)
+      assert.equal(profileFromMode('duo', saved).internalSubagents, internalSubagents)
+      for (const invalid of [undefined, 'yes', 'ALLOW', true, 123]) {
+        assert.equal(normalizeProfile({ ...profile, internalSubagents: invalid }, saved).internalSubagents, 'deny')
+      }
+    }
+  }
   for (const profile of [team, duo, profileFromMode('off'), normalizeProfile({ ...team, preset: 'custom' })]) {
     assert.equal(formatPromptPolicyAddendum(resolve(profile)), null)
   }
@@ -200,4 +213,92 @@ test('changing a role or removing an agent clears only the affected selections',
   assert.equal(applyRoleChange(profile, 'dev', 'codex'), profile)
   assert.deepEqual(profile.roleModels?.dev, { model: 'code', effort: 'high' })
   assert.equal(Object.hasOwn(team, 'roleModels'), false)
+})
+
+test('resolveRuntimeCollaboration and resolveMode match unmapped bot homes and reverse workspace ID aliases', () => {
+  const allow = normalizeProfile({ ...team, internalSubagents: 'allow' })
+  const ask = normalizeProfile({ ...duo, internalSubagents: 'ask' })
+  const deny = normalizeProfile({ ...team, internalSubagents: 'deny' })
+
+  // Unmapped physical bot home (no workspacePaths.lead)
+  const leadHome = '/Users/alice/.orca/bots/lead'
+  const botConfig = {
+    ...fromSettings(),
+    collaboration: { version: 1 as const, global: deny, workspaces: { [leadHome]: allow } }
+  }
+  const byBot = resolveRuntimeCollaboration(botConfig, { workspace: '/other/repo', bot: 'lead', mode: 'team' })
+  assert.equal(byBot.profile.internalSubagents, 'allow')
+  assert.equal(byBot.source, 'workspace')
+  assert.equal(byBot.hasWorkspaceOverride, true)
+  const byHome = resolveRuntimeCollaboration(botConfig, { workspace: leadHome, mode: 'team' })
+  assert.equal(byHome.profile.internalSubagents, 'allow')
+  assert.equal(byHome.source, 'workspace')
+
+  // Explicit botHome beats a stale physical home from another user; physical home beats stale short alias
+  const multiBotConfig = {
+    ...fromSettings(),
+    collaboration: {
+      version: 1 as const, global: deny,
+      workspaces: { lead: deny, 'bot:lead': deny, '/Users/other/.orca/bots/lead': ask, [leadHome]: allow }
+    }
+  }
+  assert.equal(
+    resolveRuntimeCollaboration(multiBotConfig, { workspace: 'lead', bot: 'lead', botHome: leadHome, mode: 'team' }).profile.internalSubagents,
+    'allow'
+  )
+
+  // Mapped workspace ID queried by physical path (including Windows slash/case equivalence)
+  const physical = 'c:\\work\\repo'
+  const id = 'identity:wt2:demo'
+  const wsConfig: RuntimeConfig = {
+    ...fromSettings(),
+    workspacePaths: { [id]: physical },
+    workspaceModes: { [id]: 'duo' },
+    collaboration: { version: 1, global: deny, workspaces: { [id]: ask } }
+  }
+  assert.equal(resolveMode(wsConfig, physical), 'duo')
+  assert.equal(resolveMode(wsConfig, 'C:/Work/Repo'), 'duo')
+  for (const queryPath of [physical, 'C:/Work/Repo', id]) {
+    const resolved = resolveRuntimeCollaboration(wsConfig, { workspace: queryPath, mode: resolveMode(wsConfig, queryPath) })
+    assert.equal(resolved.mode, 'duo', queryPath)
+    assert.equal(resolved.profile.internalSubagents, 'ask', queryPath)
+    assert.equal(resolved.source, 'workspace', queryPath)
+  }
+
+  // Canonical physical override wins over a stale mapped ID
+  wsConfig.workspaceModes[physical] = 'team'
+  wsConfig.collaboration!.workspaces[physical] = deny
+  assert.equal(resolveMode(wsConfig, id), 'team')
+  assert.equal(resolveRuntimeCollaboration(wsConfig, { workspace: id, mode: 'team' }).profile.internalSubagents, 'deny')
+
+  // Opaque workspace ID mapped to a bot home follows canonical > ID > bot:<name> > <name>
+  const botFolderId = 'folder:c624a82f-2448-43f4-95de-a0aea4e22942'
+  const makeBotIdConfig = (workspaces: Record<string, CollaborationProfile>, extraPaths: Record<string, string> = {}): RuntimeConfig => ({
+    ...fromSettings(),
+    workspacePaths: { [botFolderId]: leadHome, ...extraPaths },
+    collaboration: { version: 1, global: deny, workspaces }
+  })
+  for (const query of [
+    { workspace: botFolderId, mode: 'team' as const, botHome: leadHome },
+    { workspace: leadHome, mode: 'team' as const, botHome: leadHome },
+    { workspace: 'lead', mode: 'team' as const, botHome: leadHome },
+    { workspace: 'bot:lead', mode: 'team' as const, botHome: leadHome }
+  ]) {
+    assert.equal(
+      resolveRuntimeCollaboration(makeBotIdConfig({ [leadHome]: deny, [botFolderId]: allow, 'bot:lead': allow, lead: allow }), query).profile.internalSubagents,
+      'deny'
+    )
+    assert.equal(
+      resolveRuntimeCollaboration(makeBotIdConfig({ [botFolderId]: allow, 'bot:lead': ask, lead: deny }), query).profile.internalSubagents,
+      'allow'
+    )
+    assert.equal(
+      resolveRuntimeCollaboration(makeBotIdConfig({ 'bot:lead': ask, lead: allow }, { lead: leadHome }), query).profile.internalSubagents,
+      'ask'
+    )
+    assert.equal(
+      resolveRuntimeCollaboration(makeBotIdConfig({ lead: allow }), query).profile.internalSubagents,
+      'allow'
+    )
+  }
 })

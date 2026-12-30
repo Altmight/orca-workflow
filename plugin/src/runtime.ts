@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import process from 'node:process'
 import { homedir } from 'node:os'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { fromSettings, type RuntimeConfig } from './policy.ts'
+import { fromSettings, isBotHomePath, isShortBotAlias, type Bot, type RuntimeConfig } from './policy.ts'
 
 export function runtimePaths() {
   const home = resolve(process.env.ORCA_WF_HOME || join(homedir(), '.orca-workflow'))
@@ -15,6 +15,23 @@ export function workspaceKey(input: string) {
   let path = normalize(input)
   try { path = realpathSync.native(path) } catch { /* A registered path may be offline. */ }
   return process.platform === 'win32' ? path.toLowerCase() : path
+}
+
+export function botHomeKey(bot: Bot) {
+  return workspaceKey(join(homedir(), '.orca', 'bots', bot))
+}
+
+// An offline CLI edit can precede the first workspace.list that maps a bot
+// name to its physical home. Discover the same path as the worker in that case.
+export function botWorkspacePath(config: RuntimeConfig, bot: Bot) {
+  const mapped = Object.hasOwn(config.workspacePaths, bot) ? config.workspacePaths[bot] : undefined
+  if (mapped && mapped.trim() && !isShortBotAlias(mapped)) return mapped
+  const candidates = [
+    ...Object.values(config.workspacePaths), ...Object.keys(config.collaboration?.workspaces ?? {}),
+    ...Object.keys(config.workspaceModes)
+  ].filter(path => isBotHomePath(path, bot))
+  const home = botHomeKey(bot)
+  return candidates.find(path => workspaceKey(path) === home) ?? candidates[0]
 }
 
 export function readJson<T>(file: string, fallback: T): T {

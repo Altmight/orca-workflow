@@ -24,6 +24,12 @@ Share only task-specific, authorized inputs with workers.
 
 ## Team workflow
 
+Never silently fall back to AGY tools (`invoke_subagent`, `define_subagent`,
+`run_workflow`, `swarm`). Follow the workspace or bot `internalSubagents`
+policy. The default `deny` blocks native delegation, `ask` requires owner
+approval each time, and `allow` permits it. Only `invoke_subagent` with
+`TypeName=image-generator` is exempt.
+
 Handle small, bounded tasks locally. Use context-governance for topic changes and
 handoff. Before unfamiliar code or files over 200 lines, use
 `tokless skeleton <path> --depth 2` or `tokless slice <path>#<symbol> -n`.
