@@ -11,7 +11,7 @@ import { flashModel } from './models'
 import { driftChanges } from './workbench'
 import { clearNotice, confirmingSync, runAction, saving, submit, receive, error } from './panel-state'
 
-type Draft = { base: CollaborationProfile; profile: CollaborationProfile }
+type Draft = { base: CollaborationProfile; profile: CollaborationProfile; leaderScope?: string; workspaceBinding?: string }
 const scope = atom<Scope>('scope', 'workspace')
 const drafts = atom<Record<string, Draft>>('drafts', {})
 
@@ -87,13 +87,13 @@ function roleCard(role: Role, profile: CollaborationProfile, catalog: AgentModel
         const effort = selected(model)?.efforts.find(e => e.value === saved?.effort)?.value
         edit(applyRoleModelChange(profile, role, { model, effort }))
       }} />}
-    {efforts.length > 0 && <Select label={title + ' · 思考深度'} value={saved?.effort ?? inherit}
+    {(efforts.length > 0 || !!saved?.effort) && <Select label={title + ' · 思考深度'} value={saved?.effort ?? inherit}
       options={effortOptions} disabled={busy}
       onChange={value => edit(applyRoleModelChange(profile, role, {
         model: saved?.model, effort: value === inherit ? undefined : value
       }))} />}
     {agent !== 'none' && !saved?.model && saved?.effort && <Text size="sm" muted>
-      派发时会自动填入该代理的默认模型，使所选思考深度生效。
+      {role === 'leader' ? '同步 Bot 时会指定当前默认模型，以应用此思考深度。' : '派发时会自动填入该代理的默认模型，使所选思考深度生效。'}
     </Text>}
   </Box>
 }
@@ -101,6 +101,9 @@ function roleCard(role: Role, profile: CollaborationProfile, catalog: AgentModel
 function form(snapshot: PanelStateSnapshot, target: Scope) {
   const local = target === 'workspace'
   const workspaceKey = snapshot.focusedWorkspace?.key
+  if (local && snapshot.focusedWorkspace?.scopeConflict) {
+    return <EmptyState icon="folder" title="工作区身份冲突" description="核对工作区后刷新，或切换到「全局默认」编辑配置。" />
+  }
   if (local && !workspaceKey) {
     return <EmptyState icon="folder" title="未聚焦工作区" description="请先聚焦工作区，或切换到「全局默认」编辑配置。" />
   }
@@ -109,24 +112,55 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
   const draft = read(drafts)[key]
   const profile = draft?.profile ?? base
   const changed = draft && JSON.stringify(draft.base) !== JSON.stringify(base)
+  const leaderScope = local ? snapshot.focusedWorkspace?.leaderScope : undefined
+  const workspaceBinding = local ? snapshot.focusedWorkspace?.workspaceBinding : undefined
+  const bot = leaderScope && snapshot.focusedWorkspace?.leaderBot
+  const staleScope = !!draft && (draft.leaderScope !== leaderScope || draft.workspaceBinding !== workspaceBinding)
+  const receipt = bot && snapshot.leaderSync?.bot === bot ? snapshot.leaderSync : undefined
   const busy = read(saving)
   function edit(next: CollaborationProfile) {
-    update(drafts, current => ({ ...current, [key]: { base: draft?.base ?? base, profile: next } }))
+    update(drafts, current => ({ ...current, [key]: {
+      base: draft?.base ?? base, profile: next, leaderScope: draft ? draft.leaderScope : leaderScope,
+      workspaceBinding: draft ? draft.workspaceBinding : workspaceBinding
+    } }))
     clearNotice()
   }
   async function save(reset = false) {
+    if (staleScope) return
     await submit(async () => {
-      const snapshot = reset
-        ? await plugin.request('triad.workspace.reset', { workspaceKey: workspaceKey! })
+      const guard = {
+        ...(workspaceBinding && {workspaceBinding}),
+        ...(bot && leaderScope && { leaderGuard: { bot, leaderScope, base: reset ? base : draft?.base ?? base,
+          ...(reset && {inherited:snapshot.global}) } })
+      }
+      const next = reset
+        ? await plugin.request('triad.workspace.reset', { workspaceKey: workspaceKey!, ...guard }, {timeoutMs:100000})
         : await plugin.request('triad.config.save', local
-            ? { scope: target, workspaceKey: workspaceKey!, profile } : { scope: target, profile })
+            ? { scope: target, workspaceKey: workspaceKey!, profile, ...guard } : { scope: target, profile }, {timeoutMs:100000})
+      const focus = next.focusedWorkspace
+      if (local && (focus?.scopeConflict || focus?.key !== workspaceKey ||
+          (workspaceBinding && focus?.workspaceBinding !== workspaceBinding) ||
+          (reset && (next.workspaceOverride || next.effective.hasWorkspaceOverride || next.effective.source !== 'global')))) {
+        const warning = reset ? '未确认恢复继承，请刷新后核对当前工作区。' : '未确认工作区保存结果，请刷新后核对。'
+        return {snapshot:{...next,warnings:[...next.warnings,warning]},message:''}
+      }
       discard(key)
-      return { snapshot, message: reset ? '已恢复继承全局默认' : '已保存并同步状态栏' }
+      return { snapshot:next, message: next.leaderSync?.retry || next.warnings.some(w => /保存失败|不会保存|默认值未确认/.test(w))
+        ? '' : reset ? '已恢复继承全局默认' : '已保存并同步状态栏' }
     })
   }
   return <Stack gap="md">
+    <Text size="sm" muted>{bot
+      ? '更改领袖或恢复继承时，仅同步 ' + bot + ' 的默认代理、模型和深度。新聊天和自动化使用新默认值。支持同步的已有聊天下轮生效，手动选择保留。'
+      : (local ? '仅保存当前工作区配置。未唯一识别本机 Bot，不会同步。' : '仅保存 Triad 全局配置，不更改 Bot 或 Orca 默认代理。')}</Text>
+    {receipt && <Callout tone={receipt.retry ? 'warning' : 'success'}><Text>{receipt.message}</Text></Callout>}
+    {bot && leaderScope && !draft && base.enabled && base.roles.leader !== 'none' &&
+      <Button variant="outline" size="sm" disabled={busy} onPress={() => submit(async () => ({
+        snapshot:await plugin.request('triad.leader.retry',{workspaceKey:workspaceKey!,bot,leaderScope,base},{timeoutMs:70000}), message:''
+      }))}>{receipt?.retry ? '重试同步 ' + bot : '重新应用已保存领袖到 ' + bot}</Button>}
     {draft && <Row justify="between" wrap>
-      <Text tone="warning">{changed ? '配置已在外部更新，仍显示未保存的草稿。' : '有未保存的更改'}</Text>
+      <Text tone="warning">{staleScope ? '工作区或同步范围已变化，请放弃草稿后重新编辑。' :
+        changed ? '配置已在外部更新，仍显示未保存的草稿。' : '有未保存的更改'}</Text>
       <Button variant="ghost" size="sm" disabled={busy} onPress={() => discard(key)}>放弃草稿</Button>
     </Row>}
     <RadioGroup label="协作预设" value={profile.enabled ? profile.preset : 'off'} disabled={busy} options={[
@@ -163,11 +197,11 @@ function form(snapshot: PanelStateSnapshot, target: Scope) {
       </Stack>
     </Card>}
     <Row wrap>
-      <Button tone="accent" variant="solid" disabled={busy} onPress={() => save()}>
+      <Button tone="accent" variant="solid" disabled={busy || staleScope} onPress={() => save()}>
         {local ? '保存当前工作区覆盖' : '保存全局默认'}
       </Button>
       {local && snapshot.effective.hasWorkspaceOverride &&
-        <Button variant="outline" disabled={busy} onPress={() => save(true)}>恢复继承全局默认</Button>}
+        <Button variant="outline" disabled={busy || staleScope} onPress={() => save(true)}>恢复继承全局默认</Button>}
     </Row>
   </Stack>
 }
@@ -183,15 +217,15 @@ export function collaboration(snapshot: PanelStateSnapshot) {
       clearNotice()
     }} />
     {form(snapshot, target)}
-    <Collapsible title="多工作区与 Bot 覆盖" defaultOpen={false}>
+    {!snapshot.focusedWorkspace?.scopeConflict && <Collapsible title="多工作区与 Bot 覆盖" defaultOpen={false}>
       <Table label="工作区与 Bot 覆盖" columns={[
         { key: 'name', label: '目标' }, { key: 'mode', label: '模式 / 预设' }, { key: 'roles', label: '分工', minWidth: 'md' }
       ]} rows={snapshot.workspaceMatrix.map(r => ({ key: r.key, cells: {
         name: (r.isFocused ? '● ' : '') + r.label + (r.source === 'workspace' ? ' · 覆盖' : ' · 默认'),
         mode: r.mode.toUpperCase() + ' / ' + r.preset, roles: r.rolesSummary
       } }))} />
-    </Collapsible>
-    {botSync(snapshot)}
+    </Collapsible>}
+    {!snapshot.focusedWorkspace?.scopeConflict && botSync(snapshot)}
   </Stack>
 }
 
@@ -214,12 +248,13 @@ function botSync(s: PanelStateSnapshot) {
   const expectedChanges = report && driftChanges(report)
   const confirm = read(confirmingSync)
   const busy = read(saving)
+  const binding = s.focusedWorkspace?.workspaceBinding
   return <Collapsible title="Orca Bot 同步" defaultOpen={false}>
     <Stack gap="sm">
-      <Text size="sm" muted>检查 lead 与 scholar 是否使用各自的领袖代理。全局及新标签默认代理只读，请在 Orca 设置中修改。</Text>
+      <Text size="sm" muted>仅比较 lead 与 scholar 的代理，不核对模型或深度。全局及新标签默认代理只读，请在 Orca 设置中修改。</Text>
       <Button disabled={busy} onPress={() => {
         set(confirmingSync, false)
-        return runAction({ action: 'sync-orca' })
+        return runAction({ action: 'sync-orca' },binding)
       }}>检查同步状态</Button>
       {report?.bots.map(row => comparison(row.bot, row))}
       {report && comparison('全局默认代理 · 只读', report.globalDefaultAgent)}
@@ -231,7 +266,7 @@ function botSync(s: PanelStateSnapshot) {
           <Row wrap>
             <Button disabled={busy} tone="warning" onPress={() => {
               set(confirmingSync, !confirm)
-              if (confirm) return runAction({ action: 'sync-orca', apply: true, expectedChanges })
+              if (confirm) return runAction({ action: 'sync-orca', apply: true, expectedChanges },binding)
             }}>{confirm ? '确认应用同步' : '应用同步到 Orca Bot'}</Button>
             {confirm && <Button onPress={() => set(confirmingSync, false)}>取消</Button>}
           </Row>

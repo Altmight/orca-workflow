@@ -10,13 +10,12 @@ Lead and scholar default to team. Ordinary workspaces start off.
 Open **Triad Collaboration** in the right sidebar. One view combines live
 status and configuration.
 
-- **分工与状态** shows the focused workspace and effective mode. When idle,
-  **协作层级蓝图** lists assigned roles, permissions, models and effort.
-  With active or pending work, **实时执行树** takes the top spot. Expand
-  the blueprint below it to compare the plan with the running agents.
-  Each parent shows up to six children, with separate counts for completed
-  and additional tasks. **底层代理进程** starts closed and lists up to four
-  Orca agents plus the number of additional processes.
+- **分工与状态** keeps one **协作层级蓝图** expanded, including when idle.
+  Branches show permission, confirmed work (**运行中**), pending items
+  (**待处理**) and unverified activity (**待核实**). Counts cover parallel
+  workers, with separate helper branches for development and review.
+  **模型与分工详情** distinguishes the assignment from dispatched or observed
+  settings. **代理进程** lists up to four scoped processes and a remaining count.
 - Gate and freeze notices show the affected task and a short reason.
   The Leader decides on further rework or escalates scope and risk to the owner.
   To authorize a new revision, run
@@ -31,8 +30,40 @@ status and configuration.
 
 Run `orca-wf status --tree --workspace "$PWD"` for the project tree or
 `orca-wf status --tree --json --bot lead` for structured bot tasks across
-projects. The CLI and panel share the same hierarchy builder. A `d=1` helper
+projects. The CLI keeps its task tree and blueprint. A `d=1` helper
 cannot delegate. `已回退` flags a fallback and `越界` flags a scope violation.
+
+The sidebar matches current dispatch identities and reads local
+`orca orchestration worker-show --full` for scoped tasks with native IDs.
+It probes up to 16 per refresh, four at a time with a shared 2.4-second budget.
+During observed work or waiting it checks again after 12 seconds. Missing,
+conflicting or failed reads never preserve a previous running signal. Task
+and dispatch IDs must agree throughout the current worker report, including
+nested dispatches, observations and projections. Terminal handles and IDs
+must also agree. A current stop, cancellation, interruption, failure,
+unreported exit or release overrides a working projection. A stop request
+in progress suppresses the running badge without confirming that the worker
+exited. A matching finished terminal from `agents.list` overrides stale work
+and stays out of the folded process list and counts. Another worker on the
+same engine cannot confirm that dispatch. Cleanup results and diagnostics
+cannot establish current activity.
+The check skips history, request echoes and chat transcripts.
+The worker checks the Bot, workspace selector, checkout and inherited parent
+scope before inspecting a dispatch. An isolated task can appear in both the
+launch workspace and its child checkout. A collaboration selector, when
+present, identifies the launch scope. The execution checkout is checked
+separately for `--workspace`, `--bot` and implicit launches. If startup
+recorded only a path, the sidebar also checks the checkout ID and paths
+reported by `worker-show`, including inside `worker.dispatch`, against
+the final workspace list on every refresh. A sibling remap excludes that
+task from badges, model details and counts even with no scoped agents.
+After the final host read the worker checks the latest task and dispatch
+identities again. A follow-up loses the previous running badge and model
+until verified, while independent workers keep their own observations.
+Unlinked processes and unmatched tasks are reported separately. A shared engine cannot
+identify a role. Settled, released or superseded dispatches stay out of live
+counts even if the local task is still active. Refresh leaves tasks and locks
+unchanged. Inspect the dispatch before deciding how to recover a stale record.
 
 The worker probes Orca on activation and refreshes workspace-specific catalogs
 on focus changes. Use **刷新模型** to retry or `orca-wf models --json` to
@@ -92,12 +123,60 @@ The CLI reads role assignments for each dispatch, including review from
 
 ## Orca configuration sync
 
+In **当前工作区**, check the Bot named above the form. Saving a changed
+enabled leader (agent, model or effort) automatically updates only that local
+Bot, including when **恢复继承全局默认** changes the assignment. Startup,
+refresh, mode commands, unrelated edits, global saves, ambiguous workspaces,
+Off and unassigned leaders never initiate the write. A display name alone
+cannot identify a Bot. The worker checks the focused workspace and the full
+host list again before applying or retrying. When the workspace ID, host path
+or saved mapping disagree, or a Bot has multiple homes, **工作区身份冲突**
+hides workspace activity and blocks local saves, resets and Bot sync. Check
+`workspacePaths`, `collaboration.workspaces` and `workspaceModes` in
+`runtime-config.json`. A second home in a profile or mode still counts even
+when Orca lists only one folder. A workspace under `A/.orca/bots/lead/notes`
+belongs to the same Bot home as `A/.orca/bots/lead`. You can reset their
+override together. An entry under `B/.orca/bots/lead` creates a conflict.
+Folders such as `lead-copy` retain their own workspace keys. Refresh and
+global saves preserve conflicting entries. Manual sync checks the homes of
+all requested Bots even when you open the panel in an ordinary workspace.
+The global profile remains available. The same checks protect ordinary folders.
+If Orca reuses an ID for another path, the panel keeps both profiles intact
+and hides activity from both folders. Check the mapping, refocus and refresh.
+When the conflict clears, discard old drafts and check any sync preview again.
+An incomplete host list blocks automatic synchronization. A local-only edit
+stays local even if the Bot later becomes identifiable. If the scope changes
+while editing, use **放弃草稿** and review the new scope before editing again.
+
+The worker validates the catalog before saving. The guarded CLI rechecks
+the catalog, saved selection and live agent. After the last Bot list read,
+it also checks the focused workspace ID, home and related mappings again.
+A conflicting or changed mapping blocks the write. The final read and
+`orca bot set` are separate operations, so a concurrent external edit can
+still race with the command.
+Both option flags are explicit, including `default` resets. Effort alone pins
+the current default model. **恢复继承全局默认** clears both plugin storage
+copies before removing the override from disk. If storage denies the reset,
+the disk override stays in effect across reloads and the Bot is untouched.
+The panel confirms inheritance only after checking that the same workspace
+has no remaining override.
+After restoring access, refresh and choose **恢复继承全局默认** again.
+If storage or the host fails after a local save,
+the panel reports the partial result. Check the Bot before retrying, especially
+after a timeout. **重试同步** checks again and never runs automatically.
+**重新应用已保存领袖** also works after a reload. A successful agent readback
+can leave model and effort unverified when Orca omits them.
+
+New chats and automations use the updated Bot defaults. On hosts that sync
+open chats, chats following those defaults switch on the next turn. Explicit
+composer choices remain in effect.
+
 `orca-wf sync-orca [--bot lead|scholar] [--apply] [--json]` compares each bot's
 current agent with its Leader / Planner. Preview is read-only. Add `--apply`
 to update differing agents via `orca bot set`. Switching an agent clears the
 bot's previous model and options and applies any saved leader model and effort.
 Missing bots, disabled collaboration
-and unassigned leaders cause no bot changes. Saving a profile leaves bots unchanged. Change Orca's global and new-tab default agent in Settings. There is
+and unassigned leaders cause no bot changes. Change Orca's global and new-tab default agent in Settings. There is
 no public plugin or CLI write API for it.
 
 When reloading the plugin, Orca may ask you to approve the trusted worker

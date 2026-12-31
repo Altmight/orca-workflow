@@ -1,6 +1,8 @@
-import { collaborators, deriveMode, names, normalizeProfile, resolveRuntimeCollaboration, type Role } from './collaboration.ts'
+import { collaborators, deriveMode, names, normalizeProfile, resolveRuntimeCollaboration } from './collaboration.ts'
 import { normalizeRuntimeConfig } from './config.ts'
-import { buildCollaborationHierarchy, taskBot, type HierarchyInput } from './hierarchy.ts'
+import { isWorkingStatus, type HierarchyInput } from './hierarchy.ts'
+import { botHome, botScope, scopePath, workspaceIdentity, workspaceScope, type HostRow } from './leader.ts'
+import { checkoutPathMatches, finishedProcess, sidebarHierarchy, type ActivityOptions } from './activity.ts'
 import { findWorkspaceKey, isShortBotAlias, normalizeWorkspacePath, resolveMode, resolveTargetBot, type Bot, type RuntimeConfig } from './policy.ts'
 import type {
   ActionRequest, FocusedWorkspaceInfo, LiveAgent, WorkflowNotice,
@@ -104,8 +106,8 @@ export function formatRoleChain(input: unknown) {
     (i === 0 ? '' : i === 1 ? ' → ' : ' · ') + agent + '(' + roles.join('/') + ')').join('') || 'Solo (未分配)'
 }
 
-export type WorkspaceList = { id: string; path: string; name: string }[]
-function matrix(config: RuntimeConfig, focus: FocusedWorkspaceInfo | null, list: WorkspaceList) {
+export type WorkspaceList = HostRow[]
+function matrix(config: RuntimeConfig, focus: FocusedWorkspaceInfo | null, list: WorkspaceList, validLabel: (id:string) => boolean) {
   const bots: Bot[] = ['lead', 'scholar']
   const paths = config.workspacePaths
   const same = (a: string, b?: string) => !!b && (a === b || workspaceKey(a) === workspaceKey(b))
@@ -135,12 +137,14 @@ function matrix(config: RuntimeConfig, focus: FocusedWorkspaceInfo | null, list:
       source: local ? 'workspace' : resolved.source })
   }
   for (const bot of bots) {
+    if (botScope(config,bot,list).conflict) continue
     const mapped = Object.hasOwn(paths, bot) && paths[bot] && !isShortBotAlias(paths[bot]) ? paths[bot] : undefined
     add(mapped ?? bot, bot, focusedBot === bot, bot)
   }
   const labels = new Map<string, string>()
   for (const row of list) {
-    for (const key of [row.id, row.path, paths[row.id]]) if (key) labels.set(workspaceKey(key), row.name)
+    if (!validLabel(row.id)) continue
+    for (const key of [row.id, row.path]) if (key) labels.set(workspaceKey(key), row.name)
   }
   const keys = [...Object.keys(config.collaboration?.workspaces ?? {}), ...Object.keys(config.workspaceModes), focused]
   const seen = new Set<string>()
@@ -172,31 +176,37 @@ export function pathsOverlap(a: string, b: string): boolean {
 
 export function summarizeAgents(input: unknown, focus: FocusedWorkspaceInfo | null) {
   const liveAgents: LiveAgent[] = []
-  let totalAgents = 0
+  if (focus && workspaceIdentity({},focus).conflict) focus = null
+  const scopeKey = (value: string) => scopePath(value) || value
   const keys = new Set([focus?.key, focus?.workspaceId, focus?.path, focus?.bot]
-    .filter((key): key is string => !!key).map(workspaceKey))
+    .filter((key): key is string => !!key).map(scopeKey))
   for (const entry of Array.isArray(input) ? input : []) {
     const row = record(entry)
-    const id = str(row.id) || str(row.terminalId) || str(row.sessionId)
+    const terminalId = str(row.terminalId)
+    const id = str(row.id) || terminalId || str(row.sessionId)
+    const dispatchId = str(row.dispatchId) || str(record(row.task).dispatchId)
     const name = str(row.displayName) || str(row.name) || str(row.title) || str(record(row.task).title)
     const agent = str(row.agent) || str(row.type) || str(row.agentType)
-    const status = (str(row.state) || str(row.status)).trim()
-    if (!(id || name || agent) || /^(done|completed|stopped|exited|failed|cancelled|canceled)$/i.test(status)) continue
-    totalAgents++
+    const states = [str(row.state).trim(),str(row.status).trim()]
+    const status = states.find(finishedProcess) || states[0] || states[1]
+    if (!(id || dispatchId || name || agent)) continue
     const nested = record(row.workspace)
     const scopes = [row.workspaceId, row.workspace, row.workspacePath, nested.id, nested.path].map(str).filter(Boolean)
     // Orca already scopes agents.list to the focus. Additional workspace fields may further disambiguate.
-    if (focus && scopes.length && !scopes.some(key => keys.has(workspaceKey(key)))) continue
-    const dispatchId = str(row.dispatchId) || str(record(row.task).dispatchId)
+    if (!focus || scopes.some(key => !keys.has(scopeKey(key)))) continue
     liveAgents.push({
-      id, ...(dispatchId && { dispatchId }), name: compact(name), agent: compact(agent), status: compact(status),
+      id, ...(terminalId && terminalId !== id && {terminalId}), ...(dispatchId && { dispatchId }),
+      name: compact(name), agent: compact(agent), status: compact(status),
       workspace: compact(scopes[0] || '')
     })
   }
-  // Only the folded process list is capped. Keep full identities for attribution.
-  const agents = liveAgents.slice(0, 4).map(({ id, name, agent, status, workspace }) =>
+  // Retain scoped exit evidence for attribution only. A finished terminal
+  // cannot occupy a visible slot or increase either live process counter.
+  const visible = liveAgents.filter(a => !finishedProcess(a.status))
+  const agents = visible.slice(0, 4).map(({ id, name, agent, status, workspace }) =>
     ({ id: compact(id), name, agent, status, workspace }))
-  return { agents, liveAgents, activeAgents: liveAgents.length, totalAgents }
+  return { agents, liveAgents, activeAgents: visible.filter(a => isWorkingStatus(a.status) && !/^active$/i.test(a.status)).length,
+    totalAgents: visible.length }
 }
 
 function reviewFailure(dev: Record<string, unknown>, id: string, tasks: Record<string, unknown>) {
@@ -292,50 +302,103 @@ function freezeNotices(frozen: unknown, localTasks: Map<string, Record<string, u
 
 export function buildWorkbenchData(stateJson: unknown, input: unknown,
   focus: FocusedWorkspaceInfo | null, workspaceList: WorkspaceList = [],
-  options?: Pick<HierarchyInput, 'mode' | 'profile' | 'runningAgentCount' | 'agentModels' | 'liveAgents'>) {
+  options?: Pick<HierarchyInput, 'mode' | 'profile' | 'runningAgentCount' | 'agentModels' | 'liveAgents'> & ActivityOptions) {
   const { config } = normalizeRuntimeConfig(input)
+  const identity = focus && workspaceScope(config,focus,workspaceList)
+  if (identity?.conflict) {
+    focus = null
+    options = undefined
+  } else if (focus && identity?.bot) focus = {...focus,bot:identity.bot}
   const state = record(stateJson)
   const tasks = record(state.tasks)
   const audit = Array.isArray(state.audit) ? state.audit : []
-  const current = new Set([focus?.key, focus?.path, focus?.workspaceId, focus?.bot].filter((id): id is string => !!id))
-  for (const id of [...current]) if (config.workspacePaths[id]) current.add(config.workspacePaths[id])
-  const aliases = new Set([...current].map(workspaceKey))
+  const rowsById = new Map<string,WorkspaceList>()
   for (const row of workspaceList) {
-    if (current.has(row.id) || aliases.has(workspaceKey(row.path))) {
-      current.add(row.id)
-      current.add(row.path)
-    }
+    const matches = rowsById.get(row.id) ?? []
+    matches.push(row)
+    rowsById.set(row.id,matches)
   }
-  const focusedPaths = [...current]
-  function local(path: string) {
-    const mapped = config.workspacePaths[path]
-    return !!path && focusedPaths.some(key => pathsOverlap(path, key) || (typeof mapped === 'string' && pathsOverlap(mapped, key)))
+  const identities = new Map<string,ReturnType<typeof workspaceIdentity>>()
+  function identify(id: string) {
+    if (!identities.has(id)) identities.set(id,workspaceIdentity(config.workspacePaths,{workspaceId:id},rowsById.get(id)))
+    return identities.get(id)!
+  }
+  // Resolve each selector independently against one verified focus. A
+  // conflicting alias cannot add another root, even for a freeze or helper.
+  function local(selector: string) {
+    if (!focus || !selector) return false
+    const candidate = identify(selector)
+    if (candidate.conflict) return false
+    if (candidate.path && identity?.path) return pathsOverlap(candidate.path,identity.path)
+    return selector === focus.key || selector === focus.workspaceId || selector === focus.bot
   }
 
-  const roleActivity: Partial<Record<Role, number>> = {}
   const gates: WorkflowNotice[] = []
   const localTasks = new Map<string, Record<string, unknown>>()
-  let latestHelper: Record<string, unknown> | undefined
-  let activeTasks = 0, pendingGates = 0
+  let pendingGates = 0
+  // Stored selectors and IDs learned only from worker-show must both agree
+  // with the execution checkout. A Bot home may contain several siblings.
+  function checkoutMatches(id: string, cwd: string, requirePath: boolean) {
+    if (!id || id.trim() !== id || identify(id).conflict) return false
+    const suffix = normalizeWorkspacePath(id.split('::').at(-1)!)
+    const mapped = Object.hasOwn(config.workspacePaths,id) ? config.workspacePaths[id] : ''
+    const listed = rowsById.get(id)?.[0]?.path
+    const claims = [suffix,mapped,listed].filter((path): path is string => !!path)
+    return (!requirePath || claims.length > 0) && claims.every(path => checkoutPathMatches(cwd,path))
+  }
+  // The optional collaboration selector names the launch scope. Worker-start
+  // records a separate execution checkout, including for implicit/Bot launches.
+  function selectedWorkspace(task: Record<string, unknown>, selector: string, workspace: string, cwd: string) {
+    const origin = normalizeWorkspacePath(workspace), child = normalizeWorkspacePath(cwd)
+    const isolated = !!origin && !!child && !local(workspace) && !focus?.bot
+    const tree = str(task.worktree)
+    if (tree && tree !== 'current') {
+      const byId = tree.startsWith('id:')
+      const id = byId ? tree.slice(3) : tree.replace(/^path:/,'')
+      if ((!byId && !normalizeWorkspacePath(id)) || !checkoutMatches(id,cwd,isolated)) return false
+    } else if (isolated) {
+      // A legacy lock may only have a cwd. Keep its notice without using
+      // that record to inspect a worker in a different checkout.
+      return !tree && !selector && (!task.dispatchId || str(task.status).toLowerCase() !== 'active')
+    }
+    if (focus?.bot) return !selector || isShortBotAlias(selector,focus.bot) || local(selector)
+    if (!isolated) return !selector || local(selector)
+    return !task.needsWorktreeConfirmation && child === identity?.path &&
+      (!selector || identify(selector).path === origin)
+  }
+  // A Bot can dispatch into a different checkout. Explicit collaboration
+  // selectors, including those inherited by a helper, must still agree.
+  function scoped(task: Record<string, unknown>) {
+    if (!focus) return false
+    let current = task
+    let owner: Bot | undefined
+    let inWorkspace: boolean | undefined
+    for (let depth = 0; depth < 3; depth++) {
+      const selector = str(current.collaborationWorkspaceId)
+      const workspace = str(current.workspace), cwd = str(current.cwd)
+      for (const id of [str(current.collaborationBot),str(current.collaborationSource),selector,workspace,cwd]) {
+        if (!id) continue
+        const {bot,conflict,path} = identify(id)
+        if (conflict || (bot && ((focus.bot && bot !== focus.bot) || (owner && owner !== bot)))) return false
+        // A stale task may be the only remaining reference to a foreign
+        // home. Its Bot name alone cannot bridge two physical roots.
+        if (focus.bot && path && botHome(path) && identity?.path && path !== identity.path) return false
+        owner ??= bot
+      }
+      if (!selectedWorkspace(current,selector,workspace,cwd)) return false
+      if (workspace || cwd || selector) inWorkspace ??= local(workspace) || local(cwd) || local(selector)
+      if (!current.parent) break
+      current = record(tasks[str(current.parent)])
+    }
+    return !!(focus.bot && owner) || !!inWorkspace
+  }
   for (const [key, value] of Object.entries(tasks)) {
     const task = record(value)
-    const owner = focus?.bot && taskBot(task, tasks)
-    if (owner ? owner !== focus?.bot : !local(str(task.workspace)) && !local(str(task.cwd))) continue
+    if (!scoped(task)) continue
     const id = str(task.id) || key
     localTasks.set(id, task)
     const status = str(task.status).toLowerCase()
-    if (task.role === 'sub-helper' && (!latestHelper ||
-      (status === 'active' && latestHelper.status !== 'active') ||
-      ((status === 'active') === (latestHelper.status === 'active') &&
-        Number(task.updateSequence ?? 0) >= Number(latestHelper.updateSequence ?? 0)))) latestHelper = task
     const gate = str(task.pendingGateId)
-    if (status === 'active') {
-      activeTasks++
-      const role = task.role === 'sub-research' ? 'research' : task.role === 'sub-helper' ? 'helper' : task.role
-      if (role === 'dev' || role === 'review' || role === 'research' || role === 'helper' || role === 'leader') {
-        roleActivity[role] = (roleActivity[role] ?? 0) + 1
-      }
-    }
     if (gate && status !== 'stopped') {
       pendingGates++
       if (gates.length < 3) gates.push({ id: compact(id), reason: gateReason(task, id, tasks, audit) })
@@ -348,12 +411,14 @@ export function buildWorkbenchData(stateJson: unknown, input: unknown,
     workspace, workspaceId: focus?.workspaceId, bot, mode: resolveMode(config, workspace, bot),
     canonicalize: workspaceKey
   })
+  const {hierarchy,roleActivity} = sidebarHierarchy({
+    ...effective, tasks:localTasks, frozenIds, profiles:config.profiles,
+    acceptsCheckout: ({id,paths},cwd) => (!id || checkoutMatches(id,cwd,false)) &&
+      paths.every(path => checkoutPathMatches(cwd,path))
+  })
   return {
-    hierarchy: buildCollaborationHierarchy({ ...effective, tasks: localTasks, frozenIds, profiles: config.profiles }),
-    ...(latestHelper?.fallbackUsed === true ? { helperFallback: compact(
-      [str(latestHelper.effectiveAgent) || str(latestHelper.agent), str(latestHelper.effectiveModel) || str(latestHelper.model) || '默认'].join(' · '), 42) } : {}),
-    roleActivity, gates, frozenItems,
-    workspaceMatrix: matrix(config, focus, workspaceList),
-    runtimeCounts: { activeTasks, pendingReviews: roleActivity.review ?? 0, pendingGates, frozenLocks }
+    hierarchy, roleActivity, gates, frozenItems,
+    workspaceMatrix: identity?.conflict ? [] : matrix(config, focus, workspaceList,id => !identify(id).conflict),
+    runtimeCounts: { activeTasks:hierarchy.activeTaskCount, pendingReviews:hierarchy.pendingReviewCount, pendingGates, frozenLocks }
   }
 }

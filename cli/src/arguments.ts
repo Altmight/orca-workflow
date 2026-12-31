@@ -38,6 +38,8 @@ export const help = [
   '  sync [--workspace path]',
   '  sync-orca [--bot lead|scholar] [--apply] [--json] (read-only unless --apply)',
   '    With --apply --bot, guard a preview with --expected-current id --expected-desired id [--expected-model id] [--expected-effort level].',
+  '    Add --leader-options to replace both options (including default resets) even for the same agent.',
+  '    A guarded apply can pin --expected-home path and --expected-workspace-id id to check the saved mapping.',
   '  checkpoint --cwd abs --summary text [--next text]',
   '',
   'advance waits for one stage only (--timeout defaults to 1800 seconds).',
@@ -51,9 +53,9 @@ export function parse(args: string[]) {
   const options: Record<string, string> = Object.create(null)
   const writable: string[] = []
   const deps = new Set<string>()
-  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','auto-authorize','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree','global']
+  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','auto-authorize','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree','global','leader-options']
   const expectations = ['expected-current','expected-desired']
-  const guards = [...expectations,'expected-model','expected-effort']
+  const guards = [...expectations,'expected-model','expected-effort','expected-home','expected-workspace-id']
   const unique = [...guards,'repo','recipe','internal-subagents']
   const values = 'review-agent review-model review-effort review-fallback-agent review-fallback-model review-fallback-effort fallback-agent fallback-model fallback-effort max-rounds total-timeout poll-ms agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
   for (let i = 0; i < args.length; i++) {
@@ -108,13 +110,14 @@ export function parse(args: string[]) {
       Object.keys(options).some(key => !['workspace','agent','json'].includes(key)))) {
     throw new Error('Expected models [--agent antigravity|codex|dsh] [--workspace path] [--json]')
   }
-  if (guards.some(key => key in options) &&
+  if ((options['leader-options'] || guards.some(key => key in options)) &&
       (positionals[0] !== 'sync-orca' || !options.apply || !options.bot || !expectations.every(key => key in options))) {
     throw new Error('--expected-current and --expected-desired require each other and sync-orca --apply --bot')
   }
   if (positionals[0] === 'sync-orca') {
     if (positionals.length !== 1) throw new Error('Unexpected argument')
-    if (writable.length || Object.keys(options).some(key => !['bot','apply','json',...guards].includes(key))) {
+    if (args.filter(arg => arg === '--bot').length > 1) throw new Error('Duplicate --bot')
+    if (writable.length || Object.keys(options).some(key => !['bot','apply','json','leader-options',...guards].includes(key))) {
       throw new Error('Expected sync-orca [--bot lead|scholar] [--apply] [--json]')
     }
   } else if (options.apply) throw new Error('--apply requires sync-orca')
@@ -164,7 +167,7 @@ export function parse(args: string[]) {
     rework:'feedback feedback-file criteria fresh escalate agent model effort',
     'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason',status:'full workspace bot active limit tree',
     prune:'older-than all dry-run keep-audit',sync:'workspace',
-    'sync-orca':'bot apply expected-current expected-desired expected-model expected-effort',checkpoint:'cwd summary next'
+    'sync-orca':'bot apply leader-options ' + guards.join(' '),checkpoint:'cwd summary next'
   }
   const command = positionals[0] === 'dispatch' ? positionals.slice(0,2).join(' ') : positionals[0]
   if (options.bot && options.workspace) {

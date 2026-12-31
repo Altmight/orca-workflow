@@ -1,5 +1,5 @@
 import type { Bot } from './policy'
-import type { CollaborationHierarchy } from './hierarchy'
+import type { SidebarHierarchy } from './activity'
 import type { CollaborationProfile, CollaboratorId, Mode, Role, ResolvedCollaboration } from './collaboration'
 
 export type FocusedWorkspaceInfo = {
@@ -9,6 +9,10 @@ export type FocusedWorkspaceInfo = {
   path?: string | null
   key?: string | null
   bot?: 'lead' | 'scholar' | null
+  leaderBot?: Bot
+  leaderScope?: string
+  workspaceBinding?: string
+  scopeConflict?: boolean
 }
 export type AgentModelOption = {
   id: string
@@ -30,7 +34,7 @@ export type AgentModelsState = {
   fetchedAt?: string
   error?: string
 }
-export type LiveAgent = { id: string; name: string; agent: string; status: string; workspace: string; dispatchId?: string }
+export type LiveAgent = { id: string; name: string; agent: string; status: string; workspace: string; dispatchId?: string; terminalId?: string }
 export type WorkflowNotice = { id: string; reason: string }
 export type WorkspaceMatrixRow = {
   key: string
@@ -53,23 +57,25 @@ export type SyncOrcaChanges = [SyncOrcaExpectedChange, ...SyncOrcaExpectedChange
 export type SyncOrcaPreview = {
   text?: string
   dryRun: boolean
-  bots: (Comparison & { bot: Bot; applied: boolean; model?: string; effort?: string })[]
+  bots: (Comparison & { bot: Bot; applied: boolean; model?: string; effort?: string
+    optionsReadback?: 'verified' | 'unavailable'; appliedModel?: string })[]
   globalDefaultAgent: Comparison & { writable: false }
 }
 export type ActionRequest =
   | { action: 'sync-orca'; bot?: Bot; apply?: false; expectedChanges?: never }
-  | { action: 'sync-orca'; bot?: Bot; apply: true; expectedChanges: SyncOrcaChanges }
+  | { action: 'sync-orca'; bot?: Bot; apply: true; expectedChanges: SyncOrcaChanges; leaderOptions?: true
+      expectedHome?: string; expectedWorkspaceId?: string }
   | { action: 'probe-models'; workspace?: string; agent?: CollaboratorId }
 export type PanelStateSnapshot = {
   focusedWorkspace: FocusedWorkspaceInfo | null
   global: CollaborationProfile
   workspaceOverride: CollaborationProfile | null
   effective: ResolvedCollaboration
-  hierarchy: CollaborationHierarchy
+  hierarchy: SidebarHierarchy
   runtime: { activeAgents: number; activeTasks: number; pendingReviews: number; frozenLocks: number; pendingGates: number }
   agents: LiveAgent[]
   totalAgents: number
-  helperFallback?: string
+  agentsAvailable?: boolean
   roleActivity: Partial<Record<Role, number>>
   gates: WorkflowNotice[]
   frozenItems: WorkflowNotice[]
@@ -78,20 +84,24 @@ export type PanelStateSnapshot = {
   workspaceMatrix: WorkspaceMatrixRow[]
   agentModels: AgentModelsState
   syncOrca?: SyncOrcaPreview | null
+  leaderSync?: { bot: Bot; message: string; retry: boolean }
 }
 export type Scope = 'global' | 'workspace'
-type Target = { scope: Scope; workspaceKey?: string }
+export type LeaderGuard = { bot: Bot; leaderScope: string; base: CollaborationProfile; inherited?: CollaborationProfile }
+type WorkspaceEdit = { workspaceKey?: string; workspaceBinding?: string; leaderGuard?: LeaderGuard }
+type Target = WorkspaceEdit & { scope: Scope }
 
 declare module 'orca' {
   interface PluginRequests {
     'triad.models.probe': { input: { workspace?: string; force?: boolean }; output: PanelStateSnapshot }
     'triad.action.run': {
-      input: ActionRequest
+      input: ActionRequest & { workspaceBinding?: string }
       output: { snapshot: PanelStateSnapshot; output: Record<string, unknown>; message: string }
     }
     'triad.state.get': { input?: Record<string, never>; output: PanelStateSnapshot }
     'triad.config.save': { input: Target & { profile: CollaborationProfile }; output: PanelStateSnapshot }
-    'triad.workspace.reset': { input: { workspaceKey?: string }; output: PanelStateSnapshot }
+    'triad.workspace.reset': { input: WorkspaceEdit; output: PanelStateSnapshot }
+    'triad.leader.retry': { input: LeaderGuard & { workspaceKey: string }; output: PanelStateSnapshot }
     'triad.mode.set': { input: Target & { mode: Mode }; output: PanelStateSnapshot }
   }
   interface PluginPanelEvents {

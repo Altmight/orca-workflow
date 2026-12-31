@@ -185,7 +185,8 @@ test('large histories and long details produce a bounded summary', () => {
   assert.match(data.gates[0].reason, /…$/)
   const { hierarchy, ...summary } = data
   assert.ok(JSON.stringify(summary).length < 2048)
-  assert.equal(hierarchy.liveRoots[0].overflowChildrenCount, 994)
+  assert.deepEqual(hierarchy.liveRoots, [])
+  assert.equal(hierarchy.unassignedCount,1000)
   assert.ok(JSON.stringify(hierarchy).length < 4096)
   assert.equal(buildWorkbenchData({ tasks }, fromSettings(), null).runtimeCounts.activeTasks, 0)
 })
@@ -195,8 +196,8 @@ test('live agents tolerate variants and malformed entries and cap details after 
     { name: 'other', workspaceId: 'other' }, { id: 'dev', displayName: 'Coding', type: 'codex', status: 'working', workspace: { id: 'w' } },
     ...Array.from({ length: 5 }, (_, i) => ({ terminalId: String(i), title: 'Probe', agent: 'dsh', state: 'idle' }))
   ], focus)
-  assert.equal(data.totalAgents, 7)
-  assert.equal(data.activeAgents, 6)
+  assert.equal(data.totalAgents, 6)
+  assert.equal(data.activeAgents, 1)
   assert.equal(data.agents.length, 4)
   assert.deepEqual(data.agents[0], { id: 'dev', name: 'Coding', agent: 'codex', status: 'working', workspace: 'w' })
   assert.equal(summarizeAgents([{ task: { title: 'Research' }, state: 'waiting' }], focus).agents[0].name, 'Research')
@@ -216,7 +217,7 @@ test('attribution uses focused agents beyond the four displayed rows and preserv
   const tasks = { review: { workspace: 'w', role: 'review', status: 'active', dispatchId: 'ctx_review' } }
   const { blueprint } = buildWorkbenchData({ tasks }, fromSettings(), focus, [],
     { mode: 'team', profile: team, liveAgents }).hierarchy
-  assert.equal(blueprint.activeCount, 1)
+  assert.equal(blueprint.activeCount, 0)
   assert.deepEqual(blueprint.children.map(child => child.active), [false, false, true])
 })
 
@@ -231,7 +232,8 @@ test('workspace matrix resolves physical bot aliases, overrides, inherited focus
   assert.deepEqual(rows.map(r => r.source), ['workspace', 'global', 'workspace', 'global'])
   assert.equal(rows[3].isFocused, true)
   assert.equal(rows[0].rolesSummary, 'AGY(领袖) → DSH(开发/调研/轻量执行)')
-  assert.equal(buildWorkbenchData({}, config, { ...focus, key: '/bots/lead', bot: 'lead' }).workspaceMatrix[0].isFocused, true)
+  assert.equal(buildWorkbenchData({}, config, { ...focus, workspaceId:'lead', key: '/bots/lead', bot: 'lead' }).workspaceMatrix[0].isFocused, true)
+  assert.deepEqual(buildWorkbenchData({}, config, { ...focus, key: '/bots/lead', bot: 'lead' }).workspaceMatrix,[])
 })
 
 test('matrix and role summaries handle raw broken profiles and ignore malformed maps', () => {

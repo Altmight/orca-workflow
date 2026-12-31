@@ -17,12 +17,13 @@ function scenario(global: CollaborationProfile, override?: CollaborationProfile,
         goal: '修复订单重试', reworkUsed: 2, maxRework: 2, latestReview: 'review', children: ['failed', 'review'] },
       failed: { ...task, role: 'review', parent: 'checkout', status: 'completed', verdict: 'fail', summary: '重试时重复扣款' },
       docs: { ...task, status: 'FROZEN' },
-      review: { ...task, role: 'review', parent: 'checkout' },
+      review: { ...task, role: 'review', parent: 'checkout', dispatchId:'ctx_review' },
       helper: { ...task, role: 'sub-helper', parent: 'review', goal: '检查重试', helperUses: 2, status: override ? 'active' : 'completed',
-        fallbackUsed: true, effectiveAgent: 'codex', effectiveModel: 'gpt-6-luna' },
+        dispatchId:'ctx_helper', fallbackUsed: true, effectiveAgent: 'codex', effectiveModel: 'gpt-6-luna' },
       writer: { ...task, role: 'sub-helper', parent: 'checkout', goal: '补充测试', writable: ['tests'],
         agent: 'dsh', model: 'deepseek-flash', status: 'stopped', helperResult: { outOfScopePaths: ['other'] } },
-      metrics: { ...task, role: 'research' },
+      metrics: { ...task, role: 'research',dispatchId:'ctx_metrics' },
+      metrics2: { ...task, role: 'research',dispatchId:'ctx_metrics2',workspace:override ? workspaceId : 'other' },
       other: { ...task, workspace: 'different', pendingGateId: 'unrelated' }
     },
     frozen: { [workspaceId]: ['docs'] },
@@ -37,7 +38,10 @@ function scenario(global: CollaborationProfile, override?: CollaborationProfile,
     results: {
       'workspace.readContext': focused ? { workspaceId, displayName: 'Elephantfish', branch: 'main', terminals: [] } : null,
       'workspace.list': { workspaces: [], truncated: false },
-      'agents.list': { agents: focused ? [
+      'agents.list': { agents: focused ? example && override ?
+        ['ctx_review','ctx_helper','ctx_metrics','ctx_metrics2'].map(terminalId => ({
+          terminalId,title:'Worker',agent:'codex',state:'working' as const,stateStartedAt:1
+        })) : [
         { terminalId: 'dev', title: 'Dev', agent: (override ?? global).roles.dev,
           state: override?.preset === 'duo' ? 'waiting' : 'working', stateStartedAt: 1 }
       ] : [] },

@@ -9,6 +9,24 @@ import type { ActionRequest } from './protocol'
 
 type Output = Record<string, unknown>
 export type Runner = (request: ActionRequest, deadline?: number) => Promise<Output>
+export type ReadDispatch = (id: string, timeout: number) => Promise<unknown>
+
+// Worker-only read. No pane content, arbitrary arguments or state-changing CLI
+// commands are exposed to the panel. Use the same local environment as dispatch.
+export const readDispatch: ReadDispatch = (id, timeout) => new Promise((resolve,reject) => {
+  if (!/^[\w][\w.:-]{0,180}$/.test(id)) return reject(new Error('Invalid dispatch ID'))
+  execFile(process.env.ORCA_CLI_COMMAND || 'orca',
+    ['orchestration','worker-show','--dispatch',id,'--full','--environment','local','--json'],
+    {shell:false,windowsHide:true,timeout,maxBuffer:1024 * 1024,env:process.env}, (error,stdout) => {
+      if (error) return reject(error)
+      try {
+        const response = JSON.parse(stdout)
+        if (response?.ok !== true || response.error) throw new Error('Invalid worker-show response')
+        // Keep outer identity and lifecycle fields for contradiction checks.
+        resolve(response)
+      } catch (error) { reject(error) }
+    })
+})
 
 function isFile(path: string) {
   return statSync(path, { throwIfNoEntry: false })?.isFile() === true
@@ -75,6 +93,9 @@ export function actionArgs(r: ActionRequest): string[] {
       const { bot, current, desired, model, effort } = r.expectedChanges[0]
       if (r.bot !== undefined && r.bot !== bot) throw new Error('Mismatched sync-orca bot')
       return ['sync-orca', '--bot', bot, '--apply', '--expected-current', current, '--expected-desired', desired,
+        ...(r.leaderOptions ? ['--leader-options'] : []),
+        ...(r.expectedHome ? ['--expected-home',r.expectedHome] : []),
+        ...(r.expectedWorkspaceId ? ['--expected-workspace-id',r.expectedWorkspaceId] : []),
         ...(model ? ['--expected-model', model] : []), ...(effort ? ['--expected-effort', effort] : []), '--json']
     }
   }

@@ -285,6 +285,33 @@ Pass any previewed `model` and `effort` as `--expected-model` and
 `--expected-effort`. Omitting a field asserts that it was unset.
 For example, `orca-wf sync-orca --bot lead --apply --expected-current codex --expected-desired antigravity`
 stops before `bot set` if the live agent or configured leader has changed.
+Every preview and apply checks each requested Bot's home against
+`workspacePaths`, `workspaceModes` and `collaboration.workspaces`, including
+paths embedded in workspace IDs. A folder under `.orca/bots/lead/notes`
+belongs to its enclosing `lead` home. A sibling named `lead-copy` retains
+its full workspace key. If two distinct homes claim the same Bot, even
+`sync-orca --bot lead` stops before choosing a profile. An unscoped apply
+checks both Bots before its first write. Mode edits targeting a conflicting
+Bot also stop before migrating any aliases.
+The plugin can pin that home and its mapped workspace ID with
+`--expected-home <path>` and `--expected-workspace-id <id>`. After the last
+`bot list`, the CLI reloads the configuration and rejects changed mappings,
+including conflicts with an ID's path suffix. It checks again after each
+write. If that check fails, inspect the Bot before retrying. Orca provides
+no atomic transaction across the check and the external Bot update.
+
+To replace the complete leader selection for a single Bot, add
+`--leader-options` to that guarded apply. It also works when the two agent
+IDs match. Include both expected IDs and every saved model and effort.
+The CLI checks the Bot workspace catalog, resolves effort-only choices to
+the marked default model, and passes `default` for cleared options. It issues
+one write, checks the agent again and reports `appliedModel` and
+`optionsReadback` (`verified` or `unavailable`). An agent-only comparison
+cannot establish model or effort drift. Check Orca before retrying a failed
+or uncertain write. The plugin uses this guarded path when a focused Bot's
+leader settings change. New chats and automations inherit the defaults.
+Open chats following defaults switch next turn on supporting hosts.
+Manual chat overrides remain in effect.
 
 By default this reads `orca bot list` and `orca agent installed` and reports
 both bots. JSON includes CLI dispatch, plugin hooks, bot comparisons and the
@@ -292,7 +319,7 @@ global default. The first two describe the shared configuration path. They
 do not probe plugin activation. Only `--apply` calls `orca bot set` for drift
 from the effective Leader / Planner. Switching agents clears the bot's old model
 and options. The same write includes any explicit `roleModels.leader` fields. A model-only
-change does not trigger a bot write. Missing bots, disabled collaboration and
+change requires the guarded `--leader-options` path. Missing bots, disabled collaboration and
 unassigned leaders are left alone. Install the target agent before applying.
 Orca exposes no public plugin or CLI write API for the global and new-tab
 default agent. Change it in Orca Settings.
@@ -705,10 +732,21 @@ Only dev accepts `--verify-cmd`. Supply a trusted shell command. Review
 dispatch and acceptance run it in the developer directory outside the state
 lock with a two-minute timeout. A failed command, new scope violation or
 workspace drift blocks the operation. An unchanged baseline reuses a pass.
-Override the timeout with a positive `ORCA_WF_VERIFY_TIMEOUT_MS` value.
-On timeout the runner terminates the child process tree. It keeps the
-first and last 2048 output characters and stores a head and tail summary
-of at most 1600 characters. Avoid printing credentials.
+Override the timeout with `ORCA_WF_VERIFY_TIMEOUT_MS` (1 to 2147483647 ms).
+On timeout the runner terminates the child process group on POSIX. On
+Windows it uses Windows PowerShell and a private Job Object. An unset
+`ComSpec`, `cmd` or `cmd.exe` selects the system command interpreter.
+An explicit shell must be a drive-qualified absolute path to `cmd`,
+`cmd.exe` or another `.exe` that accepts `-c`. Both slashes are supported.
+The command starts only if Windows can place it in the job at launch.
+The deadline runs from command resume through confirmation that the whole job,
+including detached descendants, has exited. On timeout the runner terminates
+the job and checks for zero active processes. Output can finish draining
+after an on-time exit. The host must still close cleanly. Missing PowerShell,
+blocked native calls or unconfirmed cleanup fail verification. Allow up to
+20 extra seconds on Windows for setup, cleanup and result delivery.
+The runner keeps the first and last 2048 output characters and stores a
+head and tail summary of at most 1600 characters. Avoid printing credentials.
 
 ## CCFA skills
 

@@ -1,7 +1,7 @@
 import { assert, mockHost, mountWorker, test, type MockHostOptions } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { actionArgs, resolveNodeBinary, shimEntry, simulate, type Runner } from './actions.ts'
-import type { ActionRequest, PanelStateSnapshot, SyncOrcaExpectedChange, SyncOrcaPreview } from './protocol'
+import { actionArgs, resolveNodeBinary, shimEntry, simulate, type ReadDispatch, type Runner } from './actions.ts'
+import type { ActionRequest, LeaderGuard, PanelStateSnapshot, SyncOrcaExpectedChange, SyncOrcaPreview } from './protocol'
 import { mkdtempSync, utimesSync, readdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import process from 'node:process'
 import { delimiter, join, resolve } from 'node:path'
@@ -22,7 +22,8 @@ async function fixture(
   prepare?: () => void,
   runner: Runner = simulate,
   probeRunner: Runner = simulate,
-  wrapApi: (api: OrcaWorkerApi) => OrcaWorkerApi = api => api
+  wrapApi: (api: OrcaWorkerApi) => OrcaWorkerApi = api => api,
+  inspect?: ReadDispatch
 ) {
   const previous = process.env.ORCA_WF_HOME
   const home = mkdtempSync(resolve(import.meta.dirname, 'test-home-'))
@@ -43,7 +44,7 @@ async function fixture(
     const worker = await mountWorker({ default(orca) {
       api = wrapApi(orca)
       return main.activateWorker(api, (request, deadline) =>
-        request.action === 'probe-models' ? probeRunner(request, deadline) : runner(request, deadline))
+        request.action === 'probe-models' ? probeRunner(request, deadline) : runner(request, deadline),inspect)
     }, deactivate: main.deactivate }, {host})
     try { await run(worker, api); assert.deepEqual(worker.refusals, []) }
     finally { await worker.deactivate() }
@@ -77,11 +78,13 @@ test('mode defaults, workspace changes, commands and runtime mirror', () => fixt
   assert.match(last().tooltip, /Global default/)
   assert.deepEqual(loadConfig().profiles, {research: {model:'fixture'}, dev:{effort:'high'}, review:{}, duoDev:{}})
   for (const id of ['lead','scholar']) {
+    worker.host.respond('workspace.readContext',context(id))
     await worker.emit('workspace.changed', {context: context(id)})
     assert.equal(last().id, 'triad-mode')
     assert.equal(last().text, 'Triad: TEAM · AGY+Codex+DSH')
     assert.equal(last().tone, 'accent')
   }
+  worker.host.respond('workspace.readContext',context('project'))
   await worker.emit('workspace.changed', {context: context('project')})
   assert.equal(await worker.command('triad.mode.cycle'), 'Triad: TEAM')
   for (const mode of ['duo','off','team']) {
@@ -1199,7 +1202,7 @@ function runtimeStore() {
   return (loadConfig() as ReturnType<typeof loadConfig> & { collaboration: CollaborationStore }).collaboration
 }
 
-test('the worker attributes a focused leader even when only waiting processes fit in the folded list', () => fixture(async worker => {
+test('a working process with the leader engine and title is unlinked without an exact identity', () => fixture(async worker => {
   updateConfig(config => { config.workspaceModes.project = 'team' })
   worker.host.respond('agents.list', { agents: [
     ...Array.from({ length: 4 }, (_, i) => ({
@@ -1209,7 +1212,9 @@ test('the worker attributes a focused leader even when only waiting processes fi
   ] })
   const state = await worker.request('triad.state.get')
   assert.equal(state.agents.length, 4)
-  assert.equal(state.hierarchy.blueprint.activeCount, 1)
+  assert.equal(state.hierarchy.blueprint.activeCount, 0)
+  assert.equal(state.hierarchy.unlinkedCount, 1)
+  assert.equal(state.runtime.activeAgents,1)
   assert.deepEqual(state.hierarchy.blueprint.children.map(child => child.active), [false, false, false])
 }))
 
@@ -1234,6 +1239,45 @@ test('panel state combines the focused workspace, active runtime counts and lega
   assert.equal(reset.effective.source, 'global')
   assert.equal(loadConfig().workspaceModes.project, undefined)
 }))
+
+test('worker refresh reads only focused current dispatches and discards a stale follow-up response without editing state', async () => {
+  const calls: string[] = []
+  const task = {workspace:'project',role:'dev',status:'active',dispatchId:'ctx_old',orcaTaskId:'task_dev'}
+  const state = {tasks:{dev:task,remote:{...task,workspace:'other',dispatchId:'ctx_remote'}},locks:{project:'dev'}}
+  let next = 'running'
+  const write = () => atomicWrite(runtimePaths().state,JSON.stringify(state))
+  await fixture(async worker => {
+    write()
+    const get = () => worker.request('triad.state.get')
+    const first = await get()
+    assert.equal(first.hierarchy.blueprint.children[1].active,true)
+    next = 'replace'
+    const changed = await get()
+    assert.equal(changed.hierarchy.blueprint.children[1].active,false)
+    assert.equal(changed.hierarchy.indicators?.dev.unknown,1)
+    assert.ok(calls.length >= 2 && calls.every(id => id === 'ctx_old'))
+    next = 'released'
+    const end = await get()
+    assert.equal(end.runtime.activeTasks,0)
+    assert.equal(end.hierarchy.settledCount,1)
+    assert.equal(calls.at(-1),'ctx_next')
+    next = 'error'
+    const unknown = await get()
+    assert.equal(unknown.hierarchy.blueprint.children[1].active,false)
+    assert.equal(unknown.hierarchy.indicators?.dev.unknown,1)
+    assert.equal(readFileSync(runtimePaths().state,'utf8'),JSON.stringify(state))
+  },{settings:{},storage:{collaborationConfig:{version:1,global:presetProfile('team'),workspaces:{project:presetProfile('team')}}}},
+  undefined,simulate,simulate,api => api,async id => {
+    calls.push(id)
+    if (next === 'replace') {
+      task.dispatchId = 'ctx_next'
+      write()
+    }
+    if (next === 'error') throw new Error('permission denied')
+    return {dispatchId:id,taskId:'task_dev',terminal:'term',state:'ready',activity:'working',
+      liveness:'live',terminalState:next === 'released' ? 'released' : 'active'}
+  })
+})
 
 test('global and canonical workspace saves persist both stores, post snapshots and update status', () => fixture(async worker => {
   const path = resolve(import.meta.dirname, '..')
@@ -1281,6 +1325,7 @@ test('settings and workspace events refresh open panels without clobbering custo
   assert.deepEqual(changed.global, presetProfile('duo'))
   assert.deepEqual(changed.workspaceOverride, state.workspaceOverride)
   assert.deepEqual(worker.posts.at(-1)?.payload, changed)
+  worker.host.respond('workspace.readContext',context('other'))
   await worker.emit('workspace.changed', { context: context('other') })
   const other = await worker.request('triad.state.get')
   assert.equal(other.workspaceOverride, null)
@@ -1291,6 +1336,7 @@ test('settings and workspace events refresh open panels without clobbering custo
 
 test('bot legacy overrides, panel mode writes, command cycle and reset use the same target', () => fixture(async worker => {
   updateConfig(config => { config.botOverrides.lead = 'duo' })
+  worker.host.respond('workspace.readContext',context('lead'))
   await worker.emit('workspace.changed', { context: context('lead') })
   const initial = await worker.request('triad.state.get')
   assert.equal(initial.focusedWorkspace?.bot, 'lead')
@@ -1432,7 +1478,7 @@ test('every panel check scenario starts without creating runtime or task files',
     await fixture(async worker => {
       const state = await worker.request('triad.state.get')
       assert.deepEqual(state.global, scenario.storage.collaborationConfig.global)
-      assert.equal(state.runtime.activeAgents, scenario.results['agents.list'].agents.length)
+      assert.equal(state.runtime.activeAgents, scenario.results['agents.list'].agents.filter(a => a.state === 'working').length)
       assert.equal(readJson(runtimePaths().config, null), null)
       assert.equal(readJson(runtimePaths().state, null), null)
     }, scenario)
@@ -1479,6 +1525,7 @@ test('a busy path mirror still broadcasts new focus and routes terminals and com
     })
     await worker.hooks.fire('agent.launch.before', launch)
     atomicWrite(lock, 'busy')
+    worker.host.respond('workspace.readContext',{...context('next'),displayName:'Next',branch:'new',terminals:[{id:'a'}]})
     await worker.emit('workspace.changed', {
       context: { workspaceId: 'next', displayName: 'Next', branch: 'new', terminals: [{ id: 'a' }] }
     })
@@ -1487,7 +1534,9 @@ test('a busy path mirror still broadcasts new focus and routes terminals and com
     assert.equal(bar.text, 'Triad: OFF (Solo)')
     assert.match(bar.tooltip, /Next/)
     const state = await worker.request('triad.state.get')
-    assert.deepEqual(state.focusedWorkspace, {
+    const {workspaceBinding,...focus} = state.focusedWorkspace!
+    assert.ok(workspaceBinding)
+    assert.deepEqual(focus, {
       workspaceId: 'next', displayName: 'Next', branch: 'new', path: key, key, bot: null
     })
     assert.deepEqual(worker.posts.at(-1), { event: 'triad.state.changed', payload: state })
@@ -1507,6 +1556,7 @@ test('a busy path mirror still broadcasts new focus and routes terminals and com
 test('stored lead and scholar overrides restore CLI and panel modes together and clear on reset', () =>
   fixture(async (worker, api) => {
     for (const bot of ['lead', 'scholar'] as const) {
+      worker.host.respond('workspace.readContext',context(bot))
       await worker.emit('workspace.changed', { context: context(bot) })
       const state = await worker.request('triad.state.get')
       assert.equal(state.effective.mode, 'duo')
@@ -1529,6 +1579,7 @@ test('stored lead and scholar overrides restore CLI and panel modes together and
 
 test('reset through a canonical bot path also removes the stored short name', () =>
   fixture(async (worker, api) => {
+    worker.host.respond('workspace.readContext',context('opaque'))
     const path = resolve(import.meta.dirname, '.orca', 'bots', 'lead')
     const key = workspaceKey(path)
     worker.host.respond('workspace.list', {
@@ -1558,6 +1609,1240 @@ const leadList = {
   workspaces: [{ id: 'opaque', path: leadPath, hostId: 'local', branch: 'main', name: 'bot', kind: 'folder' }],
   truncated: false
 }
+
+function botRunner(calls: ActionRequest[], fail?: () => void, bot: 'lead' | 'scholar' = 'lead'): Runner {
+  let current = 'antigravity'
+  return async request => {
+    calls.push(request)
+    if (request.action !== 'sync-orca' || request.bot !== bot) throw new Error('Unexpected Bot scope')
+    const config = runtimeStore()
+    const profile = config.workspaces[bot] ?? config.workspaces[bot === 'lead' ? leadPath : scholarPath] ?? config.global
+    const desired = profile.roles.leader
+    const before = current
+    if (request.apply) {
+      assert.equal(request.leaderOptions,true)
+      assert.equal(request.expectedChanges.length,1)
+      assert.equal(request.expectedChanges[0].current,current)
+      fail?.()
+      current = desired
+    }
+    const options = profile.roleModels?.leader
+    return {dryRun:!request.apply,globalDefaultAgent:{writable:false},bots:[{
+      bot,current:before,desired,...options,applied:!!request.apply,
+      status:request.apply ? 'synced' : before === desired ? 'in_sync' : 'drift',
+      ...(request.apply && {optionsReadback:'unavailable',appliedModel:options?.model ?? (options?.effort ? 'default-model' : 'default')})
+    }]}
+  }
+}
+
+function leaderGuard(state: PanelStateSnapshot) {
+  const {leaderBot:bot,leaderScope} = state.focusedWorkspace!
+  assert.ok(bot && leaderScope)
+  return {bot,leaderScope,base:state.effective.profile}
+}
+
+const leadRow = leadList.workspaces[0]
+const otherLead = {...leadRow,id:'second',path:workspaceKey(resolve(import.meta.dirname,'second','.orca','bots','lead'))}
+const scholarPath = workspaceKey(resolve(import.meta.dirname,'.orca','bots','scholar'))
+
+const onlyLeadA = {'workspace.readContext':context('opaque'),'workspace.list':leadList}
+const homeA = {[leadPath]:presetProfile('duo')}
+const homeB = {[otherLead.path]:custom}
+const leadNotes = join(leadPath,'notes'), otherNotes = join(otherLead.path,'notes')
+const conflictingTask = {tasks:{dev:{role:'dev',status:'active',collaborationBot:'lead',workspace:leadPath,
+  dispatchId:'ctx',orcaTaskId:'task'}}}
+function assertNoBotActivity(state:PanelStateSnapshot) {
+  assert.equal(state.focusedWorkspace?.scopeConflict,true)
+  assert.equal(state.focusedWorkspace?.key,null)
+  assert.equal(state.focusedWorkspace?.leaderBot,undefined)
+  assert.equal(state.focusedWorkspace?.workspaceBinding,undefined)
+  assert.equal(state.workspaceOverride,null)
+  assert.equal(state.leaderSync,undefined)
+  assert.equal(state.runtime.activeTasks,0)
+  assert.equal(state.totalAgents,0)
+  assert.equal(state.workflowAvailable,false)
+  assert.match(state.warnings.join(' '),/冲突.*刷新/)
+}
+
+for (const [label,profiles,modes,paths] of [
+  ['A then B, no B mapping',{...homeA,...homeB},{[leadPath]:'duo'},{opaque:leadPath,lead:leadPath}],
+  ['B then A, missing path index',{...homeB,...homeA},{},{}],
+  ['only B, stale index for A',homeB,{}, {opaque:leadPath}],
+  ['only B, no index',homeB,{},{}],
+  ['mode-only B',homeA,{[otherLead.path]:'off'},{}],
+  ['mode-only B descendant',homeA,{[otherNotes]:'duo'},{}],
+  ['A then B descendant',{...homeA,[otherNotes]:custom},{},{}],
+  ['B descendant then A',{[otherNotes]:custom,...homeA},{},{}],
+  ['mode in A and profile in B',{[otherNotes]:custom},{[leadNotes]:'team'},{}],
+  ['opaque B descendant',homeA,{}, {opaque:leadPath,old:otherNotes}],
+  ['mode-only B without profiles',{}, {['folder::'+otherLead.path]:'duo'},{lead:leadPath}],
+  ['stale B mapping',homeA,{}, {opaque:leadPath,old:otherLead.path}]
+] as const) test('a single listed Bot home cannot hide a second home on disk or after restart, '+label,async () => {
+  const calls:ActionRequest[] = [], reads:string[] = [], writes:string[] = []
+  const results = {...onlyLeadA,'agents.list':{agents:[{terminalId:'ctx',agent:'codex',state:'working',title:'dev',stateStartedAt:1}]}}
+  const workspaces = {...profiles,[scholarPath]:presetProfile('duo')}
+  let disk = JSON.stringify({...fromSettings(),workspacePaths:paths,workspaceModes:{...modes,[scholarPath]:'duo'},
+    botOverrides:{lead:'duo',scholar:'duo'},collaboration:{version:1,global:presetProfile('team'),workspaces}})
+  let storage:MockHostOptions['storage']
+  for (const restart of [false,true]) await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assertNoBotActivity(state)
+    assert.deepEqual(reads,[])
+    assert.deepEqual(runtimeStore().workspaces,workspaces)
+    assert.deepEqual(loadConfig().workspaceModes,{...modes,[scholarPath]:'duo'})
+    const before = readFileSync(runtimePaths().config,'utf8')
+    const beforeStorage = structuredClone(worker.host.data().storage)
+    writes.length = 0
+    for (const workspaceKey of [leadPath,'lead',otherLead.path]) {
+      await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey}),/冲突.*刷新/)
+      await assert.rejects(worker.request('triad.config.save',{scope:'workspace',workspaceKey,profile:custom}),/冲突.*刷新/)
+    }
+    await assert.rejects(worker.request('triad.mode.set',{scope:'workspace',mode:'off'}),/冲突.*刷新/)
+    await assert.rejects(worker.request('triad.leader.retry',{workspaceKey:leadPath,bot:'lead',leaderScope:'old',base:custom}),/冲突.*刷新/)
+    await assert.rejects(worker.request('triad.action.run',{action:'sync-orca',bot:'lead'}),/冲突.*刷新/)
+    assert.deepEqual(writes,[])
+    assert.deepEqual(calls,[])
+    assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+    assert.deepEqual(worker.host.data().storage,beforeStorage)
+    if (!restart) {
+      const saved = await worker.request('triad.config.save',{scope:'global',profile:custom})
+      assert.deepEqual(saved.global,custom)
+      assertNoBotActivity(saved)
+      assert.deepEqual(runtimeStore().workspaces,workspaces)
+      assert.deepEqual(loadConfig().workspaceModes,{...modes,[scholarPath]:'duo'})
+      assert.deepEqual(loadConfig().botOverrides,{lead:'duo',scholar:'duo'})
+      disk = readFileSync(runtimePaths().config,'utf8')
+      storage = JSON.parse(JSON.stringify(worker.host.data().storage))
+    }
+  },{storage,results},() => {
+    atomicWrite(runtimePaths().config,disk)
+    atomicWrite(runtimePaths().state,JSON.stringify(conflictingTask))
+  },botRunner(calls),simulate,api => ({...api,storage:{...api.storage,set:async (key,value) => {
+    writes.push(key)
+    return api.storage.set(key,value)
+  }}}),async dispatch => {reads.push(dispatch);return {}})
+})
+
+test('a CLI-created descendant mode belongs to its home through reset, refresh and restart',async () => {
+  const commands = '../bundled/cli/src/commands.mjs'
+  const {execute} = await import(commands)
+  for (const notes of [otherNotes,leadNotes]) {
+    const same = notes === leadNotes
+    const calls:ActionRequest[] = [], reads:string[] = []
+    let disk = '', storage:MockHostOptions['storage'] = {
+      collaborationConfig:{version:1,global:custom,workspaces:{}}
+    }
+    for (const restart of [false,true]) await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      if (same) {
+        assert.equal(state.focusedWorkspace?.key,leadPath)
+        assert.equal(state.focusedWorkspace?.leaderBot,'lead')
+        assert.equal(state.runtime.activeTasks,1)
+        if (!restart) {
+          assert.equal(state.workspaceOverride?.preset,'duo')
+          const done = await worker.request('triad.workspace.reset',{workspaceKey:leadPath,
+            leaderGuard:{...leaderGuard(state),inherited:state.global}})
+          assert.equal(done.leaderSync?.retry,false)
+          assert.equal(done.workspaceOverride,null)
+        }
+        assert.equal((await worker.request('triad.state.get')).workspaceOverride,null)
+        assert.deepEqual(loadConfig().workspaceModes,{})
+        assert.deepEqual(runtimeStore().workspaces,{})
+        assert.equal(calls.length,2)
+      } else {
+        assertNoBotActivity(state)
+        const before = readFileSync(runtimePaths().config,'utf8')
+        const beforeStorage = structuredClone(worker.host.data().storage)
+        await assert.rejects(worker.request('triad.config.save',{scope:'workspace',workspaceKey:leadPath,profile:custom}),/冲突/)
+        await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:leadPath}),/冲突/)
+        await assert.rejects(worker.request('triad.leader.retry',{workspaceKey:leadPath,leaderScope:'old',base:custom,bot:'lead'}),/冲突/)
+        assertNoBotActivity(await worker.request('triad.state.get'))
+        assert.deepEqual(loadConfig().workspaceModes,{[notes]:'duo'})
+        assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+        assert.deepEqual(worker.host.data().storage,beforeStorage)
+        assert.deepEqual(calls,[])
+        assert.deepEqual(reads,[])
+      }
+      disk = readFileSync(runtimePaths().config,'utf8')
+      storage = JSON.parse(JSON.stringify(worker.host.data().storage))
+    },{storage,results:onlyLeadA},() => {
+      if (restart) atomicWrite(runtimePaths().config,disk)
+      else {
+        execute(['mode','set','duo','--workspace',notes])
+        assert.deepEqual(loadConfig().workspaceModes,{[notes]:'duo'})
+      }
+      atomicWrite(runtimePaths().state,JSON.stringify({tasks:{dev:{...conflictingTask.tasks.dev,workspace:notes}}}))
+    },botRunner(calls),simulate,api => api,async dispatch => {reads.push(dispatch);return {}})
+  }
+})
+
+test('a storage-only physical Bot profile or legacy mode cannot migrate from B to listed A',async () => {
+  const cases:NonNullable<MockHostOptions['storage']>[] = [
+    {collaborationConfig:{version:1,global:presetProfile('team'),workspaces:homeB}},
+    {workspaceModes:{[otherLead.path]:'duo'}},
+    {workspaceModes:{[otherNotes]:'duo'}},
+    {collaborationConfig:{version:1,global:presetProfile('team'),workspaces:{[otherNotes]:custom}}}
+  ]
+  for (const storage of cases) {
+    await fixture(async worker => {
+      assertNoBotActivity(await worker.request('triad.state.get'))
+      await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:leadPath}),/冲突.*刷新/)
+      assert.equal(runtimeStore().workspaces[leadPath],undefined)
+      const path = Object.keys(storage.workspaceModes ?? (storage.collaborationConfig as CollaborationStore).workspaces)[0]
+      assert.equal(loadConfig().workspaceModes[path] ?? runtimeStore().workspaces[path]?.preset,
+        storage.workspaceModes ? 'duo' : 'custom')
+    },{storage,results:onlyLeadA})
+  }
+})
+
+test('an unindexed Bot home appearing during probing blocks guarded save and reset before either write',async () => {
+  for (const reset of [false,true]) {
+    const calls:ActionRequest[] = [], writes:string[] = []
+    let raced = ''
+    await fixture(async worker => {
+      const first = await worker.request('triad.state.get')
+      const guard = leaderGuard(first)
+      writes.length = 0
+      const action = reset ? worker.request('triad.workspace.reset',{workspaceKey:leadPath,leaderGuard:{...guard,inherited:first.global}})
+        : worker.request('triad.config.save',{scope:'workspace',workspaceKey:leadPath,leaderGuard:guard,profile:custom})
+      await assert.rejects(action,/冲突.*刷新/)
+      assert.ok(raced)
+      assert.equal(readFileSync(runtimePaths().config,'utf8'),raced)
+      assert.deepEqual(writes,[])
+      assert.deepEqual(calls,[])
+      assertNoBotActivity(worker.posts.at(-1)?.payload as PanelStateSnapshot)
+      assertNoBotActivity(await worker.request('triad.state.get'))
+    },{storage:leadHost(reset ? custom : presetProfile('duo')).storage,results:onlyLeadA},undefined,botRunner(calls),async request => {
+      if (request.action === 'probe-models' && request.agent) {
+        updateConfig(config => {
+          if (reset) config.workspaceModes[otherLead.path] = 'duo'
+          else Object.assign(config.collaboration!.workspaces,homeB)
+        })
+        raced = readFileSync(runtimePaths().config,'utf8')
+      }
+      return simulate(request)
+    },api => ({...api,storage:{...api.storage,set:async (key,value) => {
+      writes.push(key)
+      return api.storage.set(key,value)
+    }}}))
+  }
+})
+
+test('equivalent Bot selectors resolve to one home and a single reset survives restart',async () => {
+  const calls:ActionRequest[] = []
+  const equivalent = leadPath.replaceAll('\\','/') + '/./'
+  for (const reverse of [false,true]) {
+    const entries = Object.entries({lead:presetProfile('duo'),'bot:lead':presetProfile('team'),opaque:custom,[leadPath]:custom})
+    let disk = JSON.stringify({workspacePaths:{lead:leadPath,opaque:equivalent,['folder::'+leadPath]:leadPath},
+      workspaceModes:{[equivalent]:'team'},botOverrides:{lead:'team'},
+      collaboration:{version:1,global:presetProfile('team'),workspaces:Object.fromEntries(reverse ? entries.reverse() : entries)}})
+    let storage:MockHostOptions['storage']
+    for (const restart of [false,true]) await fixture(async worker => {
+      const first = await worker.request('triad.state.get')
+      assert.equal(first.focusedWorkspace?.leaderBot,'lead')
+      assert.deepEqual(first.workspaceOverride,restart ? null : custom)
+      if (!restart) {
+        const done = await worker.request('triad.workspace.reset',{workspaceKey:leadPath,
+          leaderGuard:{...leaderGuard(first),inherited:first.global}})
+        assert.equal(done.workspaceOverride,null)
+        assert.equal(done.leaderSync?.retry,false)
+        disk = readFileSync(runtimePaths().config,'utf8')
+        storage = JSON.parse(JSON.stringify(worker.host.data().storage))
+      }
+      assert.deepEqual(runtimeStore().workspaces,{})
+      assert.deepEqual(loadConfig().workspaceModes,{})
+    },{storage,results:onlyLeadA},() => atomicWrite(runtimePaths().config,disk),botRunner(calls))
+  }
+  assert.deepEqual(calls.map(c => c.action === 'sync-orca' && [c.bot,c.apply]),
+    [['lead',false],['lead',true],['lead',false],['lead',true]])
+})
+
+test('a second Bot home discovered during inspection, preview or readback invalidates activity and success',async () => {
+  for (const phase of ['inspection','preview','readback']) {
+    const calls:ActionRequest[] = []
+    let changed = false
+    const addB = () => {
+      updateConfig(config => { config.workspaceModes[otherLead.path] = 'off' })
+      changed = true
+    }
+    const run = botRunner(calls)
+    await fixture(async worker => {
+      const initial = await worker.request('triad.state.get')
+      const state = phase === 'inspection' ? initial : await worker.request('triad.config.save',{
+        scope:'workspace',workspaceKey:leadPath,leaderGuard:leaderGuard(initial),profile:custom
+      })
+      assert.ok(changed)
+      assertNoBotActivity(state)
+      assert.deepEqual(calls.map(c => c.action === 'sync-orca' && c.apply),
+        phase === 'inspection' ? [] : phase === 'preview' ? [false] : [false,true])
+      if (phase !== 'inspection') assert.match(state.warnings.join(' '),/默认值未确认/)
+      assert.equal(loadConfig().workspaceModes[otherLead.path],'off')
+    },{storage:leadHost().storage,results:onlyLeadA},() => {
+      if (phase === 'inspection') atomicWrite(runtimePaths().state,JSON.stringify(conflictingTask))
+    },async request => {
+      const result = await run(request)
+      if (request.action === 'sync-orca' && !!request.apply === (phase === 'readback')) addB()
+      return result
+    },simulate,api => api,async () => {addB();return {}})
+  }
+})
+const folderA = workspaceKey(resolve(import.meta.dirname,'ordinary-a'))
+const folderB = workspaceKey(resolve(import.meta.dirname,'ordinary-b'))
+const folderList = (path:string) => ({truncated:false,workspaces:[{...leadRow,id:'project',name:'project',path}]})
+const folderProfiles = {[folderA]:presetProfile('duo'),[folderB]:presetProfile('team')}
+const folderHost = (path:string) => ({
+  storage:{collaborationConfig:{version:1,global:presetProfile('team'),workspaces:folderProfiles}},
+  results:{'workspace.list':folderList(path)}
+})
+
+test('neither an unbound Bot edit nor an ordinary binding can authorize a malformed leader request',async () => {
+  const calls:ActionRequest[] = []
+  for (const host of [folderHost(folderA),leadHost()]) {
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      const {key,leaderBot,workspaceBinding} = state.focusedWorkspace!
+      const invalid = {bot:leaderBot,base:state.effective.profile,leaderScope:leaderBot ? undefined : workspaceBinding} as LeaderGuard
+      const before = readFileSync(runtimePaths().config,'utf8')
+      await assert.rejects(worker.request('triad.leader.retry',{workspaceKey:key!,...invalid}),/刷新/)
+      await assert.rejects(worker.request('triad.config.save',{
+        scope:'workspace',workspaceKey:key!,profile:custom,leaderGuard:invalid
+      }),/刷新/)
+      assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+      assert.deepEqual(calls,[])
+    },host,undefined,botRunner(calls))
+  }
+})
+
+for (const [from,to] of [[folderA,folderB],[folderB,folderA]]) for (const event of [false,true]) {
+  for (const operation of ['save','reset','refresh']) {
+    test(operation + ' rejects ' + from.slice(-10) + ' remap ' + (event ? 'with' : 'without') + ' focus event',async () => {
+      const calls:ActionRequest[] = [], reads:string[] = []
+      const task = {status:'active',role:'dev',dispatchId:'current',orcaTaskId:'task',workspace:from}
+      await fixture(async worker => {
+        const first = await worker.request('triad.state.get')
+        assert.equal(first.focusedWorkspace?.key,from)
+        assert.equal(first.runtime.activeTasks,1)
+        assert.deepEqual(first.workspaceOverride,folderProfiles[from])
+        const before = readFileSync(runtimePaths().config,'utf8')
+        const stored = structuredClone(worker.host.data().storage)
+        reads.length = 0
+        worker.host.respond('workspace.list',folderList(to))
+        if (event) await worker.emit('workspace.changed',{context:context('project')})
+        if (operation === 'save') await assert.rejects(worker.request('triad.config.save',{
+          scope:'workspace',workspaceKey:from,profile:custom
+        }),/冲突.*刷新/)
+        if (operation === 'reset') await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:from}),/冲突.*刷新/)
+        const next = await worker.request('triad.state.get')
+        assert.equal(next.focusedWorkspace?.scopeConflict,true)
+        assert.equal(next.focusedWorkspace?.key,null)
+        assert.equal(next.workspaceOverride,null)
+        assert.equal(next.runtime.activeTasks,0)
+        assert.equal(next.runtime.pendingGates,0)
+        assert.deepEqual(reads,[])
+        for (const workspaceKey of [from,to,'project']) {
+          await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey}),/冲突.*刷新/)
+          await assert.rejects(worker.request('triad.mode.set',{scope:'workspace',workspaceKey,mode:'off'}),/冲突.*刷新/)
+        }
+        await assert.rejects(worker.request('triad.action.run',{action:'sync-orca'}),/冲突.*刷新/)
+        await assert.rejects(worker.request('triad.leader.retry',{workspaceKey:from,bot:'lead',base:custom,leaderScope:'stale'}),/冲突.*刷新/)
+        assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+        assert.deepEqual(worker.host.data().storage,stored)
+        assert.deepEqual(calls,[])
+        const global = await worker.request('triad.config.save',{scope:'global',profile:custom})
+        assert.deepEqual(global.global,custom)
+        assert.deepEqual(runtimeStore().workspaces,folderProfiles)
+        assert.equal(loadConfig().workspacePaths.project,from)
+        worker.host.respond('workspace.list',folderList(from))
+        const restored = await worker.request('triad.state.get')
+        assert.equal(restored.focusedWorkspace?.key,from)
+        assert.equal(restored.runtime.activeTasks,1)
+      },folderHost(from),() => atomicWrite(runtimePaths().state,JSON.stringify({tasks:{
+        one:task,two:{...task,workspace:to,dispatchId:'wrong',pendingGateId:'gate'}
+      }})),botRunner(calls),simulate,api => api,async id => {reads.push(id);return {}})
+    })
+  }
+}
+
+test('an ordinary ID cannot remap during manual sync preview or worker inspection',async () => {
+  const calls: ActionRequest[] = []
+  let move:(() => void) | undefined
+  await fixture(async worker => {
+    move = () => worker.host.respond('workspace.list',folderList(folderB))
+    await assert.rejects(worker.request('triad.action.run',syncApply),/冲突.*刷新/)
+    assert.equal(calls.length,1)
+    worker.host.respond('workspace.list',folderList(folderA))
+    await worker.request('triad.state.get')
+    atomicWrite(runtimePaths().state,JSON.stringify({tasks:{d:{
+      status:'active',role:'dev',dispatchId:'current',orcaTaskId:'task',workspace:folderA
+    }}}))
+    const after = await worker.request('triad.state.get')
+    assert.equal(after.runtime.activeTasks,0)
+    assert.equal(after.focusedWorkspace?.scopeConflict,true)
+    assert.deepEqual(runtimeStore().workspaces,folderProfiles)
+  },folderHost(folderA),undefined,async request => {
+    calls.push(request)
+    move?.()
+    return syncReport([leadChange])
+  },simulate,api => api,async dispatchId => {
+    move?.()
+    return {dispatchId,taskId:'task',terminal:'t',liveness:'live',activity:'working',terminalState:'active'}
+  })
+})
+
+for (const [form,scope] of [
+  ['workspace',{collaborationWorkspaceId:folderB}],['bot',{collaborationBot:'lead'}],['implicit',{}]
+] as const) test('an isolated ' + form + ' checkout drops a remapped worktree during and after the read',async () => {
+  const reads:string[] = []
+  const treeId = 'repo::'+folderA
+  const task = {role:'dev',status:'active',workspace:folderB,...scope,
+    cwd:folderA,worktree:'id:'+treeId,dispatchId:'child',orcaTaskId:'task'}
+  let remap:(() => void) | undefined
+  await fixture(async worker => {
+    const get = () => worker.request('triad.state.get')
+    await get()
+    worker.host.respond('agents.list',{agents:[{terminalId:'term',title:'Dev',agent:'codex',state:'working',stateStartedAt:1}]})
+    const disk = JSON.stringify({tasks:{
+      dev:task,impostor:{...task,dispatchId:'wrong',worktree:'path:'+folderB},
+      sibling:{...task,dispatchId:'sibling',cwd:folderA+'-2',worktree:'path:'+folderA+'-2'}
+    }})
+    atomicWrite(runtimePaths().state,disk)
+    const first = await get()
+    assert.deepEqual(reads,['child'])
+    assert.equal(first.runtime.activeAgents,1)
+    assert.equal(first.runtime.activeTasks,1)
+    assert.equal(first.hierarchy.blueprint.children[1].activeCount,1)
+    assert.equal(first.hierarchy.unlinkedCount,0)
+    remap = () => worker.host.respond('workspace.list',{truncated:false,workspaces:[
+      ...folderList(folderA).workspaces,{...leadRow,id:treeId,path:folderB}
+    ]})
+    const moved = await get()
+    assert.equal(moved.focusedWorkspace?.key,folderA)
+    assert.equal(moved.runtime.activeTasks,0)
+    assert.equal(moved.hierarchy.unlinkedCount,1)
+    assert.equal(moved.hierarchy.blueprint.children[1].active,false)
+    assert.deepEqual(reads,['child','child'])
+    reads.length = 0
+    for (let i = 0; i < 2; i++) assert.equal((await get()).runtime.activeTasks,0)
+    assert.deepEqual(reads,[])
+    assert.equal(readFileSync(runtimePaths().state,'utf8'),disk)
+  },folderHost(folderA),undefined,simulate,simulate,api => api,async dispatchId => {
+    reads.push(dispatchId)
+    remap?.()
+    return {dispatchId,taskId:'task',terminal:'term',liveness:'live',activity:'working',terminalState:'active'}
+  })
+})
+
+for (const form of ['--bot lead','implicit','--workspace']) {
+  test('bundled path-only ' + form + ' launch rechecks the worker-show checkout on every refresh',async () => {
+    const commands = '../bundled/cli/src/commands.mjs'
+    const {execute} = await import(commands)
+    const checkouts = new Map<string,{id:string;path:string}>()
+    let move: (() => void) | undefined
+    await fixture(async worker => {
+      const {home,state} = runtimePaths()
+      const cwd = workspaceKey(mkdtempSync(join(home,'dev-')))
+      const peer = workspaceKey(mkdtempSync(join(home,'peer-')))
+      const tree = {id:'repo::'+cwd,path:cwd}
+      const other = {id:'peer-worktree',path:peer}
+      checkouts.set('child',tree)
+      checkouts.set('peer',other)
+      const list = (path:string,peerPath = peer) => worker.host.respond('workspace.list',{truncated:false,workspaces:[
+        ...folderList(home).workspaces,{...leadRow,...tree,path},{...leadRow,...other,path:peerPath}
+      ]})
+      list(cwd)
+      await worker.emit('workspace.changed',{context:context('project')})
+      const previous = process.env
+      process.env = {...previous,GIT_CEILING_DIRECTORIES:home,ORCA_WF_SKIP_PREFLIGHT:'1'}
+      try {
+        for (const name of ['ORCA_BOT_NAME','ORCA_WF_WORKSPACE','TRIAD_WF_WORKSPACE','GIT_DIR','GIT_WORK_TREE']) delete process.env[name]
+        for (const [id,{path}] of checkouts) {
+          const scope = form === '--workspace' ? ['--workspace',path] : form === '--bot lead' ? ['--bot','lead'] : []
+          const task = execute(['dispatch','dev','--task',id,'--cwd',path,...scope,'--goal','Test checkout',
+            '--model','mock','--writable','src','--json'],(args:string[]) => {
+            assert.equal(args[0],'worker-start')
+            return {task:{id:'task_'+id},dispatch:{id},worktree:{path}}
+          },{},(args:string[]) => ({agent:args[3],models:[{id:'mock',isDefault:true,efforts:['high']}]}))
+          assert.equal(task.worktree,'path:'+path)
+          assert.equal(task.collaborationBot,form === '--bot lead' ? 'lead' : undefined)
+          assert.equal(task.collaborationWorkspaceId,form === '--workspace' ? path : undefined)
+        }
+      } finally { process.env = previous }
+      const disk = readFileSync(state,'utf8')
+      const check = async (count:number) => {
+        const snapshot = await worker.request('triad.state.get')
+        assert.equal(snapshot.runtime.activeAgents,0)
+        assert.equal(snapshot.hierarchy.blueprint.children[1].active,count > 0)
+        assert.equal(snapshot.hierarchy.blueprint.children[1].activeCount,count)
+        assert.equal(snapshot.runtime.activeTasks,count)
+        assert.equal(snapshot.roleActivity.dev ?? 0,count)
+        const details = JSON.stringify(snapshot.hierarchy)
+        assert.equal(details.includes('live-child'),count === 2)
+        assert.equal(details.includes('live-peer'),count > 0)
+      }
+      await check(2)
+      move = () => list(peer)
+      await check(1) // The final workspace.list changed during worker-show.
+      await check(1) // No focus event, and the same stale worker report.
+      move = undefined
+      list(peer,cwd)
+      await check(0) // Swapped IDs cannot use one another's paths.
+      list(cwd)
+      await check(2)
+      assert.equal(readFileSync(state,'utf8'),disk)
+    },{storage:{collaborationConfig:{version:1,global:presetProfile('team'),workspaces:{}}}},
+    undefined,simulate,simulate,api => api,async dispatchId => {
+      if (dispatchId === 'child') move?.()
+      return {dispatchId,taskId:'task_'+dispatchId,terminal:dispatchId,liveness:'live',activity:'working',terminalState:'active',
+        worker:{dispatch:{worktree:checkouts.get(dispatchId)},startOptions:{runtime:{model:'live-'+dispatchId}}}}
+    })
+  })
+}
+
+for (const change of ['dispatch','native task','checkout','stop','status bar']) {
+  test('final host await drops the old ' + change + ' observation but retains a parallel worker',async () => {
+    const dev = {role:'dev',status:'active',workspace:folderA,cwd:folderA,worktree:'path:'+folderA,
+      dispatchId:'ctx_old',orcaTaskId:'task_old'}
+    const peer = {...dev,dispatchId:'ctx_peer',orcaTaskId:'task_peer'}
+    const state = {tasks:{dev,peer},locks:{[folderA]:'dev'}}
+    const write = () => {
+      const stamp = new Date('2025-01-02T00:00:00Z')
+      atomicWrite(runtimePaths().state,JSON.stringify(state))
+      utimesSync(runtimePaths().state,stamp,stamp)
+    }
+    let inspected = false, rotate = false
+    const boundary = change === 'status bar' ? 'statusBar.update' : 'workspace.list'
+    await fixture(async worker => {
+      await worker.request('triad.state.get')
+      write()
+      const first = await worker.request('triad.state.get')
+      assert.equal(first.runtime.activeAgents,0)
+      assert.equal(first.hierarchy.blueprint.children[1].activeCount,2)
+      assert.match(JSON.stringify(first.hierarchy),/model-ctx_old/)
+      inspected = false
+      rotate = true
+      const next = await worker.request('triad.state.get')
+      assert.equal(rotate,false)
+      assert.equal(next.hierarchy.blueprint.children[1].activeCount,1)
+      assert.equal(JSON.stringify(next.hierarchy).includes('model-ctx_old'),false)
+      assert.match(JSON.stringify(next.hierarchy),/model-ctx_peer/)
+      if (change === 'stop') assert.equal(next.runtime.activeTasks,1)
+      else assert.equal(next.hierarchy.indicators?.dev.unknown,1)
+      assert.equal(readFileSync(runtimePaths().state,'utf8'),JSON.stringify(state))
+      const fresh = await worker.request('triad.state.get')
+      assert.equal(fresh.hierarchy.blueprint.children[1].activeCount,change === 'stop' ? 1 : 2)
+      if (change === 'dispatch' || change === 'status bar') assert.match(JSON.stringify(fresh.hierarchy),/model-ctx_new/)
+    },folderHost(folderA),undefined,simulate,simulate,api => ({...api,host:{...api.host,call:(name,...args) => {
+      const result = api.host.call(name,...args)
+      if (name === boundary && inspected && rotate) {
+        rotate = false
+        if (change === 'checkout') Object.assign(dev,{cwd:folderB,worktree:'path:'+folderB})
+        else if (change === 'native task') dev.orcaTaskId = 'task_new'
+        else if (change === 'stop') dev.status = 'stopped'
+        else dev.dispatchId = 'ctx_new'
+        write()
+      }
+      return result
+    }}}),async dispatchId => {
+      inspected = true
+      const task = dispatchId === peer.dispatchId ? peer : dev
+      return {dispatchId,taskId:task.orcaTaskId,terminal:dispatchId,liveness:'live',activity:'working',terminalState:'active',
+        worker:{startOptions:{runtime:{model:'model-'+dispatchId}},dispatch:{worktree:task.worktree}}}
+    })
+  })
+}
+
+test('retired ordinary drafts and manual confirmations cannot rebind after a conflict clears',async () => {
+  const calls: ActionRequest[] = []
+  await fixture(async worker => {
+    const first = await worker.request('triad.state.get')
+    const previous = {workspaceKey:folderA,workspaceBinding:first.focusedWorkspace!.workspaceBinding}
+    assert.ok(previous.workspaceBinding)
+    const before = readFileSync(runtimePaths().config,'utf8')
+    for (const list of [folderList(folderB),{truncated:false,workspaces:[]},
+      {...folderList(folderA),workspaces:[...folderList(folderA).workspaces,...folderList(folderA).workspaces]}]) {
+      worker.host.respond('workspace.list',list)
+      assert.equal((await worker.request('triad.state.get')).focusedWorkspace?.scopeConflict,true)
+    }
+    worker.host.respond('workspace.list',folderList(folderA))
+    const fresh = await worker.request('triad.state.get')
+    const workspaceBinding = fresh.focusedWorkspace!.workspaceBinding
+    assert.ok(workspaceBinding && workspaceBinding !== previous.workspaceBinding)
+    await assert.rejects(worker.request('triad.config.save',{...previous,scope:'workspace',profile:custom}),/刷新/)
+    await assert.rejects(worker.request('triad.workspace.reset',previous),/刷新/)
+    await assert.rejects(worker.request('triad.action.run',{...syncApply,workspaceBinding:previous.workspaceBinding}),/刷新/)
+    assert.deepEqual(calls,[])
+    assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+    const target = {workspaceBinding,workspaceKey:folderA}
+    await worker.request('triad.config.save',{...target,scope:'workspace',profile:custom})
+    assert.deepEqual(runtimeStore().workspaces,{...folderProfiles,[folderA]:custom})
+    await worker.request('triad.workspace.reset',target)
+    assert.deepEqual(runtimeStore().workspaces,{[folderB]:folderProfiles[folderB]})
+  },folderHost(folderA),undefined,botRunner(calls))
+})
+
+test('each busy-lock retry rechecks the ordinary host binding before writing',async () => {
+  await fixture(async worker => {
+    const before = readFileSync(runtimePaths().config,'utf8')
+    const lock = runtimePaths().config + '.lock'
+    atomicWrite(lock,'busy')
+    const edit = worker.request('triad.workspace.reset',{workspaceKey:folderA})
+    const move = setTimeout(() => {
+      worker.host.respond('workspace.list',folderList(folderB))
+      unlinkSync(lock)
+    },5)
+    try { await assert.rejects(edit,/冲突.*刷新/) } finally { clearTimeout(move) }
+    assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+    assert.deepEqual(worker.host.data().storage.collaborationConfig,runtimeStore())
+  },folderHost(folderA))
+})
+
+test('a stored ordinary path needs matching host evidence at startup and cannot migrate to a new root',async () => {
+  for (const list of [{truncated:false,workspaces:[]},folderList(folderB)]) {
+    await fixture(async worker => {
+      const stale = await worker.request('triad.state.get')
+      assert.equal(stale.focusedWorkspace?.scopeConflict,true)
+      await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:folderA}),/冲突.*刷新/)
+      assert.equal(loadConfig().workspacePaths.project,folderA)
+      assert.deepEqual(runtimeStore().workspaces,folderProfiles)
+      worker.host.respond('workspace.list',folderList(folderA))
+      const ok = await worker.request('triad.state.get')
+      assert.equal(ok.focusedWorkspace?.key,folderA)
+      assert.deepEqual(ok.workspaceOverride,folderProfiles[folderA])
+      updateConfig(config => {config.workspacePaths.project = folderB})
+      worker.host.respond('workspace.list',folderList(folderB))
+      const conflict = await worker.request('triad.state.get')
+      assert.equal(conflict.focusedWorkspace?.scopeConflict,true)
+      await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:folderB}),/冲突.*刷新/)
+      assert.deepEqual(runtimeStore().workspaces,folderProfiles)
+    },{...folderHost(folderA),results:{'workspace.list':list}},() =>
+      updateConfig(config => {config.workspacePaths.project = folderA}))
+  }
+})
+
+test('first discovery of an ordinary path requires a new selection before saving',async () => {
+  await fixture(async worker => {
+    const initial = await worker.request('triad.state.get')
+    assert.equal(initial.focusedWorkspace?.key,'project')
+    worker.host.respond('workspace.list',folderList(folderA))
+    await assert.rejects(worker.request('triad.config.save',{scope:'workspace',workspaceKey:'project',profile:custom}),/刷新/)
+    const fresh = (await worker.request('triad.state.get')).focusedWorkspace!
+    assert.equal(fresh.key,folderA)
+    assert.ok(fresh.workspaceBinding !== initial.focusedWorkspace?.workspaceBinding)
+    await worker.request('triad.config.save',{scope:'workspace',workspaceKey:folderA,workspaceBinding:fresh.workspaceBinding,profile:custom})
+    assert.deepEqual(runtimeStore().workspaces,{[folderA]:custom})
+    assert.equal(loadConfig().workspacePaths.project,folderA)
+  })
+})
+
+for (const [bot,home,other] of [['lead',leadPath,scholarPath],['scholar',scholarPath,leadPath]] as const) {
+  const id = 'folder::' + home
+  const results = {'workspace.readContext':context(id),'workspace.list':{truncated:false,workspaces:[{...leadRow,id,path:other}]}}
+  const profiles = {[leadPath]:presetProfile('duo'),[scholarPath]:presetProfile('team',false)}
+  const storage = {collaborationConfig:{version:1,global:presetProfile('team'),workspaces:profiles}}
+  test('a conflicting ' + bot + ' suffix cannot save, reset, sync or overwrite either local profile',async () => {
+    const calls: ActionRequest[] = []
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      const before = readFileSync(runtimePaths().config,'utf8')
+      for (const workspaceKey of [state.focusedWorkspace?.key ?? '',home,other,id,bot]) {
+        await assert.rejects(worker.request('triad.config.save',{scope:'workspace',workspaceKey,profile:custom}),/冲突.*刷新/)
+        await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey}),/冲突.*刷新/)
+        await assert.rejects(worker.request('triad.leader.retry',{workspaceKey,bot,leaderScope:'stale',base:custom}),/冲突.*刷新/)
+      }
+      await assert.rejects(worker.command('triad.mode.cycle'),/冲突.*刷新/)
+      await assert.rejects(worker.request('triad.action.run',{action:'sync-orca',bot}),/冲突.*刷新/)
+      assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+      assert.deepEqual(runtimeStore().workspaces,profiles)
+      assert.deepEqual(worker.host.data().storage.collaborationConfig,runtimeStore())
+      const saved = await worker.request('triad.config.save',{scope:'global',profile:custom})
+      assert.deepEqual(saved.global,custom)
+      assert.deepEqual(runtimeStore().workspaces,profiles)
+      assert.deepEqual(calls,[])
+    },{storage,results},undefined,botRunner(calls,undefined,bot))
+  })
+  test('a conflicting ' + bot + ' suffix cannot display either profile, task or process',async () => {
+    const reads:string[] = []
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      assert.equal(state.focusedWorkspace?.bot,null)
+      assert.equal(state.focusedWorkspace?.leaderBot,undefined)
+      assert.equal(state.focusedWorkspace?.key,null)
+      assert.equal(state.workspaceOverride,null)
+      assert.equal(state.workspaceMatrix.some(r => r.isFocused),false)
+      assert.match(state.warnings.join(' '),/冲突.*刷新/)
+      assert.equal(state.runtime.activeTasks,0)
+      assert.equal(state.totalAgents,0)
+      assert.deepEqual(reads,[])
+    },{storage,results:{...results,'agents.list':{agents:[{terminalId:'ctx',agent:'codex',state:'working',title:'test',stateStartedAt:1}]}}},
+    () => {
+      const dev = {role:'dev',status:'active',dispatchId:'ctx',orcaTaskId:'task',workspace:'other'}
+      atomicWrite(runtimePaths().state,JSON.stringify({tasks:{
+        a:{...dev,collaborationBot:'lead'},b:{...dev,dispatchId:'ctx2',collaborationBot:'scholar'}
+      }}))
+    },simulate,simulate,api => api,async dispatch => {reads.push(dispatch);return {}})
+  })
+}
+
+for (const [name,id,rows] of [
+  ['host path conflicts with the ID suffix','folder::'+leadPath,[{...leadRow,id:'folder::'+leadPath,path:scholarPath}]],
+  ['two different lead homes','opaque',[leadRow,otherLead]],
+  ['two different lead homes in reverse order','opaque',[otherLead,leadRow]]
+] as const) test('neither save nor retry may target a Bot when '+name,async () => {
+  const calls: ActionRequest[] = []
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    const {key,leaderBot} = state.focusedWorkspace!
+    await assert.rejects(worker.request('triad.config.save',{scope:'workspace',workspaceKey:key!,profile:custom}),/冲突.*刷新/)
+    const retry = worker.request('triad.leader.retry',{
+      workspaceKey:key!,bot:'lead',leaderScope:'invalid',base:state.effective.profile
+    })
+    await retry.catch(() => undefined)
+    assert.deepEqual(calls,[])
+    assert.equal(leaderBot,undefined)
+    await assert.rejects(retry,/刷新/)
+    assert.deepEqual(runtimeStore().workspaces,{})
+  },{results:{'workspace.readContext':context(id),'workspace.list':{truncated:false,workspaces:[...rows]}}},
+    undefined,botRunner(calls))
+})
+
+test('a local-only save and reset cannot acquire Bot intent when a truncated list becomes complete',async () => {
+  const calls: ActionRequest[] = []
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.focusedWorkspace?.leaderBot,undefined)
+    const workspaceKey = state.focusedWorkspace!.key!
+    worker.host.respond('workspace.list',leadList)
+    await worker.emit('workspace.changed',{context:context('opaque')})
+    const current = await worker.request('triad.state.get')
+    assert.equal(current.focusedWorkspace?.leaderBot,'lead')
+    assert.equal(current.focusedWorkspace?.key,workspaceKey)
+    await worker.request('triad.config.save',{scope:'workspace',workspaceKey,profile:custom})
+    await worker.request('triad.workspace.reset',{workspaceKey})
+    assert.deepEqual(calls,[])
+  },{storage:leadHost().storage,results:{'workspace.readContext':context('opaque'),'workspace.list':{...leadList,truncated:true}}},
+    undefined,botRunner(calls))
+})
+
+test('refresh after a partial host response binds a fresh selection to scholar only, independent of list order',async () => {
+  const calls: ActionRequest[] = []
+  const scholar = {...leadRow,id:'scholar-id',path:scholarPath}
+  const list = {...leadList,workspaces:[leadRow,scholar]}
+  await fixture(async worker => {
+    const guard = leaderGuard(await worker.request('triad.state.get'))
+    assert.equal(guard.bot,'scholar')
+    const retry = () => worker.request('triad.leader.retry',{workspaceKey:scholarPath,...guard})
+    worker.host.respond('workspace.list',{...list,truncated:true})
+    await assert.rejects(retry(),/刷新/)
+    assert.equal((await worker.request('triad.state.get')).focusedWorkspace?.leaderBot,undefined)
+    worker.host.respond('workspace.list',{...list,workspaces:[scholar,leadRow]})
+    const fresh = leaderGuard(await worker.request('triad.state.get'))
+    await assert.rejects(retry(),/刷新/)
+    assert.deepEqual(calls,[])
+    const next = await worker.request('triad.config.save',{scope:'workspace',workspaceKey:scholarPath,
+      leaderGuard:fresh,profile:custom})
+    assert.equal(next.leaderSync?.bot,'scholar')
+    assert.equal(next.leaderSync?.retry,false)
+    assert.equal(calls.length,2)
+    assert.deepEqual(runtimeStore().workspaces[leadPath],presetProfile('duo'))
+  },{storage:leadHost().storage,results:{'workspace.readContext':context(scholar.id),'workspace.list':list}},
+    undefined,botRunner(calls,undefined,'scholar'))
+})
+
+test('a missing host row cannot be replaced by the same Bot path in an ID suffix during retry',async () => {
+  const calls: ActionRequest[] = []
+  const id = 'folder::'+leadPath
+  await fixture(async worker => {
+    const guard = leaderGuard(await worker.request('triad.state.get'))
+    worker.host.respond('workspace.list',{workspaces:[],truncated:false})
+    await assert.rejects(worker.request('triad.leader.retry',{workspaceKey:leadPath,...guard}),/刷新/)
+    assert.deepEqual(calls,[])
+  },{storage:leadHost().storage,results:{'workspace.readContext':context(id),
+    'workspace.list':{...leadList,workspaces:[{...leadRow,id}]}}},undefined,botRunner(calls))
+})
+
+test('an unlisted ID suffix cannot replace a conflicting recorded host path',async () => {
+  const id = 'folder::'+leadPath
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.focusedWorkspace?.leaderBot,undefined)
+    assert.equal(state.focusedWorkspace?.bot,null)
+    await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:leadPath}),/冲突.*刷新/)
+    assert.equal(loadConfig().workspacePaths[id],scholarPath)
+  },{results:{'workspace.readContext':context(id)}},() => {
+    updateConfig(config => {config.workspacePaths[id] = scholarPath})
+  })
+})
+
+test('unguarded edits and refresh recheck the live host without a focus event and retire stale authorizations',async () => {
+  for (const change of ['context','path','display']) {
+    const calls: ActionRequest[] = []
+    await fixture(async worker => {
+      const current = await worker.request('triad.state.get')
+      const guard = leaderGuard(current)
+      const before = readFileSync(runtimePaths().config,'utf8')
+      if (change === 'context') worker.host.respond('workspace.readContext',context('scholar'))
+      if (change === 'path') worker.host.respond('workspace.list',{...leadList,workspaces:[{...leadRow,path:scholarPath}]})
+      if (change === 'display') worker.host.respond('workspace.readContext',{...context('opaque'),displayName:'scholar'})
+      await assert.rejects(worker.request('triad.config.save',{scope:'workspace',workspaceKey:leadPath,profile:custom}),/冲突.*刷新/)
+      assert.equal((worker.posts.at(-1)?.payload as PanelStateSnapshot).focusedWorkspace?.scopeConflict,true)
+      const conflict = await worker.request('triad.state.get')
+      assert.equal(conflict.focusedWorkspace?.scopeConflict,true)
+      assert.equal(conflict.workspaceOverride,null)
+      await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:leadPath}),/冲突.*刷新/)
+      assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+      worker.host.respond('workspace.readContext',context('opaque'))
+      worker.host.respond('workspace.list',leadList)
+      const next = leaderGuard(await worker.request('triad.state.get'))
+      assert.ok(next.leaderScope !== guard.leaderScope)
+      await assert.rejects(worker.request('triad.leader.retry',{workspaceKey:leadPath,...guard}),/刷新/)
+      assert.deepEqual(calls,[])
+    },{storage:leadHost().storage,results:{'workspace.readContext':context('opaque'),'workspace.list':leadList}},
+    undefined,botRunner(calls))
+  }
+})
+
+test('a saved opaque mapping cannot be silently replaced by the opposite host Bot during startup',async () => {
+  const profiles = {[leadPath]:presetProfile('duo'),[scholarPath]:custom}
+  const results = {'workspace.readContext':context('opaque'),'workspace.list':{...leadList,workspaces:[{...leadRow,path:scholarPath}]}}
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.focusedWorkspace?.scopeConflict,true)
+    assert.equal(loadConfig().workspacePaths.opaque,leadPath)
+    assert.deepEqual(runtimeStore().workspaces,profiles)
+    await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:leadPath}),/冲突.*刷新/)
+    assert.deepEqual(runtimeStore().workspaces,profiles)
+  },{results},() => updateConfig(config => {
+    config.workspacePaths.opaque = leadPath
+    config.workspaceModes = {[leadPath]:'duo',[scholarPath]:'team'}
+    config.botOverrides = {lead:'duo',scholar:'team'}
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:profiles}
+  }))
+})
+
+test('an ambiguous stored selector stays separate from both Bot profiles during a global save',async () => {
+  const id = 'folder::'+leadPath
+  const workspaces = {[leadPath]:presetProfile('duo'),[scholarPath]:presetProfile('team',false),[id]:custom}
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.focusedWorkspace?.scopeConflict,true)
+    assert.deepEqual(runtimeStore().workspaces,workspaces)
+    await worker.request('triad.config.save',{scope:'global',profile:presetProfile('duo')})
+    assert.deepEqual(runtimeStore().workspaces,workspaces)
+    assert.deepEqual(loadConfig().botOverrides,{lead:'duo',scholar:'off'})
+  },{storage:{collaborationConfig:{version:1,global:presetProfile('team'),workspaces}},
+    results:{'workspace.readContext':context(id),'workspace.list':{...leadList,workspaces:[{...leadRow,id,path:scholarPath}]}}})
+})
+
+test('a display name alone cannot select a local Bot profile or attribute tasks when the workspace ID is absent',() =>
+  fixture(async worker => {
+    const snapshot = await worker.request('triad.state.get')
+    assert.equal(snapshot.focusedWorkspace?.bot,null)
+    assert.equal(snapshot.workspaceOverride,null)
+    assert.equal(snapshot.runtime.activeTasks,0)
+    await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:'lead'}),/冲突.*刷新/)
+    assert.deepEqual(runtimeStore().workspaces.lead,presetProfile('duo'))
+  },{storage:leadHost().storage,results:{'workspace.readContext':{displayName:'lead',branch:'main',terminals:[]}}},
+  () => atomicWrite(runtimePaths().state,JSON.stringify({tasks:{d:{role:'dev',status:'active',collaborationBot:'lead'}}}))))
+
+test('refresh revokes Bot scope when the host list becomes partial even without a workspace event',async () => {
+  const calls: ActionRequest[] = []
+  await fixture(async worker => {
+    const guard = leaderGuard(await worker.request('triad.state.get'))
+    worker.host.respond('workspace.list',{...leadList,truncated:true})
+    assert.equal((await worker.request('triad.state.get')).focusedWorkspace?.leaderBot,undefined)
+    worker.host.respond('workspace.list',leadList)
+    assert.equal((await worker.request('triad.state.get')).focusedWorkspace?.leaderBot,'lead')
+    await assert.rejects(worker.request('triad.leader.retry',{workspaceKey:leadPath,...guard}),/刷新/)
+    await assert.rejects(worker.request('triad.config.save',{
+      scope:'workspace',workspaceKey:leadPath,profile:custom,leaderGuard:guard
+    }),/刷新/)
+    assert.deepEqual(calls,[])
+  },{storage:leadHost().storage,results:{'workspace.readContext':context('opaque'),'workspace.list':leadList}},
+    undefined,botRunner(calls))
+})
+
+test('save and retry re-read the host even without a focus event and reject stale scopes after recovery',async () => {
+  for (const change of ['duplicate','partial','context','conflict','alias']) {
+    const calls: ActionRequest[] = []
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      const guard = leaderGuard(state)
+      if (change === 'context') worker.host.respond('workspace.readContext',context('another'))
+      if (change === 'partial') worker.host.respond('workspace.list',{...leadList,truncated:true})
+      if (change === 'duplicate') worker.host.respond('workspace.list',{...leadList,workspaces:[otherLead,leadRow]})
+      if (change === 'conflict') worker.host.respond('workspace.list',{...leadList,workspaces:[{...leadRow,path:scholarPath}]})
+      if (change === 'alias') {
+        worker.host.respond('workspace.readContext',context('another'))
+        worker.host.respond('workspace.list',{...leadList,workspaces:[{...leadRow,id:'another'}]})
+        await worker.emit('workspace.changed',{context:context('another')})
+      }
+      const save = () => worker.request('triad.config.save',{scope:'workspace',workspaceKey:leadPath,leaderGuard:guard,profile:custom})
+      const retry = () => worker.request('triad.leader.retry',{workspaceKey:leadPath,...guard})
+      await assert.rejects(save(),/刷新/)
+      await assert.rejects(retry(),/刷新/)
+      assert.deepEqual(runtimeStore().workspaces[leadPath],guard.base)
+      worker.host.respond('workspace.readContext',context('opaque'))
+      worker.host.respond('workspace.list',leadList)
+      await worker.emit('workspace.changed',{context:context('opaque')})
+      await assert.rejects(save(),/刷新/)
+      await assert.rejects(retry(),/刷新/)
+      assert.deepEqual(calls,[])
+      const next = await worker.request('triad.state.get')
+      const applied = await worker.request('triad.leader.retry',{workspaceKey:leadPath,...leaderGuard(next)})
+      assert.equal(applied.leaderSync?.retry,false)
+    },{storage:leadHost().storage,results:{'workspace.readContext':context('opaque'),'workspace.list':leadList}},
+      undefined,botRunner(calls))
+  }
+})
+
+test('duplicate homes appearing during preview prevent the final Bot write on both save and retry',async () => {
+  for (const retry of [false,true]) {
+    const calls: ActionRequest[] = []
+    let invalidate!: () => void
+    const preview = botRunner(calls)
+    await fixture(async worker => {
+      invalidate = () => worker.host.respond('workspace.list',{...leadList,workspaces:[otherLead,leadRow]})
+      const guard = leaderGuard(await worker.request('triad.state.get'))
+      const result = retry ? await worker.request('triad.leader.retry',{workspaceKey:leadPath,...guard}) :
+        await worker.request('triad.config.save',{scope:'workspace',workspaceKey:leadPath,profile:custom,leaderGuard:guard})
+      assert.deepEqual(calls,[{action:'sync-orca',bot:'lead',apply:false}])
+      assert.equal(result.focusedWorkspace?.leaderBot,undefined)
+      assert.match(result.warnings.join(' '),/默认值未确认.*刷新/)
+    },{storage:leadHost().storage,results:{'workspace.readContext':context('opaque'),'workspace.list':leadList}},
+      undefined,async request => { const result = await preview(request); invalidate(); return result })
+  }
+})
+
+test('bundled leader save, reset and retry reject a remapped workspace during the final bot list in either order',async () => {
+  const commands = '../bundled/cli/src/commands.mjs'
+  const {execute} = await import(commands)
+  const id = 'folder::' + leadPath
+  const rows = [{...leadRow,id},{...leadRow,id:'alias'},{...leadRow,id:'other',path:scholarPath}]
+  const profile = {...custom,roleModels:{leader:{model:'fast',effort:'low'}}}
+  for (const action of ['save','reset','retry']) for (const reversed of [false,true]) {
+    for (const target of [scholarPath,otherLead.path,leadPath,otherNotes,leadNotes]) {
+      const tag = [action,reversed,target].join(' ')
+      let lists = 0
+      const writes:string[][] = []
+      const host = (args:string[]) => {
+        if (args[1] === 'installed') return {agents:['codex','antigravity']}
+        if (args[1] === 'models') return {agent:args[3],models:[{id:'fast',isDefault:true,efforts:['low']}]}
+        if (args[1] === 'list') {
+          // First list is the worker preview. The second is the last host
+          // read in the guarded CLI, after every worker-side scope check.
+          if (++lists === 2) updateConfig(config => {
+            config.workspacePaths[id] = target
+            config.workspacePaths = Object.fromEntries(Object.entries(config.workspacePaths).reverse())
+          })
+          const bots = [{name:'lead',agent:'codex'},{name:'scholar',agent:'antigravity'}]
+          return {bots:reversed ? bots.reverse() : bots}
+        }
+        writes.push(args)
+        return {bot:{name:'lead',agent:'codex'}}
+      }
+      await fixture(async worker => {
+        const state = await worker.request('triad.state.get')
+        const guard = leaderGuard(state)
+        const result = action === 'retry' ? await worker.request('triad.leader.retry',{workspaceKey:leadPath,...guard}) :
+          action === 'reset' ? await worker.request('triad.workspace.reset',{workspaceKey:leadPath,
+            leaderGuard:{...guard,inherited:state.global}}) :
+            await worker.request('triad.config.save',{scope:'workspace',workspaceKey:leadPath,leaderGuard:guard,profile})
+        const stable = target === leadPath || target === leadNotes
+        assert.equal(writes.length,stable ? 1 : 0,tag)
+        assert.equal(lists,stable ? 3 : 2,tag)
+        if (stable) {
+          assert.deepEqual(writes[0],['bot','set','--bot','lead','--agent','codex',
+            '--model',action === 'reset' ? 'default' : 'fast','--effort',action === 'reset' ? 'default' : 'low'])
+          assert.equal(result.leaderSync?.retry,false)
+        } else {
+          assert.match(result.warnings.join(' '),/默认值未确认.*刷新/)
+          assert.equal(result.focusedWorkspace?.leaderBot,undefined)
+          assert.equal(loadConfig().workspacePaths[id],target)
+        }
+      },{storage:{collaborationConfig:{version:1,global:custom,workspaces:{lead:action === 'save' ? custom : profile}}},
+        results:{'workspace.readContext':context(id),'workspace.list':{truncated:false,workspaces:reversed ? [...rows].reverse() : rows}}},
+      undefined,async request => execute(actionArgs(request),undefined,{},host))
+    }
+  }
+})
+
+test('an unindexed descendant appearing at the last bundled Bot list blocks save, reset and retry',async () => {
+  const commands = '../bundled/cli/src/commands.mjs'
+  const {execute} = await import(commands)
+  for (const action of ['save','reset','retry']) {
+    const writes:string[][] = []
+    let lists = 0
+    await fixture(async worker => {
+      const state = await worker.request('triad.state.get')
+      const guard = leaderGuard(state)
+      const retry = () => worker.request('triad.leader.retry',{workspaceKey:leadPath,...guard})
+      const result = action === 'retry' ? await retry() :
+        action === 'reset' ? await worker.request('triad.workspace.reset',{workspaceKey:leadPath,
+          leaderGuard:{...guard,inherited:state.global}}) :
+          await worker.request('triad.config.save',{scope:'workspace',workspaceKey:leadPath,leaderGuard:guard,profile:custom})
+      assert.equal(lists,2)
+      assertNoBotActivity(result)
+      assert.match(result.warnings.join(' '),/默认值未确认.*刷新/)
+      const before = readFileSync(runtimePaths().config,'utf8')
+      await assert.rejects(retry(),/冲突/)
+      assertNoBotActivity(await worker.request('triad.state.get'))
+      assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+      assert.deepEqual(writes,[])
+    },{storage:leadHost(action === 'save' ? presetProfile('duo') : custom).storage,results:onlyLeadA},
+    undefined,async request => execute(actionArgs(request),undefined,{},(args:string[]) => {
+      if (args[1] === 'installed') return {agents:['codex','antigravity']}
+      if (args[1] === 'models') return {agent:args[3],models:[{id:'fast',isDefault:true}]}
+      if (args[1] === 'list') {
+        if (++lists === 2) updateConfig(config => {config.workspaceModes[otherNotes] = 'duo'})
+        return {bots:[{name:'lead',agent:'codex'}]}
+      }
+      writes.push(args)
+      throw new Error('Unexpected Bot write')
+    }))
+  }
+})
+
+test('a retry binds the opaque host ID and home before the bundled CLI first opens the config',async () => {
+  const commands = '../bundled/cli/src/commands.mjs'
+  const {execute} = await import(commands)
+  for (const moveHome of [false,true]) {
+    const calls:string[][] = []
+    await fixture(async worker => {
+      const guard = leaderGuard(await worker.request('triad.state.get'))
+      const state = await worker.request('triad.leader.retry',{workspaceKey:leadPath,...guard})
+      assert.match(state.warnings.join(' '),/默认值未确认.*刷新/)
+      assert.deepEqual(calls,[['bot','list'],['agent','installed']])
+    },{storage:leadHost().storage,results:{'workspace.readContext':context('opaque'),'workspace.list':leadList}},
+    undefined,async request => {
+      if (request.action === 'sync-orca' && request.apply) {
+        updateConfig(config => {
+          if (moveHome) {
+            config.workspacePaths = {lead:otherLead.path,opaque:otherLead.path}
+            config.workspaceModes = {[otherLead.path]:'duo'}
+            config.collaboration!.workspaces = {[otherLead.path]:presetProfile('duo')}
+          } else config.workspacePaths.opaque = scholarPath
+        })
+      }
+      return execute(actionArgs(request),undefined,{},(args:string[]) => {
+        calls.push(args)
+        return args[0] === 'bot' ? {bots:[{name:'lead',agent:'codex'}]} : {agents:['antigravity']}
+      })
+    })
+  }
+})
+
+test('only a changed leader in a unique focused Bot home auto-applies, including resets and same-agent options', async () => {
+  const calls: ActionRequest[] = []
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.focusedWorkspace?.leaderBot,'lead')
+    const save = async (profile:typeof custom) => worker.request('triad.config.save',{
+      scope:'workspace',workspaceKey:leadPath,profile,leaderGuard:leaderGuard(await worker.request('triad.state.get'))
+    })
+    await save({...state.effective.profile,internalSubagents:'allow'})
+    await worker.request('triad.config.save',{scope:'global',profile:presetProfile('team')})
+    await worker.request('triad.state.get')
+    assert.equal(calls.length,0)
+    const leader = {...custom,roleModels:{leader:{model:'fast',effort:'low'}}}
+    const applied = await save(leader)
+    assert.equal(applied.leaderSync?.retry,false)
+    assert.match(applied.leaderSync!.message,/仅代理已回读/)
+    await save({...leader,delegation:'auto'})
+    assert.equal(calls.length,2)
+    await save({...custom,roleModels:{leader:{effort:'high'}}})
+    await save(custom)
+    const current = await worker.request('triad.state.get')
+    const reset = await worker.request('triad.workspace.reset',{
+      workspaceKey:leadPath,leaderGuard:{...leaderGuard(current),inherited:current.global}
+    })
+    assert.equal(reset.workspaceOverride,null)
+    assert.equal(reset.leaderSync?.retry,false)
+    assert.deepEqual(calls.flatMap(r => r.action === 'sync-orca' && r.apply ? r.expectedChanges : []),[
+      {bot:'lead',current:'antigravity',desired:'codex',model:'fast',effort:'low'},
+      {bot:'lead',current:'codex',desired:'codex',effort:'high'},
+      {bot:'lead',current:'codex',desired:'codex'},
+      {bot:'lead',current:'codex',desired:'antigravity'}
+    ])
+    assert.equal(calls.length,8)
+    await save({...custom,enabled:false})
+    await worker.request('triad.mode.set',{scope:'workspace',mode:'duo'})
+    assert.equal(calls.length,8)
+  },{results:{'workspace.readContext':context('opaque'),'workspace.list':leadList}},undefined,botRunner(calls))
+})
+
+test('leader validation and stale draft guards fail before persistence, failed writes are explicitly retryable', async () => {
+  const calls: ActionRequest[] = []
+  let denied = true
+  await fixture(async worker => {
+    const guard = leaderGuard(await worker.request('triad.state.get'))
+    const {base} = guard
+    const save = (profile:typeof custom) => worker.request('triad.config.save',{scope:'workspace',workspaceKey:'lead',profile,
+      leaderGuard:guard})
+    for (const selection of [{model:'missing'},{model:'fast',effort:'high'}]) {
+      await assert.rejects(save({...custom,roleModels:{leader:selection}}),/领袖模型/)
+      assert.deepEqual(runtimeStore().workspaces.lead,base)
+    }
+    assert.deepEqual(calls,[])
+    const partial = await save(custom)
+    assert.deepEqual(runtimeStore().workspaces.lead,custom)
+    assert.match(partial.leaderSync!.message,/Triad 已保存.*permission denied/)
+    assert.equal(partial.leaderSync?.retry,true)
+    await worker.request('triad.state.get')
+    await assert.rejects(save(base),/刷新/)
+    await assert.rejects(worker.request('triad.leader.retry',{workspaceKey:'lead',...leaderGuard(partial),bot:'scholar'}),/刷新/)
+    assert.equal(calls.length,2)
+    denied = false
+    const result = await worker.request('triad.leader.retry',{workspaceKey:'lead',...leaderGuard(partial)})
+    assert.equal(result.leaderSync?.retry,false)
+    assert.equal(calls.length,4)
+  },leadHost(),undefined,botRunner(calls,() => {if (denied) throw new Error('permission denied')}))
+})
+
+test('a storage failure after the runtime write leaves an honest retry and never blindly replays a Bot write', async () => {
+  let denied = false
+  const calls: ActionRequest[] = []
+  await fixture(async worker => {
+    denied = true
+    const partial = await worker.request('triad.config.save',{scope:'workspace',workspaceKey:'lead',profile:custom,
+      leaderGuard:leaderGuard(await worker.request('triad.state.get'))})
+    assert.equal(partial.leaderSync?.retry,true)
+    assert.match(partial.leaderSync!.message,/存储保存失败.*未提交/)
+    assert.deepEqual(runtimeStore().workspaces.lead,custom)
+    assert.equal(calls.length,0)
+    denied = false
+    const result = await worker.request('triad.leader.retry',{workspaceKey:'lead',...leaderGuard(partial)})
+    assert.equal(result.leaderSync?.retry,false)
+    assert.deepEqual(result.warnings,[])
+    assert.equal(calls.length,2)
+  },leadHost(),undefined,botRunner(calls),simulate,api => ({...api,storage:{...api.storage,
+    set:async (key,value) => {if (denied) throw new Error('storage denied'); return api.storage.set(key,value)}}}))
+})
+
+for (const key of ['collaborationConfig','workspaceModes']) {
+  test('reset denied by '+key+' keeps the override across restart until an explicit reset succeeds',async () => {
+    const calls:ActionRequest[] = []
+    const runner = botRunner(calls)
+    const results = {'workspace.readContext':context('opaque'),'workspace.list':leadList}
+    const peer = presetProfile('duo')
+    let storage:MockHostOptions['storage'] = {
+      collaborationConfig:{version:1,global:presetProfile('team'),workspaces:{lead:custom,scholar:peer}}
+    }
+    let disk = '', denied = false
+    const reset = (state:PanelStateSnapshot) => ({
+      workspaceKey:leadPath,leaderGuard:{...leaderGuard(state),inherited:state.global}
+    })
+    await fixture(async worker => {
+      const first = await worker.request('triad.state.get')
+      denied = true
+      disk = readFileSync(runtimePaths().config,'utf8')
+      await assert.rejects(worker.request('triad.workspace.reset',reset(first)),/存储保存失败.*未重置.*未提交/)
+      assert.equal(readFileSync(runtimePaths().config,'utf8'),disk)
+      assert.deepEqual(worker.host.data().storage.collaborationConfig,runtimeStore())
+      assert.deepEqual((await worker.request('triad.state.get')).workspaceOverride,custom)
+      assert.deepEqual(calls,[])
+      storage = JSON.parse(JSON.stringify(worker.host.data().storage))
+    },{storage,results},undefined,runner,simulate,api => ({...api,storage:{...api.storage,set:async (name,value) => {
+      if (denied && name === key) throw new Error('permission denied')
+      return api.storage.set(name,value)
+    }}}))
+    const restore = () => atomicWrite(runtimePaths().config,disk)
+    await fixture(async worker => {
+      const reloaded = await worker.request('triad.state.get')
+      assert.deepEqual(reloaded.workspaceOverride,custom)
+      assert.deepEqual(calls,[])
+      const committed = await worker.request('triad.workspace.reset',reset(reloaded))
+      assert.equal(committed.workspaceOverride,null)
+      assert.equal(committed.leaderSync?.retry,false)
+      assert.deepEqual(runtimeStore().workspaces,{scholar:peer})
+      assert.deepEqual(loadConfig().workspaceModes,{scholar:'duo'})
+      await assert.rejects(worker.request('triad.workspace.reset',reset(reloaded)),/刷新/)
+      disk = readFileSync(runtimePaths().config,'utf8')
+      storage = JSON.parse(JSON.stringify(worker.host.data().storage))
+      assert.deepEqual(storage!.collaborationConfig,runtimeStore())
+      assert.deepEqual(storage!.workspaceModes,loadConfig().workspaceModes)
+    },{storage,results},restore,runner)
+    await fixture(async worker => {
+      const reloaded = await worker.request('triad.state.get')
+      assert.equal(reloaded.workspaceOverride,null)
+      assert.deepEqual(runtimeStore().workspaces,{scholar:peer})
+      assert.deepEqual(calls.map(c => c.action === 'sync-orca' && [c.bot,c.apply]),[['lead',false],['lead',true]])
+    },{storage,results},restore,runner)
+  })
+}
+
+test('an edit during reset storage preparation wins on disk and after reload, without a Bot write',async () => {
+  const calls:ActionRequest[] = []
+  const newer = {...custom,roleModels:{leader:{model:'fast',effort:'low'}}}
+  let intervene = false, disk = '', storage:MockHostOptions['storage']
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    intervene = true
+    await assert.rejects(worker.request('triad.workspace.reset',{workspaceKey:'lead',
+      leaderGuard:{...leaderGuard(state),inherited:state.global}}),/刷新/)
+    assert.deepEqual(runtimeStore().workspaces.lead,newer)
+    storage = JSON.parse(JSON.stringify(worker.host.data().storage))
+    disk = readFileSync(runtimePaths().config,'utf8')
+  },leadHost(custom),undefined,botRunner(calls),simulate,api => ({...api,storage:{...api.storage,set:async (key,value) => {
+    if (intervene && key === 'workspaceModes') updateConfig(config => {config.collaboration!.workspaces.lead = newer})
+    return api.storage.set(key,value)
+  }}}))
+  await fixture(async worker => {
+    assert.deepEqual((await worker.request('triad.state.get')).workspaceOverride,newer)
+    assert.deepEqual(calls,[])
+  },{...leadHost(),storage},() => atomicWrite(runtimePaths().config,disk),botRunner(calls))
+})
+
+test('a concurrent edit during a catalog probe aborts a Bot save before changing either store', async () => {
+  const calls: ActionRequest[] = []
+  await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    await assert.rejects(worker.request('triad.config.save',{scope:'workspace',workspaceKey:'lead',profile:custom,
+      leaderGuard:leaderGuard(state)}),/刷新/)
+    assert.equal(runtimeStore().workspaces.lead.internalSubagents,'allow')
+    assert.equal(runtimeStore().workspaces.lead.roles.leader,'antigravity')
+    assert.equal(calls.length,0)
+  },leadHost(),undefined,botRunner(calls),async request => {
+    if (request.action === 'probe-models' && request.agent) {
+      updateConfig(config => {config.collaboration!.workspaces.lead.internalSubagents = 'allow'})
+    }
+    return simulate(request)
+  })
+})
+
+test('an external change after a local save suppresses the stale Bot write and keeps a visible warning', async () => {
+  const calls: ActionRequest[] = []
+  const preview = botRunner(calls)
+  await fixture(async worker => {
+    const result = await worker.request('triad.config.save',{scope:'workspace',workspaceKey:'lead',profile:custom,
+      leaderGuard:leaderGuard(await worker.request('triad.state.get'))})
+    assert.deepEqual(calls,[{action:'sync-orca',bot:'lead',apply:false}])
+    assert.equal(result.leaderSync,undefined)
+    assert.match(result.warnings.join(' '),/默认值未确认.*刷新/)
+  },leadHost(),undefined,async request => {
+    const result = await preview(request)
+    updateConfig(config => {config.collaboration!.workspaces.lead = presetProfile('team')})
+    return result
+  })
+})
+
+test('display names, remote hosts and conflicting workspace evidence cannot authorize a leader write', async () => {
+  const calls: ActionRequest[] = []
+  for (const [id,name,list] of [
+    ['project','lead',{workspaces:[],truncated:false}],
+    ['opaque','scholar',leadList],
+    ['lead','lead',{...leadList,workspaces:[{...leadList.workspaces[0],id:'lead',hostId:'ssh:other'}]}],
+    ['opaque','lead',{...leadList,truncated:true}],
+    ['opaque','lead',{...leadList,workspaces:[...leadList.workspaces,{...leadList.workspaces[0],path:leadPath+'-other'}]}]
+  ] as const) await fixture(async worker => {
+    const state = await worker.request('triad.state.get')
+    assert.equal(state.focusedWorkspace?.leaderBot,undefined)
+    const save = worker.request('triad.config.save',{scope:'workspace',workspaceKey:state.focusedWorkspace!.key!,profile:custom})
+    if (id === 'project' || list.truncated) await save
+    else await assert.rejects(save,/冲突.*刷新/)
+    assert.deepEqual(calls,[])
+  },{results:{'workspace.readContext':{...context(id),displayName:name},'workspace.list':{...list,workspaces:[...list.workspaces]}}},
+    undefined,botRunner(calls))
+})
 
 for (const edit of [['--global'], ['--workspace','other'], ['--bot','scholar']]) {
   test('offline ' + edit.join(' ') + ' policy edit preserves structured-only restrictions on restart', async () => {
@@ -1718,6 +3003,7 @@ test('reconcile and canonicalProfiles enforce 3-phase bot priority independent o
 test('a structured short bot override wins over a legacy canonical path on restore and focus', () =>
   fixture(async (worker, api) => {
     for (const id of ['opaque', 'lead', leadPath]) {
+      worker.host.respond('workspace.readContext',context(id))
       await worker.emit('workspace.changed', { context: context(id) })
       await api.settings.set('modelDev', id)
       const state = await worker.request('triad.state.get')
@@ -1734,6 +3020,7 @@ test('a structured short bot override wins over a legacy canonical path on resto
 
 test('a custom AGY roster survives canonical focus, disable, re-enable and reset via either alias', () =>
   fixture(async worker => {
+    worker.host.respond('workspace.readContext',context('opaque'))
     worker.host.respond('workspace.list', leadList)
     await worker.emit('workspace.changed', { context: context('opaque') })
     const check = async (enabled: boolean) => {
@@ -1746,6 +3033,7 @@ test('a custom AGY roster survives canonical focus, disable, re-enable and reset
     await check(true)
     await worker.command('triad.mode.off')
     await check(false)
+    worker.host.respond('workspace.readContext',context('lead'))
     await worker.emit('workspace.changed', { context: context('lead') })
     await worker.request('triad.mode.set', { scope: 'workspace', workspaceKey: 'lead', mode: 'team' })
     await check(true)
@@ -2390,6 +3678,47 @@ test('failed preview invalidates stale drift, retried preview and single-shot ap
   })
 })
 
+test('manual sync checks the scope again if the host contradicts the selection during preview',async () => {
+  const calls: ActionRequest[] = []
+  let changeHost!: () => void
+  await fixture(async worker => {
+    changeHost = () => worker.host.respond('workspace.list',{...leadList,workspaces:[{...leadRow,path:scholarPath}]})
+    await assert.rejects(worker.request('triad.action.run',syncApply),/冲突.*刷新/)
+    assert.equal(calls.length,1)
+    assert.deepEqual(actionArgs(calls[0]),['sync-orca','--json'])
+    assert.equal((worker.posts.at(-1)?.payload as PanelStateSnapshot).syncOrca,null)
+  },{results:{'workspace.readContext':context('opaque'),'workspace.list':leadList}},undefined,async request => {
+    calls.push(request)
+    changeHost()
+    return syncReport([leadChange])
+  })
+})
+
+test('manual sync from an ordinary workspace still checks each targeted Bot against live descendant rows',async () => {
+  for (const late of [false,true]) {
+    const calls:ActionRequest[] = []
+    let changeHost!: () => void
+    await fixture(async worker => {
+      changeHost = () => worker.host.respond('workspace.list',{...leadList,workspaces:[
+        leadRow,{...otherLead,path:otherNotes}
+      ]})
+      if (!late) changeHost()
+      await assert.rejects(worker.request('triad.action.run',syncApply),/冲突/)
+      await assert.rejects(worker.request('triad.action.run',{...syncPreview,bot:'lead'}),/冲突/)
+      assert.equal(calls.length,late ? 1 : 0)
+      assert.equal((await worker.request('triad.state.get')).syncOrca,null)
+      const saved = await worker.request('triad.config.save',{scope:'workspace',workspaceKey:'project',profile:custom})
+      assert.deepEqual(saved.workspaceOverride,custom)
+      assert.equal(saved.workspaceMatrix.some(row => row.label === 'lead'),false)
+      assert.equal(calls.some(request => request.action === 'sync-orca' && request.apply),false)
+    },{results:{'workspace.list':leadList}},undefined,async request => {
+      calls.push(request)
+      changeHost()
+      return syncReport([leadChange])
+    })
+  }
+})
+
 test('sync confirmation refuses a changed leader model or effort without changing agents', async () => {
   const expected = { ...leadChange, model:'first', effort:'high' }
   let current = expected, writes = 0
@@ -2670,6 +3999,7 @@ test('corrupt files keep the panel, commands, workspace events and both hooks av
     const result = await worker.hooks.fire('agent.launch.before', launch)
     assert.equal(result.kind === 'continue' && result.event.env.TRIAD_WF_MODE, 'off')
     assert.equal((await worker.hooks.fire('agent.prompt.before', prompt('[triad-wf role=dev]'))).kind, 'deny')
+    worker.host.respond('workspace.readContext',context('other'))
     await worker.emit('workspace.changed', { context: context('other') })
     assert.equal((await worker.request('triad.state.get')).focusedWorkspace?.key, 'other')
     assert.equal(readFileSync(config, 'utf8'), '{')

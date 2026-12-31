@@ -36,7 +36,9 @@ flowchart TD
 
 `RO` 表示只读，`RW` 表示在授权路径内写入。Dev 同时只能有一个可写 Helper。Review 每轮从空上下文开始，只在该轮内复用自己的只读 Helper。`d=1` 表示子任务不能继续委派。
 
-侧栏「分工与状态」在空闲时显示**协作层级蓝图**，按生效模式、委派策略和角色分配裁剪。有任务时，**实时执行树**按实际父子关系展示进度，例如 Dev → Review → Helper。展开下方的蓝图可核对配置，展开「底层代理进程」可查看 Orca 代理详情。
+侧栏「分工与状态」始终展开一棵**协作层级蓝图**，按生效模式、委派策略和角色分配裁剪。各分支标注「运行中」「待处理」或「待核实」，数字表示并行数量。开发和审阅的助手分开统计。展开「模型与分工详情」可核对分配、派发和运行模型，以及回退情况。
+
+侧栏按派发和终端身份核实活动。已请求停止的派发显示「待处理」，确认结束后移出运行数。未关联角色的进程单列，已结束或被替代的派发提示核对。即使解冻后本地任务又是 `active`，也不会仅凭该状态点亮分支。刷新不会结算任务、释放写锁或解冻。
 
 安装 CLI 后，可在项目根目录运行以下命令。每个父节点最多展开六个子项，`+N 已完成` 汇总历史任务，`+N 更多` 表示还有未展开的任务。
 
@@ -197,7 +199,11 @@ orca-wf mode set team --bot lead
 orca-wf mode show --bot lead --json
 ```
 
-`mode show --json` 可核对 `scope`、`collaborationSource` 和 `collaboration.roles`。保存分工不会自动切换现有 Bot 的代理。`orca-wf sync-orca --bot lead` 可预览差异，加 `--apply` 才写入。切换代理会清除原有模型和选项，详见[插件说明](plugin/README.md)。
+`mode show --json` 可核对 `scope`、`collaborationSource` 和 `collaboration.roles`。在侧栏明确标出本机 Bot 的工作区内，保存领袖变更或恢复继承导致领袖设置变化时，会同步该 Bot 的默认代理、模型和思考深度。全局配置、普通工作区、其他角色编辑和刷新不会触发同步。新聊天和自动化使用新默认值。支持联动的已有聊天在下一轮生效，手动选择保留。
+
+预览和写入前都会复核工作区 ID、路径映射和 Bot 主目录。同一主目录下的子目录（如 `.orca/bots/lead/notes`）共用一份覆盖，可一起重置。即使 Orca 只列出一个主目录，已存配置或旧模式里另一个主目录也会触发「工作区身份冲突」。此时侧栏隐藏当前活动，暂停本地保存、重置和 Bot 同步，仍可编辑全局配置。
+
+Triad 和 Orca 分开保存，遇到超时或结果未确认时，请先核对 Bot 再重试。Orca 可能只允许回读代理，模型与深度请在 Orca 中核实。`orca-wf sync-orca --bot lead` 预览代理差异，详见[插件说明](plugin/README.md)。
 
 ## 跑通第一个 TEAM 任务
 
@@ -324,6 +330,7 @@ orca plugin list
 | --- | --- |
 | DSH 缺少密钥 | 核对所选路由和 Orca 进程可见的凭据。只有 DSH Helper 在启动前明确不可用时才自动回退到 Codex。普通 Research 或 DUO Dev 需要修复凭据，或在 CUSTOM 重新分配代理。 |
 | 显示的模式与预期不同 | 分开使用 `--workspace "$PWD"` 和 `--bot lead` 查询 `mode show --json`。检查生效范围和覆盖来源，必要时在侧栏恢复继承。 |
+| 侧栏提示「工作区身份冲突」 | 核对工作区 ID、实际目录和 Bot 映射，重新聚焦后刷新。冲突期间只显示全局默认，隐藏工作区活动，暂停本地保存、重置和 Bot 同步。 |
 | 已保存的模型不支持某个 effort | 派工会尝试较低的可用档位或模型默认值。显式传入不支持的 `--effort` 会报错。用 `orca-wf models` 查询可选项。模型本身已下架时请重新选择。 |
 | PowerShell 找不到命令或路径被拆开 | 检查 `PATH`，可直接用 `orca-wf.cmd`。含空格的路径加双引号，长目标可用 `--goal-file` 指向 UTF-8 文件。若侧栏找不到 Node，可将 `ORCA_WF_NODE` 设为 Node 可执行文件的绝对路径。 |
 | 代理崩溃或连接中断 | 运行 `orca-wf status --full --json`，用其中的 `dispatchId` 查询 `orca orchestration worker-show --dispatch <dispatchId> --json`。核对工作树、变更和写入归属。对已确认退出且失败或仅有退出证据的活跃 Dev、Research、Sub-research、Review 任务使用 `orca-wf resume <task-id>`。恢复必须沿用原生任务 ID，并返回新的派发 ID。Sub-research 的父 Dev 必须活跃且未冻结。审阅快照变更后，先停止旧审阅再重新派审。仍在运行、用户取消或退出不明时不要重启。冻结任务先按[恢复指南](cli/README.md#recover-a-worker-or-reservation)核查。 |

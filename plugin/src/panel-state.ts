@@ -15,6 +15,7 @@ export function clearNotice() {
 
 export function receive(next: PanelStateSnapshot) {
   update(requestId, n => n + 1)
+  if (next.focusedWorkspace?.scopeConflict) set(success, '')
   if (!next.syncOrca || JSON.stringify(read(state)?.syncOrca) !== JSON.stringify(next.syncOrca)) {
     set(confirmingSync, false)
   }
@@ -52,8 +53,8 @@ export async function submit(run: () => Promise<{ snapshot: PanelStateSnapshot; 
   } finally { set(saving, false) }
 }
 
-export function runAction(request: Extract<ActionRequest, { action: 'sync-orca' }>) {
+export function runAction(request: Extract<ActionRequest, { action: 'sync-orca' }>, workspaceBinding?: string) {
   // A confirmed sync can run one preview and two scoped CLI calls.
   const timeoutMs = request.apply ? 95000 : 35000
-  return submit(() => plugin.request('triad.action.run', request, { timeoutMs }))
+  return submit(() => plugin.request('triad.action.run', workspaceBinding ? {...request,workspaceBinding} : request, { timeoutMs }))
 }

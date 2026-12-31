@@ -11,6 +11,7 @@ import type { State } from './state.ts'
 import { recipeCatalog } from './recipes.ts'
 import { probeModels } from './models.ts'
 import { syncOrca } from './sync-orca.ts'
+import { discoverBotHome, scopePath } from './bot-homes.ts'
 import { parse } from './arguments.ts'
 import { dispatch } from './dispatch.ts'
 import { dispatchHelper, helperDiff, recordHelperResult, retireHelpers, settleHelper, syncHelpers } from './sub-helper.ts'
@@ -146,13 +147,15 @@ function seedMissingModes(config: RuntimeConfig, source: unknown) {
   if (!workspacesMissing && !botsMissing) return
 
   const { workspaces } = normalizeStore(config.collaboration, config.defaultWorkspaceMode)
-  const homes = {lead:botWorkspacePath(config, 'lead'), scholar:botWorkspacePath(config, 'scholar')}
+  const scopes = {lead:discoverBotHome(config,'lead'), scholar:discoverBotHome(config,'scholar')}
+  const homes = {lead:scopes.lead.home ?? botWorkspacePath(config,'lead'), scholar:scopes.scholar.home ?? botWorkspacePath(config,'scholar')}
   const botRanks = new Map<Bot, number>()
   for (const [key, profile] of Object.entries(workspaces)) {
     const mapped = Object.hasOwn(config.workspacePaths, key) ? config.workspacePaths[key] : undefined
     const path = mapped && !isShortBotAlias(mapped) ? mapped : key
     const bot = resolveTargetBot(config, key, path, undefined, workspaceKey) ??
       (['lead','scholar'] as const).find(name => homes[name] && workspaceKey(homes[name]!) === workspaceKey(path))
+    if (bot && scopes[bot].conflict) continue
     const mode = deriveMode(profile)
     // Follow the same 3-phase bot priority as the worker and guard.
     if (bot && botsMissing) {
@@ -175,9 +178,20 @@ function seedMissingModes(config: RuntimeConfig, source: unknown) {
   }
 }
 
+// Mode-only edits keep their full workspace key. A policy edit can migrate
+// aliases, so discover conflicts before seeding or removing any of them.
+function modeScope(config: RuntimeConfig, context: string, bot?: Bot) {
+  const suffix = context.split('::').at(-1)!
+  const target = resolveTargetBot(config,context,undefined,bot,workspaceKey) ?? botName(scopePath(suffix))
+  if (!target) return
+  const scope = discoverBotHome(config,target,bot ? [] : [context])
+  if (scope.conflict) throw new Error('Ambiguous Bot home for ' + target + '. 工作区身份冲突，请核对路径和 Bot 后重试。')
+  return scope.home
+}
+
 // Resolve the selector under the write lock. The mode and profile may have
 // been saved under different IDs before the plugin learned the physical path.
-function policyWorkspace(config: RuntimeConfig, context: string, bot?: Bot) {
+function policyWorkspace(config: RuntimeConfig, context: string, bot?: Bot, home?: string) {
   const paths = config.workspacePaths
   const mappedContext = Object.hasOwn(paths, context) ? paths[context] : undefined
   const workspace = workspaceKey(mappedContext && !isShortBotAlias(mappedContext) ? mappedContext : context)
@@ -185,7 +199,7 @@ function policyWorkspace(config: RuntimeConfig, context: string, bot?: Bot) {
   let key = workspace
   const candidates = new Set<string>()
   if (target) {
-    const path = botWorkspacePath(config, target) ??
+    const path = home ?? botWorkspacePath(config, target) ??
       (!bot && !isShortBotAlias(workspace) ? workspace : undefined)
     if (path) paths[target] = workspaceKey(path)
     else if (Object.hasOwn(paths, target) && isShortBotAlias(paths[target])) delete paths[target]
@@ -232,9 +246,10 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   }
   const config = loadConfig()
   if (command === 'sync-orca') return syncOrca(config,{
-    bot:o.bot as Bot | undefined, apply:!!o.apply,
+    bot:o.bot as Bot | undefined, apply:!!o.apply, leaderOptions:!!o['leader-options'],
     expectedCurrent:o['expected-current'], expectedDesired:o['expected-desired'],
-    expectedModel:o['expected-model'], expectedEffort:o['expected-effort']
+    expectedModel:o['expected-model'], expectedEffort:o['expected-effort'],
+    expectedHome:o['expected-home'], expectedWorkspaceId:o['expected-workspace-id']
   },hostCall,loadConfig)
   const envId = process.env.ORCA_WF_WORKSPACE || process.env.TRIAD_WF_WORKSPACE
   const envMode = process.env.ORCA_WF_MODE || process.env.TRIAD_WF_MODE
@@ -300,6 +315,7 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
       if (!isMode(value) && (value !== undefined || !policy)) throw new Error('Expected team, duo or off')
       const scope = o.global ? 'global' : bot ? 'bot:' + bot : 'workspace'
       const updated = updateConfig((current, source) => {
+        const home = o.global ? undefined : modeScope(current,context,bot)
         seedMissingModes(current, source)
         // Keep mode-only edits on the legacy maps.
         if (!o.global && !policy) {
@@ -317,7 +333,7 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
           if (policy) store.global.internalSubagents = policy
           return
         }
-        const {key,target,aliases} = policyWorkspace(current, context, bot)
+        const {key,target,aliases} = policyWorkspace(current, context, bot, home)
         // Migrate each map independently in strict 3-phase priority order before
         // resolving the effective profile, retaining the ID-to-path mappings.
         const modeWinner = aliases.find(alias => Object.hasOwn(current.workspaceModes,alias))
@@ -344,6 +360,7 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
       return {workspace,bot,mode,scope,source:scope,...(policy && {internalSubagents:policy})}
     }
     if (arg && arg !== 'show') throw new Error('Expected mode show or set')
+    modeScope(config,context,bot)
     return {workspace,bot,...modeInfo()}
   }
   if (command === 'prune') return prune(o,timing.now?.())

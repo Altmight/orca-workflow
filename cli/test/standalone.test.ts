@@ -5,6 +5,43 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { presetProfile } from '../../plugin/src/collaboration.ts'
+
+test('bundled guarded applies recheck all target aliases after the last host read', t => {
+  const cwd = mkdtempSync(join(import.meta.dirname,'guarded bot '))
+  t.after(() => rmSync(cwd,{recursive:true,force:true,maxRetries:3}))
+  const cli = resolve(import.meta.dirname,'../../plugin/bundled/cli/bin/orca-wf.mjs')
+  const env = {...process.env, HOME:cwd, USERPROFILE:cwd, ORCA_WF_HOME:cwd, ORCA_CLI_COMMAND:process.execPath}
+  const lead = join(cwd,'.orca','bots','lead'), scholar = join(cwd,'.orca','bots','scholar')
+  const other = join(cwd,'other','.orca','bots','lead')
+  const paths = {lead,opaque:lead, ['folder::'+lead]:lead,scholar}
+  writeFileSync(join(cwd,'agent'),[
+    "const rows = process.argv[2] === 'models' ? [{agent:'antigravity',models:[{id:'m'}]}] : [{id:'antigravity'}]",
+    "console.log(JSON.stringify({ok:true,result:rows}))"
+  ].join('\n'))
+  writeFileSync(join(cwd,'bot'),[
+    "import fs from 'node:fs'",
+    "const op = process.argv[2]",
+    "fs.appendFileSync('operations',op+'\\n')",
+    "if (op === 'list') fs.copyFileSync('next.json','runtime-config.json')",
+    "console.log(JSON.stringify({ok:true,result:[{name:'lead',agent:'codex'}]}))"
+  ].join('\n'))
+  const config = (workspacePaths:Record<string,string>) => JSON.stringify({workspacePaths,leadBotMode:'team',
+    collaboration:{version:1,global:presetProfile('team'),workspaces:{}}})
+  for (const next of [
+    {...paths,opaque:scholar}, {...paths,['folder::'+lead]:scholar}, {...paths,['folder::'+lead]:other},
+    {...paths,second:other}, {...paths,['bot:lead']:scholar}, {...paths,[lead]:scholar},
+    {lead,scholar}
+  ]) for (const flags of [[],['--leader-options']]) {
+    writeFileSync(join(cwd,'runtime-config.json'),config(paths))
+    writeFileSync(join(cwd,'next.json'),config(next))
+    writeFileSync(join(cwd,'operations'),'')
+    assert.throws(() => execFileSync(process.execPath,[cli,'sync-orca','--bot','lead','--apply',
+      '--expected-current','codex','--expected-desired','antigravity',...flags,'--json'],
+    {cwd,env,encoding:'utf8',stdio:'pipe'}),{stdout:/Stale sync-orca preview/})
+    assert.equal(readFileSync(join(cwd,'operations'),'utf8'),'list\n')
+  }
+})
 
 test('copied plugin resolves and runs its own JS CLI with only a fake host', t => {
   const cwd = mkdtempSync(join(tmpdir(),'triad plugin '))

@@ -486,8 +486,11 @@ test('manual UTF-8 feedback is bounded in state and delivered intact by stdin on
   const args = f.calls.at(-1)!
   assert.ok(flag(args,'--body').endsWith(message))
   process.env.ORCA_CLI_COMMAND = process.execPath
-  f.write('orchestration',"import {readFileSync} from 'node:fs';console.log(JSON.stringify({messageId:'msg_1',args:process.argv,body:readFileSync(0,'utf8')}))")
+  // Echo CLI arguments only. A checkout path containing "timeout" in the
+  // fixture's script name would falsely signal an uncertain delivery.
+  f.write('orchestration',"import {readFileSync} from 'node:fs';console.log(JSON.stringify({messageId:'msg_1',args:process.argv.slice(2),body:readFileSync(0,'utf8')}))")
   const sent = orca(args,f.cwd)
+  assert.equal(sent.args[0],'send')
   assert.equal(flag(sent.args,'--body-file'),'-')
   assert.equal(sent.body,flag(args,'--body'))
 })
@@ -1926,28 +1929,223 @@ test('send scan freezes on node exhaustion even with a cyclic cause',t => {
   assert.equal(f.state().locks[f.cwd],'dev')
 })
 
-test('verify runner bounds both streams, kills a timed out tree and rejects malformed/crashed output',async t => {
-  const f = setup(t)
-  const runner = join(import.meta.dirname,'../src/verify-runner.mjs')
-  const run = (cmd:string,ms=5000) => {
-    const r = spawnSync(process.execPath,[runner],{cwd:f.cwd,input:cmd,encoding:'utf8',timeout:ms+5000,
-      env:{...process.env,ORCA_WF_VERIFY_TIMEOUT_MS:String(ms)}})
-    assert.equal(r.status,0,r.stderr)
-    return JSON.parse(r.stdout)
+const runner = join(import.meta.dirname,'../src/verify-runner.mjs')
+const preload = new URL('./verify-runner-fixture.mjs',import.meta.url).href
+
+if (process.platform === 'win32') {
+  const shellEnv = (comspec?:string) => {
+    const env:NodeJS.ProcessEnv = {...process.env,ORCA_WF_VERIFY_TIMEOUT_MS:'5000'}
+    // Windows collapses case variants, but the spread above creates a plain object.
+    for (const key of Object.keys(env)) if (key.toLowerCase() === 'comspec') delete env[key]
+    if (comspec) env.ComSpec = comspec
+    return env
   }
-  const result = run(f.verify("console.log('START'+'x'.repeat(100000)+'END')"))
-  assert.match(result.output,/^START[\s\S]*truncated \d+ chars[\s\S]*END\s*$/)
-  assert.ok(result.output.length < 4200)
-  assert.equal(result.timedOut,false)
-  const timeout = run(f.verify("console.log('started');setTimeout(()=>fs.writeFileSync('../orphan','x'),900)"),400)
-  assert.equal(timeout.timedOut,true)
-  assert.match(timeout.output,/started/)
-  await new Promise(resolve=>setTimeout(resolve,1000))
-  assert.equal(existsSync(join(f.root,'orphan')),false)
+  const systemCmd = join(process.env.SystemRoot!,'System32','cmd.exe')
+  for (const shell of ['cmd','cmd.exe','CmD','CMD.ExE',undefined,systemCmd,systemCmd.slice(0,-4)]) {
+    test('verify runner uses the Windows system shell for ' + (shell ?? 'default'),t => {
+      const f = setup(t)
+      const env = shellEnv(shell)
+      // A local file must never win shell resolution.
+      f.write('cmd.exe','invalid local executable')
+      const input = f.verify("process.stdout.write('输出 Ω',()=>process.stderr.write('诊断 π'));process.exitCode=7")
+      const run = spawnSync(process.execPath,[runner],{cwd:f.cwd,input,encoding:'utf8',timeout:25000,env})
+      assert.equal(run.status,0,run.stderr)
+      assert.deepEqual(JSON.parse(run.stdout),{exitCode:7,timedOut:false,signal:null,output:'输出 Ω诊断 π'})
+    })
+  }
+
+  test('verify runner persists exit 7 through the Git gate with forward-slash ComSpec',t => {
+    const f = setup(t)
+    execFileSync('git',['init','--quiet',f.cwd])
+    process.env = shellEnv(systemCmd.replaceAll('\\','/'))
+    f.dev('--verify-cmd','exit 7')
+    f.write()
+    const entries = fs.readdirSync(f.cwd)
+    const step = f.step()
+    // Empty directories are invisible to Git and its baseline digest.
+    assert.deepEqual(fs.readdirSync(f.cwd),entries)
+    assert.equal(step.gateReason,'verify_failed')
+    const saved = f.state().tasks.dev.verifyResult
+    assert.equal(saved?.ok,false)
+    assert.equal(saved?.exitCode,7)
+    assert.ok(!step.reviewTask)
+  })
+
+  test('verify runner executes quoted arguments with a mixed-case extensionless cmd path through the Git gate',t => {
+    const f = setup(t)
+    execFileSync('git',['init','--quiet',f.cwd])
+    const bin = join(f.root,'命令 Ω')
+    mkdirSync(bin)
+    fs.copyFileSync(systemCmd,join(bin,'cmd.exe'))
+    process.env = shellEnv(bin + '/CmD')
+    const command = f.verify("fs.writeFileSync('../ran',JSON.stringify(process.argv.slice(2)));console.log('验证 π')")
+    f.dev('--verify-cmd',command + ' "two words & Ω" "测试"')
+    f.write()
+    const entries = fs.readdirSync(f.cwd)
+    const step = f.step()
+    const saved = f.state().tasks.dev.verifyResult
+    assert.equal(saved?.ok,true,saved?.summary)
+    assert.equal(saved?.exitCode,0)
+    assert.equal(saved?.summary,'验证 π')
+    assert.deepEqual(JSON.parse(readFileSync(join(f.root,'ran'),'utf8')),['two words & Ω','测试'])
+    assert.deepEqual(fs.readdirSync(f.cwd),entries)
+    assert.ok(step.reviewTask)
+  })
+
+  test('verify runner rejects malformed and unsupported ComSpec paths before launch',t => {
+    const f = setup(t)
+    const input = f.verify("fs.writeFileSync('../ran','unexpected launch')")
+    for (const shell of ['.\\cmd.exe','C:cmd.exe',systemCmd + '.',systemCmd + ' /d','"' + systemCmd + '"',
+      systemCmd.replace(/\.exe$/,'.bat')]) {
+      const run = spawnSync(process.execPath,[runner],{cwd:f.cwd,input,encoding:'utf8',timeout:25000,env:shellEnv(shell)})
+      assert.equal(run.status,1,shell + ': ' + run.stderr)
+      const result = runnerResult(run)
+      assert.equal(result.ok,false)
+      assert.match(result.summary,/ComSpec/)
+      assert.equal(existsSync(join(f.root,'ran')),false)
+    }
+    assert.deepEqual(fs.readdirSync(f.cwd),['verify.cjs'])
+  })
+
+  test('verify runner preserves an absolute alternative shell and reports a missing executable',t => {
+    const f = setup(t)
+    // Node accepts -c for a syntax check. Running this file instead would fail.
+    f.write('verify Ω.cjs','process.exit(99)')
+    const options = {cwd:f.cwd,input:'verify Ω.cjs',encoding:'utf8',timeout:25000} as const
+    const checked = spawnSync(process.execPath,[runner],{...options,env:shellEnv(process.execPath.replaceAll('\\','/'))})
+    assert.equal(checked.status,0,checked.stderr)
+    assert.equal(runnerResult(checked).ok,true,checked.stdout)
+    const missing = spawnSync(process.execPath,[runner],{...options,env:shellEnv(join(f.cwd,'cmd.exe'))})
+    assert.equal(missing.status,1,missing.stderr)
+    assert.match(runnerResult(missing).summary,/cleanup unconfirmed.*launch in job failed, Win32 error 2/)
+  })
+
+  test('verify runner fails closed if the contained command cannot resume',t => {
+    const f = setup(t)
+    const input = f.verify("fs.writeFileSync('../ran','unexpected launch')")
+    const run = spawnSync(process.execPath,['--import',preload,runner,'suspended'],{
+      cwd:f.cwd,input,encoding:'utf8',timeout:25000,env:shellEnv()
+    })
+    assert.equal(run.status,1,run.stderr)
+    const result = runnerResult(run)
+    assert.equal(result.ok,false)
+    assert.match(result.summary,/cleanup unconfirmed.*resume command failed/)
+    assert.equal(existsSync(join(f.root,'ran')),false)
+  })
+
+  for (const mode of ['bootstrap','localized']) {
+    test('verify runner preserves UTF-8 Windows diagnostics during ' + mode,t => {
+      const f = setup(t)
+      const run = spawnSync(process.execPath,['--import',preload,runner,mode],{
+        cwd:f.cwd,input:'echo unused',encoding:'utf8',timeout:25000,
+        env:shellEnv(join(f.cwd,'cmd.exe'))
+      })
+      assert.equal(run.status,1,run.stderr)
+      const result = runnerResult(run)
+      assert.equal(result.ok,false)
+      assert.match(result.summary,/cleanup unconfirmed/)
+      assert.match(result.summary,mode === 'bootstrap' ? /编译失败 Ω/ : /启动失败 π failed, Win32 error 2/)
+    })
+  }
+}
+
+test('verify runner bounds both streams and rejects malformed/crashed output',t => {
+  const f = setup(t)
+  for (const stream of ['stdout','stderr']) {
+    const input = f.verify("process." + stream + ".write('START'+'x'.repeat(100000)+'END');process.exitCode=7")
+    const r = spawnSync(process.execPath,[runner],{cwd:f.cwd,input,encoding:'utf8',timeout:25000,
+      env:{...process.env,ORCA_WF_VERIFY_TIMEOUT_MS:'5000'}})
+    assert.equal(r.status,0,r.stderr)
+    const result = JSON.parse(r.stdout)
+    assert.match(result.output,/^START[\s\S]*truncated \d+ chars[\s\S]*END\s*$/)
+    assert.ok(result.output.length < 4200)
+    assert.equal(result.timedOut,false)
+    assert.equal(result.exitCode,7)
+  }
   for (const status of [0,null,1]) {
     const malformed = runnerResult({stdout:'invalid',status,signal:null,stderr:'crash'})
     assert.equal(malformed.ok,false)
     assert.match(malformed.summary,/runner failed.*status.*crash[\s\S]*invalid/)
+  }
+  const error = Object.assign(Error('spawnSync ETIMEDOUT'),{code:'ETIMEDOUT'})
+  const expired = runnerResult({stdout:'',status:null,signal:'SIGTERM',stderr:'',error})
+  assert.equal(expired.ok,false)
+  assert.match(expired.summary,/Outer deadline exceeded.*cleanup unconfirmed/)
+})
+
+test('verify runner waits for a live tree before exercising the deadline and observes both exits',t => {
+  const f = setup(t)
+  const env = {...process.env,ORCA_WF_VERIFY_TIMEOUT_MS:'30'}
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') Reflect.deleteProperty(env,key)
+  for (const mode of process.platform === 'win32' ? ['tree','detached'] : ['tree']) {
+    const input = f.verify(`
+      const { spawn } = require('node:child_process')
+      const detached = ${mode === 'detached'}
+      const connect = () => {
+        const socket = require('node:net').connect(+fs.readFileSync('../port'),'127.0.0.1')
+        socket.on('close',()=>process.exit())
+        setTimeout(()=>process.exit(99),30000).unref()
+      }
+      if (process.argv[2] === 'leaf') {
+        if (detached) process.stdin.once('end',connect).resume()
+        else connect()
+      } else {
+        console.log('started')
+        if (!detached) connect()
+        for (let i=0;i<(detached?2:1);i++) {
+          spawn(process.execPath,[__filename,'leaf'],{
+            detached,windowsHide:true,stdio:detached?['pipe','ignore','ignore']:'ignore'
+          }).unref()
+        }
+        if (detached) process.exit(0)
+      }
+    `)
+    const run = spawnSync(process.execPath,['--import',preload,runner,mode],{
+      cwd:f.cwd,input,encoding:'utf8',timeout:30000,env:{...env,PATH:''}
+    })
+    assert.equal(run.status,0,run.stderr)
+    assert.deepEqual(run.stderr.trim().split(/\r?\n/),['both ready','deadline','both disconnected'])
+    const result = JSON.parse(run.stdout)
+    assert.equal(result.timedOut,true)
+    assert.equal(result.exitCode,null)
+    assert.match(result.output,/started/)
+  }
+})
+
+test('verify runner separates the Windows command deadline from delayed status, output and host close',t => {
+  const f = setup(t)
+  for (const [mode,record,exitCode] of [
+    ['boundary','0 52',0], ['boundary','7 59',7],
+    ['boundary','0 60',null], ['boundary','0 61',null],
+    ['inflight','0 53',0], ['inflight','0 61',null]
+  ] as const) {
+    const run = spawnSync(process.execPath,['--import',preload,runner,mode,record],{
+      cwd:f.cwd,input:'echo unused',encoding:'utf8',timeout:5000,env:{...process.env,ORCA_WF_VERIFY_TIMEOUT_MS:'60'}
+    })
+    assert.equal(run.status,0,run.stderr)
+    assert.equal(run.stderr.includes('cancelled'),mode === 'inflight')
+    assert.deepEqual(JSON.parse(run.stdout),{exitCode,timedOut:exitCode === null,signal:null,output:'final output'})
+    assert.equal(runnerResult(run).ok,exitCode === 0)
+  }
+})
+
+test('verify runner refuses unavailable, crashed or unconfirmed Windows job cleanup',t => {
+  const f = setup(t)
+  for (const [mode,reason] of Object.entries({
+    throw:/host unavailable/, missing:/ENOENT/, denied:/set job list failed/, setup:/job setup timed out/,
+    crash:/host exit 1/, signal:/signal SIGTERM/, invalid:/host exit 0/, unexpected:/host exit 0/,
+    trailing:/host exit 0/, noClock:/host exit 0/, overflow:/host exit 0/, drain:/job host close timed out/,
+    terminate:/terminate job failed/, query:/query job failed/, pipe:/broken pipe/, stuck:/job cleanup timed out/
+  })) {
+    const run = spawnSync(process.execPath,['--import',preload,runner,mode],{
+      cwd:f.cwd,input:'echo unused',encoding:'utf8',timeout:5000,env:{...process.env,ORCA_WF_VERIFY_TIMEOUT_MS:'10'}
+    })
+    assert.equal(run.status,1,mode + ': ' + run.stderr)
+    const result = runnerResult(run)
+    assert.equal(result.ok,false)
+    assert.equal(result.exitCode,null)
+    assert.match(result.summary,reason)
+    if (['stuck','setup','pipe','drain'].includes(mode)) assert.match(run.stderr,/closed host handle/)
   }
 })
 

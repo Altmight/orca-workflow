@@ -4,11 +4,14 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { actionArgs } from '../../plugin/src/actions.ts'
-import { promptPolicy, helperReviewHeader } from '../../plugin/src/policy.ts'
+import { readActivity, type Dispatch } from '../../plugin/src/activity.ts'
+import { buildWorkbenchData } from '../../plugin/src/workbench.ts'
+import { fromSettings, promptPolicy, helperReviewHeader } from '../../plugin/src/policy.ts'
 import { applyRoleChange, normalizeProfile, presetProfile } from '../../plugin/src/collaboration.ts'
 import { dispatch } from '../src/dispatch.ts'
 import { parse } from '../src/arguments.ts'
 import { execute } from '../src/commands.ts'
+import { syncOrca } from '../src/sync-orca.ts'
 import { extractReviewVerdict, parseReviewVerdict, readReviewPages } from '../src/finish.ts'
 import { assertWritableScope, baseline, gitRoot, changedPathsSinceDev } from '../src/workspace.ts'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from '../src/preflight.ts'
@@ -396,6 +399,206 @@ test('guarded bot sync binds normalized leader model and effort before writing',
   configure('model-A','high')
   apply()
   assert.deepEqual(writes[0].slice(-4),['--model','model-A','--effort','high'])
+})
+
+test('guarded leader saves replace both options, prevalidate and verify one Bot even on same-agent resets', t => {
+  const {adapter} = setup(t)
+  const calls: string[][] = []
+  let current = 'codex', after = 'codex', written = false
+  let mutation: (() => void) | undefined
+  let result: Record<string,unknown> = {ok:true,bot:{name:'lead',agent:'codex'}}
+  let readback = {}
+  const host = (args:string[]) => {
+    calls.push(args)
+    if (args[1] === 'installed') return {agents:['codex','antigravity']}
+    if (args[1] === 'models') {
+      assert.ok(args.includes('--worktree'))
+      mutation?.()
+      return {agent:'codex',models:[{id:'default-model',isDefault:true,efforts:['high']},{id:'fast',efforts:['low']}]}
+    }
+    if (args[1] === 'list') return {bots:[{name:'lead',agent:written ? after : current,...(written && readback)},
+      {name:'scholar',agent:'antigravity'}]}
+    assert.deepEqual(args.slice(0,6),['bot','set','--bot','lead','--agent','codex'])
+    assert.equal(written,false)
+    written = true
+    return result
+  }
+  const configure = (selection:{model?:string;effort?:string}) => updateConfig(config => {
+    const profile = applyRoleChange(presetProfile('team'),'leader','codex')
+    config.collaboration = {version:1,global:presetProfile('team'),workspaces:{lead:{...profile,roleModels:{leader:selection}}}}
+  })
+  const save = (selection:{model?:string;effort?:string},expected = 'codex') => {
+    calls.length = 0
+    written = false
+    configure(selection)
+    return execute(actionArgs({action:'sync-orca',bot:'lead',apply:true,leaderOptions:true,
+      expectedChanges:[{bot:'lead',current:expected,desired:'codex',...selection}]}),adapter,{},host) as any
+  }
+  for (const [selection,model,effort] of [
+    [{model:'fast',effort:'low'},'fast','low'],[{model:'fast'},'fast','default'],
+    [{effort:'high'},'default-model','high'],[{},'default','default']
+  ] as const) {
+    const report = save(selection)
+    assert.equal(report.bots[0].optionsReadback,'unavailable')
+    assert.equal(report.bots[0].appliedModel,model)
+    assert.equal(report.bots[0].applied,true)
+    assert.deepEqual(calls.map(args => args[1]),['installed','models','list','set','list'])
+    assert.deepEqual(calls[3].slice(6),['--model',model,'--effort',effort])
+  }
+  for (const bad of [{model:'stale'},{model:'fast',effort:'high'},{effort:'unsupported'}]) {
+    assert.throws(() => save(bad), /Invalid leader/)
+    assert.equal(written,false)
+  }
+  mutation = () => configure({model:'fast'})
+  assert.throws(() => save({}),/Stale/)
+  assert.equal(written,false)
+  mutation = undefined
+  current = 'antigravity'
+  assert.throws(() => save({}),/Stale/)
+  assert.equal(written,false)
+  readback = {model:'fast',effort:null}
+  assert.equal(save({model:'fast'},current).bots[0].optionsReadback,'verified')
+  assert.throws(() => save({},current),/did not confirm/)
+  readback = {}
+  after = 'antigravity'
+  assert.throws(() => save({},current),/did not confirm/)
+  after = current = 'codex'
+  for (const bad of [{},{ok:false,error:'permission denied'},{bot:{name:'scholar',agent:'codex'}},
+    {ok:true,bot:{name:'lead',agent:'codex',defaultModel:'fast'}},
+    {ok:true,bot:{name:'lead',agent:'codex',effort:'high'}}]) {
+    result = bad
+    assert.throws(() => save({}),/did not confirm|permission denied/)
+    assert.equal(calls.filter(a => a[1] === 'set').length,1)
+  }
+  for (const args of [[],['--apply'],['--apply','--bot','lead'],['--expected-current','codex','--expected-desired','codex']]) {
+    assert.throws(() => parse(['sync-orca','--leader-options',...args]),/expected-current/)
+  }
+  assert.throws(() => parse(['sync-orca','--bot','lead','--apply','--bot','scholar']),/Duplicate --bot/)
+})
+
+test('guarded CLI and sidebar agree on unindexed homes before and after the final host read', () => {
+  const a = workspaceKey(resolve('A','.orca','bots','lead')), b = workspaceKey(resolve('B','.orca','bots','lead'))
+  const profile = presetProfile('team')
+  const clean = {...fromSettings(),workspacePaths:{opaque:a},collaboration:{version:1 as const,global:profile,workspaces:{[a]:profile}}}
+  const focus = {workspaceId:'opaque',key:a,displayName:'Lead'}
+  const rows = [{id:'opaque',path:a,name:'Lead'}]
+  const state = {tasks:{dev:{workspace:a,role:'dev',status:'active',collaborationBot:'lead',pendingGateId:'g'}}}
+  const options = {bot:'lead' as const,apply:true,expectedHome:a,expectedCurrent:'codex',expectedDesired:'antigravity'}
+  assert.equal(buildWorkbenchData(state,clean,focus,rows).runtimeCounts.activeTasks,1)
+  for (const config of [
+    {...clean,workspaceModes:{[b]:'off' as const}},
+    {...clean,workspaceModes:{['repo::'+b]:'duo' as const}},
+    ...[{[a]:profile,[b]:profile},{[b]:profile,[a]:profile},{[b]:profile}].map(workspaces =>
+      ({...clean,workspacePaths:{},collaboration:{...clean.collaboration,workspaces}}))
+  ]) {
+    const view = buildWorkbenchData(state,config,focus,rows)
+    assert.deepEqual(view.runtimeCounts,{activeTasks:0,pendingReviews:0,pendingGates:0,frozenLocks:0})
+    assert.deepEqual(view.workspaceMatrix,[])
+    assert.deepEqual(view.roleActivity,{})
+    for (const late of [false,true]) {
+      const calls:string[] = []
+      assert.throws(() => syncOrca(late ? clean : config,options,args => {
+        calls.push(args[1])
+        if (args[1] === 'installed') return {agents:['antigravity']}
+        return {bots:[{name:'lead',agent:'codex'}]}
+      },() => config),/Stale sync-orca preview/)
+      assert.deepEqual(calls,late ? ['installed','list'] : [])
+    }
+  }
+})
+
+for (const surface of ['source','bundle']) test(surface + ' checks both Bot roots before preview, manual apply or policy migration',async t => {
+  const {adapter,root} = setup(t)
+  const bundle = '../../plugin/bundled/cli/src/commands.mjs'
+  const run: typeof execute = surface === 'source' ? execute : (await import(bundle)).execute
+  const a = workspaceKey(join(root,'A','.orca','bots','lead')), b = workspaceKey(join(root,'B','.orca','bots','lead'))
+  const notes = join(b,'notes'), dsh = applyRoleChange(presetProfile('team'),'leader','dsh')
+  const selected = ['--bot','lead'], guarded = [...selected,'--apply','--expected-current','antigravity',
+    '--expected-desired','codex','--expected-home',a,'--expected-workspace-id','opaque']
+  const calls:string[][] = []
+  let raced: (() => void) | undefined
+  const host = (args:string[]) => {
+    calls.push(args)
+    if (args[1] === 'installed') return {agents:['codex','dsh','antigravity']}
+    if (args[1] === 'list') {
+      raced?.()
+      return {bots:[{name:'lead',agent:'antigravity'},{name:'scholar',agent:'antigravity'}]}
+    }
+    assert.equal(args[1],'set')
+    return {bot:{name:args[3],agent:args[5]}}
+  }
+  const invoke = (...args:string[]) => run(args,adapter,{},host) as any
+  const clean = {workspacePaths:{opaque:join(a,'notes')},workspaceModes:{[join(a,'docs')]:'team'},
+    collaboration:{version:1,global:presetProfile('team'),workspaces:{[a]:custom}}}
+  const write = (data:unknown) => updateConfig(config => Object.assign(config,data))
+  const conflicting = [
+    ...[b,notes].flatMap(path => [{[a]:custom,[path]:dsh},{[path]:dsh,[a]:custom}]).map(workspaces =>
+      ({workspacePaths:{},workspaceModes:{},collaboration:{...clean.collaboration,workspaces}})),
+    {...clean,workspaceModes:{[notes]:'duo'}},
+    {...clean,workspaceModes:{'B/.orca/bots/lead/notes':'duo'}},
+    {...clean,workspaceModes:{['folder::'+notes]:'off'}},
+    {...clean,workspaceModes:{[a]:'team'},workspacePaths:{},collaboration:{...clean.collaboration,workspaces:{[notes]:dsh}}},
+    {...clean,workspacePaths:{opaque:a,['repo::'+notes]:a}},
+    {...clean,workspacePaths:{opaque:a,elsewhere:notes}}
+  ]
+  for (const data of conflicting) {
+    write(data)
+    const before = readFileSync(runtimePaths().config,'utf8')
+    for (const flags of [[],['--apply'],selected,[...selected,'--apply'],guarded,[...guarded,'--leader-options']]) {
+      assert.throws(() => invoke('sync-orca',...flags),/Stale sync-orca preview/)
+    }
+    for (const scope of [selected,['--workspace',notes],['--workspace',a]]) {
+      assert.throws(() => invoke('mode','show',...scope),/Ambiguous Bot home/)
+      assert.throws(() => invoke('mode','set','duo',...scope),/Ambiguous Bot home/)
+      assert.throws(() => invoke('mode','set',...scope,'--internal-subagents','allow'),/Ambiguous Bot home/)
+    }
+    assert.deepEqual(calls,[])
+    assert.equal(readFileSync(runtimePaths().config,'utf8'),before)
+  }
+  // An unrelated target is usable. Batch sync must reject a conflicting
+  // second Bot before touching the first one.
+  assert.equal(invoke('sync-orca','--bot','scholar').bots[0].bot,'scholar')
+  write({...clean,workspaceModes:{[a.replace(/lead$/,'scholar')]:'duo',[join(b.replace(/lead$/,'scholar'),'notes')]:'off'}})
+  assert.throws(() => invoke('sync-orca','--apply'),/Stale sync-orca preview for scholar/)
+  assert.equal(calls.some(args => args[1] === 'set'),false)
+  for (const flags of [selected,[...selected,'--apply'],guarded,[],['--apply']]) {
+    write(clean)
+    calls.length = 0
+    raced = () => updateConfig(config => {config.workspaceModes[notes] = 'off'})
+    assert.throws(() => invoke('sync-orca',...flags),/Stale sync-orca preview/)
+    assert.ok(calls.some(args => args[1] === 'list'))
+    assert.equal(calls.some(args => args[1] === 'set'),false)
+  }
+  raced = undefined
+  write(clean)
+  calls.length = 0
+  assert.throws(() => invoke('sync-orca',...guarded.slice(0,-4),'--expected-home',notes),/Stale sync-orca preview/)
+  assert.throws(() => invoke('mode','set','duo','--workspace',notes),/Ambiguous Bot home/)
+  assert.deepEqual(calls,[])
+  for (const ordinary of [a+'-other',a+'er',workspaceKey(join(root,'unrelated','lead','notes'))]) {
+    invoke('mode','set','off','--workspace',ordinary)
+    assert.equal(loadConfig().workspaceModes[ordinary],'off')
+  }
+  assert.equal(invoke('sync-orca',...selected).bots[0].desired,'codex')
+  assert.equal(invoke('sync-orca',...guarded).bots[0].applied,true)
+  assert.deepEqual(calls.filter(args => args[1] === 'set'),[['bot','set','--bot','lead','--agent','codex']])
+  write({...clean,workspacePaths:{lead:join(a,'notes')},collaboration:{...clean.collaboration,
+    workspaces:{[join(a,'notes')]:dsh,[a]:custom}}})
+  assert.equal(invoke('sync-orca',...selected).bots[0].desired,'codex')
+  // A single physical descendant is sufficient without an index. No
+  // explicit leader replacement means the manual flags stay agent-only.
+  write({workspacePaths:{},workspaceModes:{},collaboration:{...clean.collaboration,workspaces:{[notes]:dsh}}})
+  assert.equal(invoke('sync-orca',...selected,'--apply').bots[0].desired,'dsh')
+  assert.deepEqual(calls.at(-1),['bot','set','--bot','lead','--agent','dsh'])
+  const sent:string[] = []
+  assert.throws(() => run(['sync-orca','--apply'],adapter,{},args => {
+    if (args[1] === 'set') {
+      sent.push(args[3])
+      updateConfig(config => {config.workspaceModes[a] = 'duo'})
+    }
+    return host(args)
+  }),/已提交.*无法确认/)
+  assert.deepEqual(sent,['lead'])
 })
 
 test('sync-orca previews and applies a DSH leader for the selected bot', t => {
@@ -1522,6 +1725,86 @@ for (const reason of ['--high-risk','--from-bot','--isolate']) {
     assert.equal(flag(calls[0],'--worktree'),'new-child')
   })
 }
+
+for (const surface of ['source','bundle']) for (const form of ['workspace','bot','implicit'])
+test(surface + ' isolated ' + form + ' dispatch verifies the checkout independently of the launch scope', async t => {
+  const {init,cwd,child,adapter,state,root} = setup(t)
+  const bundle = '../../plugin/bundled/cli/src/commands.mjs'
+  const command:typeof execute = surface === 'source' ? execute : (await import(bundle)).execute
+  const run = (...args:string[]) => command(args,adapter,{},() => {throw new Error('Unexpected host call')})
+  const sibling = workspaceKey(join(root,'child-sibling'))
+  init(cwd)
+  execFileSync('git',['-C',cwd,'worktree','add','--quiet','--orphan','-b','isolated',child])
+  execFileSync('git',['-C',cwd,'worktree','add','--quiet','--orphan','-b','sibling',sibling])
+  run('mode','set','team','--workspace',cwd)
+  run('mode','set','team','--workspace',child)
+  const flags = form === 'workspace' ? ['--workspace',cwd] : form === 'bot' ? ['--bot','lead'] : []
+  const task = run('dispatch','dev','--task','isolated','--cwd',cwd,'--goal','Build it','--writable','src',
+    '--isolate','--repo','repo',...flags) as Task
+  assert.equal(task.workspace,cwd)
+  assert.equal(task.collaborationWorkspaceId,form === 'workspace' ? cwd : undefined)
+  assert.equal(task.collaborationBot,form === 'bot' ? 'lead' : undefined)
+  assert.equal(task.cwd,child)
+  const id = 'repo::'+child
+  assert.equal(task.worktree,'id:'+id)
+  const original = state()
+  const subdir = join(child,'src')
+  mkdirSync(subdir)
+  for (const path of [cwd,child,sibling]) {
+    const status = run('status','--tree','--active','--workspace',path,'--json') as {tasks:Task[];active:number}
+    // The focused row and the worker's checkout ID can move independently.
+    const focus = {workspaceId:'focused',key:path,displayName:'repo'}
+    const inspect = (mapped:string,observations?:Awaited<ReturnType<typeof readActivity>>,current = original) => {
+      const targets:Dispatch[] = []
+      const data = buildWorkbenchData(current,loadConfig(),focus,[{id:'focused',path,name:'repo'},{id,path:mapped,name:'child'}],
+        {mode:'team',profile:presetProfile('team'),liveAgents:[],observations,collect:r => targets.push(r)})
+      return {...data,targets}
+    }
+    const {targets,runtimeCounts} = inspect(child)
+    assert.deepEqual(status.tasks.map(t => t.id),path === cwd || path === child ? ['isolated'] : [])
+    assert.deepEqual(targets.map(r => r.dispatchId),status.tasks.map(t => t.dispatchId))
+    assert.equal(runtimeCounts.activeTasks,status.active)
+    if (path === sibling) continue
+    const report = (tree:unknown,extra = {}) => readActivity(targets,async dispatchId => ({ok:true,result:{
+      worker:{dispatch:{id:dispatchId,taskId:task.orcaTaskId,worktree:tree},agentTerminalHandle:'term'},
+      projection:{provider:{model:'running-model'},terminalState:'active',activity:'working',liveness:'live',...extra}
+    }}))
+    const live = await report({id,path:child})
+    const running = inspect(child,live)
+    assert.equal(running.hierarchy.blueprint.children[1].activeCount,1)
+    assert.match(JSON.stringify(running.hierarchy.indicators),/running-model/)
+    const followup = structuredClone(original)
+    followup.tasks.isolated.dispatchId = 'next'
+    const replaced = inspect(child,live,followup)
+    assert.deepEqual(replaced.targets.map(r => r.dispatchId),['next'])
+    assert.equal(replaced.hierarchy.blueprint.children[1].active,false)
+    assert.equal(replaced.hierarchy.indicators?.dev.unknown,1)
+    assert.doesNotMatch(JSON.stringify(replaced.hierarchy),/running-model/)
+    const inSubdir = [{...targets[0],cwd:subdir}]
+    for (const [reported,expected] of [[child,'running'],[root,'mismatch']] as const) {
+      const observations = await readActivity(inSubdir,async dispatchId => ({
+        dispatchId,taskId:task.orcaTaskId,terminal:'t',liveness:'live',activity:'working',terminalState:'active',
+        worker:{dispatch:{worktreePath:reported}}
+      }))
+      assert.equal(observations.get(task.dispatchId)?.state,expected)
+    }
+    const pending = inspect(child,await report({id,path:child},{activity:'waiting'}))
+    assert.equal(pending.hierarchy.indicators?.dev.pending,1)
+    assert.equal(pending.hierarchy.blueprint.children[1].active,false)
+    assert.equal(inspect(child,await report({id,path:child},{state:'stopped'})).runtimeCounts.activeTasks,0)
+    for (const bad of [{id,path:sibling},{id:'other::'+child,path:child},{id:'repo::'+sibling},'path:'+cwd]) {
+      const mismatch = inspect(child,await report(bad))
+      assert.equal(mismatch.hierarchy.blueprint.children[1].active,false)
+      assert.equal(mismatch.runtimeCounts.activeTasks,0)
+      assert.doesNotMatch(JSON.stringify(mismatch.hierarchy),/running-model/)
+    }
+    for (const result of [inspect(sibling,live),inspect(sibling)]) {
+      assert.deepEqual(result.targets,[])
+      assert.equal(result.runtimeCounts.activeTasks,0)
+    }
+  }
+  assert.deepEqual(state(),original)
+})
 
 test('latest linked pass required, drift both before result and before acceptance', t => {
   const {mode,dev,review,verdict,run,cwd,state} = setup(t)

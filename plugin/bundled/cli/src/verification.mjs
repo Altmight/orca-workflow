@@ -20,7 +20,9 @@ export function runnerResult(run                                                
       return {ok:exitCode === 0,exitCode,summary:excerpt(reason + data.output.trim())}
     }
   } catch { /* Include runner diagnostics below. */ }
+  const expired = (run.error                                     )?.code === 'ETIMEDOUT'
   const summary = 'Verification runner failed (status ' + run.status + ', signal ' + run.signal + '): ' +
+    (expired ? 'Outer deadline exceeded, process tree cleanup unconfirmed. ' : '') +
     [run.error?.message,run.stderr,run.stdout].filter(Boolean).map(s => excerpt(s ,650)).join('\n')
   return {ok:false,exitCode:null,summary:excerpt(summary)}
 }
@@ -63,8 +65,11 @@ export function prepareVerification(dev      , requireChanges = false) {
   if (dev.verifyCmd && !cached) {
     const ms = Number(process.env.ORCA_WF_VERIFY_TIMEOUT_MS)
     const timeout = Number.isInteger(ms) && ms > 0 && ms <= 2147483647 ? ms : 120000
+    // Windows allows 10s for job setup and 5s for termination/confirmation
+    // inside the runner. Keep the existing 5s for startup and JSON delivery.
+    const grace = process.platform === 'win32' ? 20000 : 5000
     const run = spawnSync(process.execPath,[fileURLToPath(new URL('./verify-runner.mjs',import.meta.url))],{
-      cwd:dev.cwd, input:dev.verifyCmd, encoding:'utf8', windowsHide:true, timeout:timeout + 5000, maxBuffer:65536
+      cwd:dev.cwd, input:dev.verifyCmd, encoding:'utf8', windowsHide:true, timeout:timeout + grace, maxBuffer:65536
     })
     result = {...runnerResult(run),baselineSha:initial.sha256,at:new Date().toISOString()}
     transaction(state => activeDev(state,dev.id,dev))

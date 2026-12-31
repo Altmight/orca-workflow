@@ -1,41 +1,47 @@
-import { Badge, Row, Stack, Text } from 'orca'
-import { runningLabel, treeRows, type CollaborationHierarchy } from './hierarchy'
+import { Badge, Collapsible, Row, Stack, Text } from 'orca'
+import { runningLabel, type RoleNode } from './hierarchy'
+import { branchKey, type SidebarHierarchy } from './activity'
 
-// The host collapses ordinary spaces. Keep tree guides narrow and aligned.
-const guide = (prefix: string) => prefix.replaceAll(' ', '\u2009')
-const states: Record<string, string> = { frozen: '冻结', gated: '待授权', pending: '等待中', 'pending-review': '待处理' }
+// Keep all labels readable at sidebar widths. Long opaque model IDs can break
+// between chunks without changing the stored option or its selection value.
+const wrap = (text: string) => text.replace(/[^\s\u200b]{10}(?=\S)/gu, '$&\u200b')
+const count = (text: string, n: number) => text + (n > 1 ? '×' + n : '')
 
-export function HierarchyTreeView({ hierarchy, view = hierarchy.view }: {
-  hierarchy: CollaborationHierarchy
-  view?: CollaborationHierarchy['view']
-}) {
-  const rows = treeRows(view === 'live' ? hierarchy.liveRoots : [hierarchy.blueprint])
+export function HierarchyTreeView({hierarchy}: {hierarchy: SidebarHierarchy}) {
+  const rows: {node: RoleNode; key: string; prefix: string; title: string; path: string}[] = []
+  function visit(node: RoleNode, prefix = '', indent = '', parent?: RoleNode) {
+    const title = node.role === 'helper' ? '助手' : node.label
+    const path = parent && node.depth === 2 ? parent.label + ' › ' + title : title
+    rows.push({node, key:branchKey(node,parent), prefix, title, path})
+    node.children.forEach((child,i) => {
+      const last = i === node.children.length - 1
+      visit(child,indent + (last ? '└ ' : '├ '),indent + (last ? '\u2009\u2009' : '│\u2009'),node)
+    })
+  }
+  visit(hierarchy.blueprint)
   return <Stack gap="xs">
-    {rows.map((row, index) => {
-      const prefix = guide(row.prefix)
-      if ('summary' in row) return <Text key={String(index)} muted size="sm">{prefix + row.summary}</Text>
-      const { node } = row
-      const live = node.kind === 'task'
-      const title = live ? node.shortLabel : node.role === 'helper' ? '助手' : node.label
-      // Orca's success badge supplies the indicator dot.
+    {rows.map(({node,key,title,prefix}) => {
+      const indicator = hierarchy.indicators?.[key]
       const running = runningLabel(node)
-      const status = live && states[node.status]
-      const secondary = [status, node.modelLabel, node.effort, live && node.reused && '复用'].filter(Boolean).join(' · ')
-      const details = <Text truncate muted size="sm">{guide(row.indent) + secondary}</Text>
-      const tags = [
-        node.depthLock && <Badge key="depth">{node.depthLock}</Badge>,
-        !live && node.delegationTag && <Badge key="delegation">{node.delegationTag}</Badge>,
-        node.fallbackBadge && <Badge key="fallback" tone="warning">已回退</Badge>,
-        live && !!node.outOfScopeCount && <Badge key="scope" tone="warning">越界</Badge>
-      ]
-      return <Stack key={String(index)} gap="none">
-        <Row align="center" gap="xs">
-          <Text truncate size="sm" weight="semibold">{prefix + title + '·' + node.agentLabel}</Text>
-          <Badge tone="neutral">{node.permissions}</Badge>
-          {running ? <Badge tone="success">{running}</Badge> : tags}
-        </Row>
-        {running && tags.some(Boolean) ? <Row align="center" gap="xs">{details}{tags}</Row> : details}
-      </Stack>
+      return <Row key={key} align="center" gap="xs" wrap>
+        <Text size="sm" weight="semibold">{prefix + title + '·' + node.agentLabel}</Text>
+        <Badge tone="neutral">{node.permissions}</Badge>
+        {running && <Badge tone="success">{running}</Badge>}
+        {!!indicator?.pending && <Badge tone="warning">{count('待处理',indicator.pending)}</Badge>}
+        {!!indicator?.unknown && <Badge>{count('待核实',indicator.unknown)}</Badge>}
+        {node.fallbackBadge && <Badge tone="warning">已回退</Badge>}
+        {indicator?.violation && <Badge tone="warning">越界</Badge>}
+      </Row>
     })}
+    <Collapsible title="模型与分工详情" defaultOpen={false}>
+      <Stack gap="sm">
+        {rows.map(({node,key,path}) => <Stack key={key} gap="none">
+          <Text size="sm" weight="semibold">{[path,node.depthLock,node.delegationTag].filter(Boolean).join(' · ')}</Text>
+          <Text size="sm" muted>{wrap(['分配',node.agentLabel,node.modelLabel,node.effort].filter(Boolean).join(' · '))}</Text>
+          {node.fallbackBadge && <Text size="sm" tone="warning">{wrap('回退 · ' + node.fallbackBadge)}</Text>}
+          {hierarchy.indicators?.[key]?.details.map(detail => <Text key={detail} size="sm">{wrap(detail)}</Text>)}
+        </Stack>)}
+      </Stack>
+    </Collapsible>
   </Stack>
 }

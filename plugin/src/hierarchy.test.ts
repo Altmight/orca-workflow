@@ -181,7 +181,8 @@ test('a bot owns its children across projects and a path uses overlap without si
   const nested = buildWorkbenchData({ tasks }, config, { displayName: 'src', path: '/a/src' })
   for (const data of [bot, nested]) {
     assert.equal(data.hierarchy.activeTaskCount, 2)
-    assert.equal(data.hierarchy.liveRoots[0].children[0].status, 'gated')
-    assert.equal(data.hierarchy.liveRoots[0].children[0].children[0].taskId, 'helper')
+    assert.equal(data.hierarchy.view, 'blueprint')
+    assert.deepEqual(data.hierarchy.liveRoots, [])
+    assert.equal(data.runtimeCounts.pendingGates,1)
   }
 })

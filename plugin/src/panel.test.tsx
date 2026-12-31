@@ -1,8 +1,9 @@
 import { readAgentModels, simulatedModels } from './models'
 import { assert, hostError, mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
 import { fromSettings } from './policy'
-import { buildWorkbenchData } from './workbench'
+import { buildWorkbenchData, summarizeAgents } from './workbench'
 import { buildCollaborationHierarchy } from './hierarchy'
+import { readActivity, sidebarHierarchy } from './activity'
 import * as panel from './panel'
 import { presetProfile, resolveCollaboration, type CollaborationProfile } from './collaboration'
 import type { ActionRequest, PanelStateSnapshot } from './protocol'
@@ -45,7 +46,7 @@ async function fixture(requests: MockRequests, run: (ui: TestPanel) => Promise<v
 
 test('loads context and runtime, remembers the selected preset while disabled', () => fixture({}, async ui => {
   assert.ok(ui.find({ type: 'Badge', text: 'demo' }))
-  assert.ok(ui.find({ type: 'Text', text: '进行中 3 · 待审 1' }))
+  assert.ok(ui.find({ type: 'Text', text: '未结任务 3 · 待审 1' }))
   assert.ok(ui.find({ type: 'Text', text: '领袖·AGY' }))
   assert.ok(ui.find({ type: 'Text', text: '协作层级蓝图' }))
   assert.equal(ui.find({ type: 'Collapsible', label: '协作层级蓝图' }), null)
@@ -197,31 +198,51 @@ test('no focus permits global edits and workspace events reload state', async ()
   })
 })
 
+test('conflicting workspace evidence hides local controls and activity while keeping global edits available',async () => {
+  const value = snapshot()
+  value.focusedWorkspace = {displayName:'opaque',key:null,bot:null,scopeConflict:true}
+  value.warnings = ['工作区身份冲突，请核对后刷新。']
+  value.workflowAvailable = false
+  value.agentsAvailable = false
+  await fixture({'triad.state.get':value},async ui => {
+    assert.ok(ui.find({type:'EmptyState'}))
+    assert.ok(ui.find({type:'Text',text:'工作区身份冲突，请核对后刷新。'}))
+    assert.ok(ui.find({type:'Badge',text:'仅显示全局默认'}))
+    assert.equal(ui.find({type:'Collapsible',label:'Orca Bot 同步'}),null)
+    assert.equal(ui.find(save),null)
+    assert.equal(ui.find(reset),null)
+    await ui.select(scope,'global')
+    assert.ok(ui.find({type:'Button',text:'保存全局默认'}))
+  })
+})
+
 test('agent status events refresh the lineup without discarding the draft', async () => {
   const value = snapshot()
   await fixture({ 'triad.state.get': () => value }, async ui => {
     await ui.select(preset, 'duo')
     value.agents = [{ name: 'Dev', id: 'dev', agent: 'codex', status: 'waiting', workspace: 'demo' }]
     value.runtime.activeTasks = 0
+    value.runtime.pendingReviews = 0
     await ui.emit('agent.status.changed', { workspaceId: 'demo', state: 'waiting', paneKey: 'dev', receivedAt: 1 })
-    await ui.toggle({ type: 'Collapsible', label: '底层代理进程 · 运行中 2' })
+    await ui.toggle({ type: 'Collapsible', label: '代理进程 · 工作中 2 / 2' })
     assert.ok(ui.find({ type: 'Text', text: 'Dev · codex · waiting' }))
-    assert.ok(ui.find({ type: 'Text', text: '当前无进行中任务' }))
+    assert.ok(ui.find({ type: 'Text', text: '当前无未结任务' }))
     assert.equal(ui.valueOf(preset), 'duo')
   })
 })
 
-test('the running badge follows AGY activity, counts sessions and leaves permissions neutral', async () => {
+test('the running badge needs a linked task, counts parallel work and leaves permissions neutral', async () => {
   const value = snapshot({ ...team, preset: 'custom', roles: { ...team.roles, research: 'antigravity', helper: 'antigravity' } })
   const agent = { id: 'leader', name: '', agent: 'antigravity', status: 'working', workspace: 'demo' }
   const activity = (...liveAgents: typeof agent[]) =>
-    ({ ...value, hierarchy: buildCollaborationHierarchy({ ...value.effective, liveAgents }) })
+    ({ ...value, ...sidebarHierarchy({ ...value.effective, liveAgents, tasks:new Map(liveAgents.map(a =>
+      [a.id,{role:'leader',status:'active',dispatchId:a.id}])) }) })
   await fixture({ 'triad.state.get': activity(agent) }, async ui => {
     const badge = { type: 'Badge', text: /^运行中/ }
     assert.equal(ui.find({ type: 'Badge', text: /●/ }), null)
     assert.equal(ui.findAll(badge).length, 1)
     assert.equal(ui.find({ type: 'Badge', text: '运行中' })?.props.tone, 'success')
-    assert.equal(ui.find({ type: 'Text', text: '领袖·AGY' })?.props.truncate, true)
+    assert.equal(ui.find({ type: 'Text', text: '领袖·AGY' })?.props.truncate, undefined)
     for (const text of ['统筹', 'RO', 'RW', 'RO/子RW']) {
       assert.equal(ui.find({ type: 'Badge', text })?.props.tone, 'neutral')
     }
@@ -230,11 +251,138 @@ test('the running badge follows AGY activity, counts sessions and leaves permiss
     await ui.post('triad.state.changed', activity({ ...agent, status: 'idle' }))
     assert.equal(ui.find(badge), null)
     const solo = snapshot({ ...team, enabled: false })
-    solo.hierarchy = buildCollaborationHierarchy({ ...solo.effective, liveAgents: [{ ...agent, agent: 'codex' }] })
+    solo.hierarchy = sidebarHierarchy({ ...solo.effective, tasks:new Map(), liveAgents: [{ ...agent, agent: 'codex' }] }).hierarchy
     await ui.post('triad.state.changed', solo)
     assert.ok(ui.find({ type: 'Text', text: /Solo/ }))
-    assert.equal(ui.find({ type: 'Badge', text: '运行中' })?.props.tone, 'success')
+    assert.equal(ui.find(badge),null)
+    assert.ok(ui.find({ type: 'Text', text: /工作进程未关联角色/ }))
   })
+})
+
+test('scoped process evidence reaches the panel before folding, independent of peer and task order',async () => {
+  const value = snapshot(team)
+  const ids = ['done','live']
+  const tasks = ids.map(id => [id,{role:'dev',status:'active',workspace:'demo',dispatchId:'ctx_'+id,orcaTaskId:'task_'+id}])
+  const rows = ids.map(id => ({terminalId:'term_'+id,workspaceId:'demo',agent:'codex',state:id === 'done' ? 'done' : 'working'}))
+  const build = async (reverse:boolean, pending = false) => {
+    const state = {tasks:Object.fromEntries(reverse ? [...tasks].reverse() : tasks)}
+    const {agents,liveAgents,activeAgents,totalAgents} = summarizeAgents([
+      {terminalId:'term_live',workspaceId:'elsewhere',state:'done'},
+      ...(reverse ? [...rows].reverse() : rows),{terminalId:'unrelated',state:'working',agent:'codex'}
+    ],value.focusedWorkspace)
+    const targets: {dispatchId:string;taskId:string}[] = []
+    const options = {...value.effective,liveAgents,runningAgentCount:activeAgents}
+    buildWorkbenchData(state,fromSettings(),value.focusedWorkspace,[],{...options,collect:r => targets.push(r)})
+    const observations = await readActivity(targets,async dispatchId => {
+      const id = dispatchId.slice(4)
+      return {dispatchId,taskId:'task_'+id,terminal:'term_'+id,terminalState:'active',liveness:'live',
+        activity:'working',userRequestedStop:pending,worker:{startOptions:{runtime:{model:'model-'+id}}}}
+    })
+    const {runtimeCounts,...data} = buildWorkbenchData(state,fromSettings(),value.focusedWorkspace,[],{...options,observations})
+    return {...value,...data,agents,totalAgents,runtime:{...runtimeCounts,activeAgents}}
+  }
+  await fixture({'triad.state.get':await build(false)},async ui => {
+    for (const reverse of [false,true]) {
+      const current = await build(reverse)
+      await ui.post('triad.state.changed',current)
+      assert.equal(current.hierarchy.blueprint.children[1].activeCount,1)
+      assert.equal(current.runtime.activeTasks,1)
+      assert.deepEqual(current.roleActivity,{dev:1})
+      assert.equal(current.hierarchy.unlinkedCount,1)
+      assert.ok(ui.find({type:'Collapsible',label:'代理进程 · 工作中 2 / 2'}))
+      assert.ok(ui.find({type:'Text',text:/1 项派发已结束/}))
+      assert.ok(ui.find({type:'Badge',text:'运行中'}))
+      assert.equal(ui.find({type:'Badge',text:/运行中×/}),null)
+    }
+    await ui.toggle({type:'Collapsible',label:'模型与分工详情'})
+    assert.ok(ui.find({type:'Text',text:/运行 · model-live/}))
+    assert.equal(ui.find({type:'Text',text:/model-done/}),null)
+    await ui.post('triad.state.changed',await build(true,true))
+    assert.ok(ui.find({type:'Badge',text:'待处理'}))
+    assert.ok(ui.find({type:'Text',text:/1 项派发已结束/}))
+    assert.equal(ui.find({type:'Badge',text:/运行中/}),null)
+  })
+})
+
+test('isolated checkout counts only confirmed child dispatches in the mounted status card',async () => {
+  const origin = '/repo/main', child = '/trees/fix', sibling = child+'-other'
+  const config = fromSettings()
+  config.workspacePaths = {launch:origin,checkout:child}
+  const value = snapshot(team,team,child)
+  value.focusedWorkspace = {workspaceId:'checkout',key:child,path:child,displayName:'fix'}
+  const base = {workspace:origin,cwd:child,role:'dev',status:'active',collaborationWorkspaceId:'launch',
+    worktree:'id:repo::'+child,dispatchId:'dev',orcaTaskId:'task'}
+  const state = {tasks:{
+    dev:base,helper:{...base,parent:'dev',role:'sub-helper',dispatchId:'helper',worktree:'path:'+child},
+    wrong:{...base,dispatchId:'wrong',worktree:'id:repo::'+sibling},
+    unrelated:{...base,dispatchId:'unrelated',collaborationWorkspaceId:sibling},
+    sibling:{...base,dispatchId:'sibling',cwd:sibling,worktree:'path:'+sibling},
+    missing:{...base,dispatchId:'missing',worktree:''},
+    ambiguous:{...base,dispatchId:'ambiguous',needsWorktreeConfirmation:true}
+  }}
+  const {agents,liveAgents,activeAgents,totalAgents} = summarizeAgents(['dev','helper'].map(terminalId =>
+    ({terminalId,state:'working',workspaceId:'checkout'})),value.focusedWorkspace)
+  const render = async (expected:string[]) => {
+    const options = {...value.effective,liveAgents,runningAgentCount:activeAgents}
+    const targets:{dispatchId:string;taskId:string}[] = []
+    buildWorkbenchData(state,config,value.focusedWorkspace,[],{...options,collect:r => targets.push(r)})
+    assert.deepEqual(targets.map(r => r.dispatchId),expected)
+    const observations = await readActivity(targets,async dispatchId => ({dispatchId,taskId:'task',terminal:dispatchId,
+      liveness:'live',activity:'working',terminalState:'active'}))
+    const {runtimeCounts,...data} = buildWorkbenchData(state,config,value.focusedWorkspace,[],{...options,observations})
+    return {...value,...data,agents,totalAgents,runtime:{...runtimeCounts,activeAgents}}
+  }
+  const current = await render(['dev','helper'])
+  assert.deepEqual(current.roleActivity,{dev:1,helper:1})
+  assert.equal(current.hierarchy.blueprint.children[1].activeCount,1)
+  assert.equal(current.hierarchy.blueprint.children[1].children.find(c => c.role === 'helper')?.activeCount,1)
+  await fixture({'triad.state.get':current},async ui => {
+    assert.ok(ui.find({type:'Text',text:'未结任务 2 · 待审 0'}))
+    assert.ok(ui.find({type:'Collapsible',label:'代理进程 · 工作中 2 / 2'}))
+    assert.equal(ui.find({type:'Text',text:/未关联角色/}),null)
+    assert.ok(ui.find({type:'Badge',text:'运行中'}))
+    config.workspacePaths.launch = sibling
+    await ui.post('triad.state.changed',await render([]))
+    assert.ok(ui.find({type:'Text',text:'当前无未结任务'}))
+    assert.ok(ui.find({type:'Text',text:'2 个工作进程未关联角色'}))
+    assert.equal(ui.find({type:'Badge',text:/运行中/}),null)
+    // A launch alias subsequently reassigned to the child is not proof of origin.
+    config.workspacePaths.launch = child
+    await render([])
+  })
+})
+
+test('denied reset retains the override and offers the reset action again without a success notice',async () => {
+  let attempts = 0
+  await fixture({
+    'triad.state.get':snapshot(duo),
+    'triad.workspace.reset':() => {
+      if (!attempts++) throw hostError('action_failed','插件存储保存失败，未重置工作区')
+      return snapshot()
+    }
+  },async ui => {
+    await ui.press(reset)
+    assert.equal(ui.find({type:'Text',text:/未重置工作区/})?.props.tone,'danger')
+    assert.equal(ui.find({type:'Text',text:'已恢复继承全局默认'}),null)
+    assert.equal(ui.valueOf(preset),'duo')
+    assert.equal(ui.find(reset)?.disabled,false)
+    await ui.press(reset)
+    assert.equal(ui.valueOf(preset),'team')
+    assert.equal(ui.find(reset),null)
+  })
+})
+
+test('reset success requires a matching workspace with confirmed inheritance',async () => {
+  const conflict = snapshot()
+  conflict.focusedWorkspace = {displayName:'demo',key:null,scopeConflict:true}
+  conflict.warnings = ['工作区身份冲突，请核对后刷新。']
+  for (const returned of [snapshot(duo),snapshot(null,team,'different'),conflict]) {
+    await fixture({'triad.state.get':snapshot(duo),'triad.workspace.reset':returned},async ui => {
+      await ui.press(reset)
+      assert.equal(ui.find({type:'Text',text:'已恢复继承全局默认'}),null)
+      assert.ok(ui.find({type:'Text',text:/冲突|未确认/}))
+    })
+  }
 })
 
 test('failed saves surface an inline error and keep the draft for retry', () => fixture({
@@ -260,7 +408,7 @@ test('role edits update the live lineup only after saving', () =>
     assert.ok(ui.find({ type: 'Text', text: /调研·Codex/ }))
   }))
 
-test('unified status is scoped and read-only with both advanced sections folded', async () => {
+test('unified status keeps the blueprint expanded with scoped alerts and optional details', async () => {
   const value = snapshot({ ...team, roleModels: { dev: { model: 'fast', effort: 'low' } } })
   const { runtimeCounts, ...data } = buildWorkbenchData({
     tasks: {
@@ -277,19 +425,22 @@ test('unified status is scoped and read-only with both advanced sections folded'
     ({ id: String(i), name: 'Worker ' + i, agent: 'codex', status: 'working', workspace: 'demo' }))
   await fixture({ 'triad.state.get': value }, async ui => {
     const blueprint = { type: 'Collapsible', label: '协作层级蓝图' }
-    const agents = { type: 'Collapsible', label: '底层代理进程 · 运行中 5 / 共 7' }
-    for (const section of [blueprint, agents]) assert.equal(ui.find(section)?.props.defaultOpen, false)
-    assert.ok(ui.find({ type: 'Text', text: '实时执行树' }))
-    assert.ok(ui.find({ type: 'Text', text: /开发·t·Codex/ }))
-    await ui.toggle(blueprint)
+    const agents = { type: 'Collapsible', label: '代理进程 · 工作中 5 / 7' }
+    assert.equal(ui.find(blueprint),null)
+    assert.equal(ui.find(agents)?.props.defaultOpen,false)
+    assert.equal(ui.find({ type: 'Text', text: '实时执行树' }),null)
+    assert.ok(ui.find({type:'Badge',text:'待处理'}))
+    assert.ok(ui.find({type:'Badge',text:'待核实'}))
+    await ui.toggle({type:'Collapsible',label:'模型与分工详情'})
     await ui.toggle(agents)
     assert.ok(ui.find({ type: 'Text', text: /开发·Codex/ }))
     assert.ok(ui.find({ type: 'Text', text: /Fast · low/ }))
-    for (const text of ['Worker 0 · codex · working', '+1',
-      '进行中 2 · 待审 1', '待授权 · t · 已达返工上限 (2/2)：未处理重复请求', '已冻结 · frozen · worker missing', '由 Leader 在主聊天/CLI 处理']) {
+    for (const text of ['Worker 0 · codex · working', '+3',
+      '未结任务 2 · 待审 1', '待授权 · t · 已达返工上限 (2/2)：未处理重复请求', '已冻结 · frozen · worker missing', '由 Leader 在主聊天/CLI 处理']) {
       assert.ok(ui.find({ type: 'Text', text }), text)
     }
-    for (const text of ['RO', 'RW', 'd=1']) assert.ok(ui.find({ type: 'Badge', text }))
+    for (const text of ['RO', 'RW']) assert.ok(ui.find({ type: 'Badge', text }))
+    assert.ok(ui.find({type:'Text',text:/d=1/}))
     assert.equal(ui.find({ type: 'Text', text: /unrelated|实现支付接口/ }), null)
     assert.equal(ui.find({ type: 'Button', text: /批准|解冻|停止|同步调研|同步任务|查看全部任务/ }), null)
     for (const label of ['批准理由', '解冻理由', '总览']) assert.equal(ui.find({ label }), null)
@@ -299,7 +450,7 @@ test('unified status is scoped and read-only with both advanced sections folded'
     assert.ok(ui.find({ type: 'Table', label: '工作区与 Bot 覆盖' }))
     await ui.post('triad.state.changed', { ...value, workflowAvailable: false, warnings: ['state.json 无法读取'] })
     assert.ok(ui.find({ type: 'Text', text: 'state.json 无法读取' }))
-    assert.equal(ui.find({ type: 'Text', text: '当前无进行中任务' }), null)
+    assert.equal(ui.find({ type: 'Text', text: '当前无未结任务' }), null)
   })
 })
 
@@ -311,20 +462,21 @@ test('tree labels stay compact, overflow stays visible and raw IDs belong to the
     ['old', { role: 'review', status: 'completed', parent: uuid }]
   ])
   for (let i = 0; i < 8; i++) tasks.set('h' + i, {
-    role: 'sub-helper', status: 'active', parent: uuid, goal: '检查 ' + i
+    role: 'sub-helper', status: 'active', parent: uuid, dispatchId:'ctx_' + i, goal: '检查 ' + i
   })
-  value.hierarchy = buildCollaborationHierarchy({ ...value.effective, tasks, runningAgentCount: 1 })
+  value.hierarchy = sidebarHierarchy({ ...value.effective, tasks, runningAgentCount: 1,
+    liveAgents:Array.from({length:8},(_,i) => ({id:'ctx_'+i,name:'',agent:'codex',workspace:'demo',status:'working'})) }).hierarchy
   value.runtime = { ...value.runtime, activeTasks: 9, pendingReviews: 0, activeAgents: 1 }
   value.totalAgents = 1
   value.agents = [{ id: uuid, agent: 'codex', status: 'working', name: '', workspace: 'demo' }]
   await fixture({ 'triad.state.get': value }, async ui => {
-    assert.equal(ui.find({ type: 'Text', text: /开发·更新解析器·Codex/ })?.props.truncate, true)
-    assert.equal(ui.findAll({ type: 'Badge', text: '运行中' }).length, 8)
+    assert.equal(ui.find({ type: 'Text', text: /更新解析器/ }),null)
+    assert.equal(ui.findAll({ type: 'Badge', text: '运行中×8' }).length, 1)
     assert.equal(ui.find({ type: 'Badge', text: 'RW' })?.props.tone, 'neutral')
-    for (const text of [/\+1 已完成/, /\+2 更多/]) assert.ok(ui.find({ type: 'Text', text })?.props.muted)
+    assert.equal(ui.findAll({type:'Text',text:/助手·DSH/}).length,2)
     assert.equal(ui.find({ type: 'Text', text: /助手·检查 6/ }), null)
     assert.equal(ui.find({ type: 'Text', text: /开发·01234567/ }), null)
-    const agents = { type: 'Collapsible', label: '底层代理进程 · 运行中 1' }
+    const agents = { type: 'Collapsible', label: '代理进程 · 工作中 1 / 1' }
     assert.equal(ui.find(agents)?.props.defaultOpen, false)
     await ui.toggle(agents)
     assert.ok(ui.find({ type: 'Text', text: uuid + ' · codex · working' }))
@@ -346,6 +498,95 @@ test('task-keyed and reference-only freezes each show the read-only Leader alert
       assert.equal(ui.find({ type: 'Button', text: /解冻|停止/ }), null)
     })
   }
+})
+
+test('220px sidebar keeps the blueprint wrapped, optional details break long IDs and no live tree competes', async () => {
+  const value = snapshot({...team,roleModels:{review:{model:'X'.repeat(120)}}})
+  await fixture({'triad.state.get':value},async ui => {
+    const width = 220, available = width - 64
+    const rows = ui.findAll({type:'Row',text:/(领袖|开发|调研|助手|审阅)·/})
+    assert.equal(rows.length,7)
+    for (const row of rows) assert.equal(row.props.wrap,true)
+    assert.equal(ui.find({type:'Text',text:'实时执行树'}),null)
+    assert.equal(ui.find({type:'Collapsible',label:'协作层级蓝图'}),null)
+    await ui.toggle({type:'Collapsible',label:'模型与分工详情'})
+    const assigned = ui.find({type:'Text',text:/分配 · Codex · XXX/})
+    assert.ok(assigned)
+    assert.equal(assigned.props.truncate,undefined)
+    assert.equal(assigned.text.replaceAll('\u200b','').includes('X'.repeat(120)),true)
+    for (const token of assigned.text.split(/[\s\u200b]/)) {
+      assert.ok(token.length * 15 <= available)
+    }
+  })
+})
+
+test('a local draft cannot pick up a Bot or another focus with the same key on refresh',async () => {
+  const initial = snapshot(team,team,'lead')
+  const scoped = (leaderScope:string) => ({...initial,focusedWorkspace:{
+    ...initial.focusedWorkspace!,leaderBot:'lead' as const,leaderScope
+  }})
+  await fixture({'triad.state.get':initial},async ui => {
+    for (const id of ['first','second']) {
+      await ui.select(preset,'custom')
+      await ui.post('triad.state.changed',scoped(id))
+      assert.equal(ui.find(save)?.disabled,true)
+      assert.equal(ui.find(reset)?.disabled,true)
+      assert.ok(ui.find({type:'Text',text:/范围已变化/}))
+      await ui.press(button('放弃草稿'))
+      assert.equal(ui.find(save)?.disabled,false)
+    }
+  })
+})
+
+test('ordinary drafts retain the original workspace binding and require discard after recovery',async () => {
+  const initial = snapshot(team,team,'/a')
+  const scoped = (workspaceBinding:string) => ({...initial,focusedWorkspace:{
+    ...initial.focusedWorkspace!,workspaceId:'project',workspaceBinding
+  }})
+  await fixture({'triad.state.get':scoped('one'),'triad.config.save':input => {
+    assert.equal(input.workspaceBinding,'two')
+    return scoped('two')
+  },'triad.workspace.reset':input => {
+    assert.deepEqual(input,{workspaceKey:'/a',workspaceBinding:'two'})
+    return scoped('two')
+  }},async ui => {
+    await ui.select(preset,'duo')
+    await ui.post('triad.state.changed',scoped('one'))
+    assert.equal(ui.find(save)?.disabled,false)
+    await ui.post('triad.state.changed',scoped('two'))
+    assert.equal(ui.find(save)?.disabled,true)
+    assert.equal(ui.find(reset)?.disabled,true)
+    await ui.press(button('放弃草稿'))
+    await ui.press(save)
+    await ui.press(reset)
+  })
+})
+
+test('Bot save binds the displayed profile, explains chat inheritance and lets the user retry a partial write', async () => {
+  const value = snapshot(team,team,'lead')
+  value.focusedWorkspace!.leaderBot = 'lead'
+  value.focusedWorkspace!.leaderScope = 'first'
+  const partial = {...value,leaderSync:{bot:'lead' as const,retry:true,message:'Triad 已保存，lead 默认值未确认。'}}
+  let retries = 0
+  await fixture({'triad.state.get':value,'triad.config.save':input => {
+    assert.deepEqual(input.leaderGuard,{bot:'lead',leaderScope:'first',base:team})
+    return partial
+  },'triad.leader.retry':input => {
+    retries++
+    assert.deepEqual(input,{bot:'lead',leaderScope:'first',workspaceKey:'lead',base:team})
+    return {...value,leaderSync:{bot:'lead',retry:false,message:'lead 已提交。仅代理已回读。'}}
+  }},async ui => {
+    assert.ok(ui.find({type:'Text',text:/仅同步 lead.*下轮生效.*手动选择保留/}))
+    await ui.press(save)
+    assert.ok(ui.find({type:'Text',text:/默认值未确认/}))
+    assert.equal(ui.find({type:'Text',text:'已保存并同步状态栏'}),null)
+    await ui.press(button('重试同步 lead'))
+    assert.equal(retries,1)
+    assert.ok(ui.find({type:'Text',text:/仅代理已回读/}))
+    await ui.select(scope,'global')
+    assert.ok(ui.find({type:'Text',text:/不更改 Bot/}))
+    assert.equal(ui.find({type:'Button',text:/重试同步/}),null)
+  })
 })
 
 test('role pickers track agent and model compatibility and persist drafts through live refresh', async () => {
@@ -401,6 +642,21 @@ test('unknown saved IDs remain visible and probing does not lock editing', async
     await ui.select({ label: '开发协作者' }, 'dsh')
     await ui.post('triad.state.changed', snapshot())
     await ui.select(model, '["deepseek-account","deepseek-flash"]')
+  })
+})
+
+test('an obsolete leader effort can be cleared even when its model advertises no efforts', async () => {
+  const value = snapshot({...team,roleModels:{leader:{model:'orchestrator',effort:'obsolete'}}})
+  let saved: CollaborationProfile | undefined
+  await fixture({'triad.state.get':value,'triad.config.save':input => {
+    saved = input.profile
+    return snapshot(input.profile)
+  }},async ui => {
+    const effort = {label:'领袖 / 计划者 · 思考深度'}
+    assert.equal(ui.valueOf(effort),'obsolete')
+    await ui.select(effort,'__inherit__')
+    await ui.press(save)
+    assert.deepEqual(saved?.roleModels?.leader,{model:'orchestrator'})
   })
 })
 
@@ -474,7 +730,8 @@ test('changing or clearing the report cancels confirmation even when an old prev
 test('helper model and effort are independent and scoped fallback is visible', async () => {
   const view = snapshot()
   const data = buildWorkbenchData({tasks:{
-    h:{workspace:'demo',role:'sub-helper',status:'active',fallbackUsed:true,effectiveAgent:'codex',effectiveModel:'gpt-6-luna',
+    dev:{workspace:'demo',role:'dev',status:'active'},
+    h:{workspace:'demo',role:'sub-helper',parent:'dev',status:'active',fallbackUsed:true,effectiveAgent:'codex',effectiveModel:'gpt-6-luna',
       helperResult:{outOfScopePaths:['private']}},
     remote:{workspace:'elsewhere',role:'sub-helper',status:'active',fallbackUsed:true,effectiveModel:'unrelated'}
   }},fromSettings(),view.focusedWorkspace,[],view.effective)
@@ -485,9 +742,9 @@ test('helper model and effort are independent and scoped fallback is visible', a
     return snapshot(profile)
   }}, async ui => {
     for (const text of ['已回退','越界']) assert.ok(ui.find({type:'Badge',text}))
+    await ui.toggle({type:'Collapsible',label:'模型与分工详情'})
     assert.ok(ui.find({type:'Text',text:/gpt-6-luna/}))
     assert.equal(ui.find({type:'Text',text:/unrelated|private/}),null)
-    await ui.toggle({type:'Collapsible',label:'协作层级蓝图'})
     assert.ok(ui.find({type:'Text',text:/助手·DSH/}))
     await ui.select({label:'轻量执行协作者'},'codex')
     await ui.select({label:'轻量执行协作者 · 模型'},'fast')
