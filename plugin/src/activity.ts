@@ -3,7 +3,8 @@ import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { workerWorktree } from '../bundled/cli/src/orca-adapter.mjs'
 import { normalizeWorkspacePath } from './policy.ts'
-import { buildRoleBlueprint, isWorkingStatus, type CollaborationHierarchy, type HierarchyInput, type RoleNode } from './hierarchy.ts'
+import { buildRoleBlueprint, isWorkingStatus, type HierarchyInput, type RoleNode } from './hierarchy.ts'
+import { branchKey, type Indicator, type SidebarHierarchy } from './sidebar.ts'
 import type { Role } from './collaboration.ts'
 import type { LiveAgent } from './protocol.ts'
 
@@ -22,14 +23,6 @@ export type Dispatch = { dispatchId: string; taskId: string; cwd?: string; workt
 export type ActivityOptions = {
   observations?: ReadonlyMap<string,Observation>
   collect?: (request: Dispatch) => void
-}
-type Indicator = { pending: number; unknown: number; details: string[]; violation?: boolean }
-export type SidebarHierarchy = CollaborationHierarchy & {
-  indicators?: Record<string, Indicator>
-  settledCount?: number
-  supersededCount?: number
-  unassignedCount?: number
-  unlinkedCount?: number
 }
 
 // Follow current worker metadata only, as in orca-adapter.workerIdentity.
@@ -280,10 +273,6 @@ export async function readActivity(targets: Dispatch[], read: ReadDispatch) {
   }
   await Promise.all(Array.from({length:Math.min(4,targets.length)},probe))
   return results
-}
-
-export function branchKey(node: RoleNode, parent?: RoleNode) {
-  return node.role === 'helper' ? parent?.role + '-helper' : node.role
 }
 
 function taskBranch(task: Row, tasks: ReadonlyMap<string,Row>) {

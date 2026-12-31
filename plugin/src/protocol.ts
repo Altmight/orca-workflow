@@ -1,5 +1,5 @@
 import type { Bot } from './policy'
-import type { SidebarHierarchy } from './activity'
+import type { SidebarHierarchy } from './sidebar'
 import type { CollaborationProfile, CollaboratorId, Mode, Role, ResolvedCollaboration } from './collaboration'
 
 export type FocusedWorkspaceInfo = {

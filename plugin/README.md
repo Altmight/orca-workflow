@@ -223,3 +223,9 @@ node ./cli/bin/orca-wf.mjs --help
 
 The tests use temporary homes under their own test directories and mock workers.
 No live orchestration session is required.
+
+`npm run test:plugin` checks every manifest panel entry using Orca's TSX loader.
+The frame can import `orca`, `orca/jsx-runtime` and static, relative source
+modules under `src/`. Keep Node APIs, worker code and bundled CLI imports on
+the worker side. Use `import type` for type-only dependencies. The Node render
+in `orca plugin check` alone can miss imports blocked by the browser's CSP.

@@ -1,6 +1,6 @@
 import { Badge, Collapsible, Row, Stack, Text } from 'orca'
 import { runningLabel, type RoleNode } from './hierarchy'
-import { branchKey, type SidebarHierarchy } from './activity'
+import { branchKey, type SidebarHierarchy } from './sidebar'
 
 // Keep all labels readable at sidebar widths. Long opaque model IDs can break
 // between chunks without changing the stored option or its selection value.

@@ -1,13 +1,11 @@
-import { collaborators, deriveMode, names, normalizeProfile, resolveRuntimeCollaboration } from './collaboration.ts'
+import { deriveMode, names, normalizeProfile, resolveRuntimeCollaboration } from './collaboration.ts'
 import { normalizeRuntimeConfig } from './config.ts'
 import { isWorkingStatus, type HierarchyInput } from './hierarchy.ts'
 import { botHome, botScope, scopePath, workspaceIdentity, workspaceScope, type HostRow } from './leader.ts'
 import { checkoutPathMatches, finishedProcess, sidebarHierarchy, type ActivityOptions } from './activity.ts'
 import { findWorkspaceKey, isShortBotAlias, normalizeWorkspacePath, resolveMode, resolveTargetBot, type Bot, type RuntimeConfig } from './policy.ts'
-import type {
-  ActionRequest, FocusedWorkspaceInfo, LiveAgent, WorkflowNotice,
-  SyncOrcaChanges, SyncOrcaExpectedChange, SyncOrcaPreview, WorkspaceMatrixRow
-} from './protocol'
+import { checkedChanges, unsafeArgument } from './sync-preview.ts'
+import type { ActionRequest, FocusedWorkspaceInfo, LiveAgent, WorkflowNotice, WorkspaceMatrixRow } from './protocol'
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -17,44 +15,6 @@ function compact(value: string, length = 64) {
   const text = value.replace(/\s+/g, ' ').trim()
   if (text.length <= length) return text
   return text.slice(0, length - 1).replace(/[\uD800-\uDBFF]$/, '') + '…'
-}
-
-const unsafeArgument = /^\s*-|[\x00-\x1f\x7f;&|<>$%!"'^()*?{}\x60]/
-
-function checkedChanges(input: unknown, scope?: Bot): SyncOrcaChanges {
-  if (!Array.isArray(input) || !input.length) throw new Error('Missing expectedChanges')
-  const seen = new Set<Bot>()
-  const changes: SyncOrcaExpectedChange[] = []
-  for (const item of input) {
-    const row = record(item)
-    const keys = Object.keys(row)
-    const { bot, current } = row
-    const selection: { model?: string; effort?: string } = {}
-    for (const key of ['model','effort'] as const) {
-      if (!Object.hasOwn(row,key)) continue
-      const value = row[key]
-      if (typeof value !== 'string' || !value || value !== value.trim() || unsafeArgument.test(value)) throw new Error('Invalid expectedChanges')
-      selection[key] = value
-    }
-    const desired = collaborators.find(id => id === row.desired)
-    if ((bot !== 'lead' && bot !== 'scholar') || (scope && bot !== scope) || seen.has(bot) ||
-        typeof current !== 'string' || !current || current.trim() !== current || unsafeArgument.test(current) ||
-        !desired || current === desired || keys.length !== 3 + Object.keys(selection).length ||
-        keys.some(key => !['bot', 'current', 'desired', 'model', 'effort'].includes(key))) {
-      throw new Error('Invalid expectedChanges')
-    }
-    seen.add(bot)
-    changes.push({ bot, current, desired, ...selection })
-  }
-  const [first, ...rest] = changes.sort((a, b) => a.bot.localeCompare(b.bot))
-  return [first, ...rest]
-}
-
-export function driftChanges(report: SyncOrcaPreview): SyncOrcaChanges | null {
-  const drift = report.bots.filter(row => row.status === 'drift')
-    .map(({ bot, current, desired, model, effort }) => ({ bot, current, desired,
-      ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) }))
-  return drift.length ? checkedChanges(drift) : null
 }
 
 export function validateActionRequest(input: unknown): ActionRequest {

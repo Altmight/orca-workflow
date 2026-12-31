@@ -8,7 +8,7 @@ import {
 } from './collaboration'
 import type { PanelStateSnapshot, Scope, SyncOrcaPreview, AgentModelsState } from './protocol'
 import { flashModel } from './models'
-import { driftChanges } from './workbench'
+import { driftChanges } from './sync-preview'
 import { clearNotice, confirmingSync, runAction, saving, submit, receive, error } from './panel-state'
 
 type Draft = { base: CollaborationProfile; profile: CollaborationProfile; leaderScope?: string; workspaceBinding?: string }
