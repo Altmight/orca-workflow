@@ -15,12 +15,12 @@ await main({apply:{type:'boolean'}}, (_, apply) => {
   const trees = shared.map(id => [join(assets,id),targets[id]])
   trees.push([join(assets,'agy-hooks',guard),targets.guard])
   const bots = ['lead', ...(scholar ? ['scholar'] : [])]
-  const commands = ['validate','types'].map(action => 'orca plugin ' + action + ' "' + plugin + '" --json')
-  const next = ['dev load','install'].map(action => 'orca plugin ' + action + ' "' + plugin + '"')
-  if (!scholar) next.push('orca bot create --offer --name scholar --agent antigravity --purpose "Academic research and papers"')
+  // Development typings would change the file set and hash shown by plugin inspect.
+  const commands = ['orca plugin validate "' + plugin + '" --json']
+  const next = ['dev load','install'].map(action => 'orca plugin ' + action + ' "' + plugin + '" --environment local')
+  if (!scholar) next.push('orca bot create --offer --name scholar --agent antigravity --purpose "Academic research and papers" --environment local')
   if (apply) {
     orca('plugin','validate',plugin)
-    orca('plugin','types',plugin)
     saveOriginals(['bin','staged','guard',...shared,...bots])
     write(bin,shim,0o755)
     for (const [from,to] of trees) syncTree(from,to)

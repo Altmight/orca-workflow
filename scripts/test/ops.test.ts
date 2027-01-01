@@ -110,11 +110,15 @@ function fixture(t: TestContext) {
 
 test('bootstrap previews, stages absent scholar, syncs assets and never approves consent', t => {
   const {put,run,read,exists,calls,path} = fixture(t)
+  const preferences = '{"workspaceModes":{"project":"duo"}}\n'
+  put('wf/runtime-config.json',preferences)
   put('orca/bots/lead/MEMORY.md','memo')
   put('orca/bots/lead/SOUL.md','old')
   for (const args of [[],['--dry-run'],['--dry-run','--apply']]) {
     const plan = run('bootstrap',...args)
     assert.ok(plan.dryRun && plan.next.some(s => s.includes('orca bot create')))
+    assert.deepEqual(plan.commands.map((c: string) => c.split(' ')[2]),['validate'])
+    assert.ok(plan.next.every((c: string) => c.includes('--environment local')))
     assert.equal(read('orca/bots/lead/SOUL.md'),'old')
     assert.ok(!exists('wf/bin') && !exists('wf/calls') && !exists('agy'))
   }
@@ -142,7 +146,9 @@ test('bootstrap previews, stages absent scholar, syncs assets and never approves
   const cg = path('agents/skills/context-governance')
   assert.equal(readdirSync(join(cg,'references')).length,5)
   assert.equal(readdirSync(join(cg,'templates')).length,2)
-  assert.deepEqual(calls().map(c=>c.split(' ')[1]),['validate','types','validate','types'])
+  assert.equal(read('wf/runtime-config.json'),preferences)
+  // Generating plugin types changes the files covered by the installation fingerprint.
+  assert.deepEqual(calls().map(c=>c.split(' ')[1]),['validate','validate'])
 })
 
 const toml = [

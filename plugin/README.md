@@ -1,5 +1,12 @@
 # Triad Workflow
 
+See the [local installation guide](../README.md#安装侧栏插件) for Windows,
+macOS and Linux. Use Orca Desktop ≥ 1.4.300 and Node 22, 24 or 26 for the
+bundled CLI. Inspect the `plugin/` directory before installation. Review the
+trusted worker, its hooks, [requested access](../README.md#权限与本地数据)
+and the current fingerprint before approving. The sidebar uses its own copy
+of the CLI by default. No bootstrap or global CLI installation is required.
+
 The trusted worker provides a left status bar control and five commands. Click the
 control to cycle off → team → duo, or run a specific mode command. The status
 command shows the current mode, workflow task counts and focused agents.
@@ -208,10 +215,19 @@ See the [roadmap](../docs/ROADMAP.md) for host limits, stability fixes and plann
 
 ## Develop
 
-Run from the repository root using Node 26 and the Orca CLI.
+Run from the repository root using Node ≥ 26, npm and the Orca IDE CLI.
+The full repository tests also need Git and Python 3. Only run tests and
+`plugin check` on trusted code. They execute local code without a sandbox.
+For a clean checkout, use `npm run check:plugin-cli` to verify the bundled
+files. Use `npm run build:plugin-cli` only when changing their sources.
+Generate typings in a development copy. The files under `plugin/.orca/`
+can change the inspected content hash even though Git ignores them.
+On Linux, use the Orca IDE CLI for the plugin commands below. If only
+`orca-ide` is available, run `orca-ide plugin test ./plugin --json` in place
+of `npm run test:plugin`.
 
 ```sh
-npm run build:plugin-cli
+npm run check:plugin-cli
 npm test
 orca plugin types ./plugin
 npx --package typescript tsc -p ./plugin

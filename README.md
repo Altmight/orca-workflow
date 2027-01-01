@@ -1,8 +1,66 @@
 # Orca Triad Workflow
 
-**Orca Triad Workflow** coordinates five roles in Orca Desktop. Configure agents in the native sidebar or use the bundled CLI to dispatch work, verify changes, request independent read-only review and recover interrupted tasks. No external npm runtime dependencies.
+在 Orca 中分派任务、限定写入范围、让独立会话审阅结果。可以只用侧栏插件，也可以只用独立 CLI。两者共用本机的模式、角色偏好和任务状态。
 
-在 Orca 里把一个需求拆给多个代理时，谁能改文件、谁来验收、断线后能否重试，都需要明确的规则。`orca-workflow` 把这些规则放进原生侧栏和独立 CLI。Leader 分派工作，Dev 在指定范围内修改，Research 和轻量 Helper 提供证据，Review 独立只读审阅。插件钩子检查审阅指令，CLI 核对变更快照和任务退出状态，避免重复派工。
+## 快速开始
+
+准备 Git（下文的回退命令需要 2.23 或更高版本）和 Node.js。内置 JavaScript CLI 支持 **Node 22、24、26**，源码 CLI、bootstrap 启动脚本和仓库测试需要 **Node ≥ 26**。安装插件需要 [Orca Desktop ≥ 1.4.300](plugin/orca-plugin.json) 及其 CLI。只查看 CLI 帮助和新环境的空状态无需启动 Orca。
+
+在 Windows PowerShell 或 macOS / Linux 的 Bash、Zsh 中执行。保留克隆目录，后续安装和更新都从这里进行。没有外部 npm 运行时依赖，无需 `npm install`。
+
+```sh
+git clone https://github.com/Altmight/orca-workflow.git
+cd orca-workflow
+node --version
+git rev-parse HEAD
+```
+
+记录提交号，核对来源和代码后，再选择下列任一路线。两条路线都不需要 bootstrap、Bot、Zotero、全局安装或指定模型。
+
+### 独立 CLI
+
+克隆后即可运行。下列命令不会派工或安装插件。Linux 用户若已有任务或准备派工，请先在终端执行 `export ORCA_CLI_COMMAND="${ORCA_CLI_COMMAND:-orca-ide}"`，避免调用同名屏幕阅读器。
+
+```sh
+node ./plugin/bundled/cli/bin/orca-wf.mjs --help
+node ./plugin/bundled/cli/bin/orca-wf.mjs status --workspace "$PWD" --json
+```
+
+应看到帮助和包含 `mode`、`active` 的 JSON。新环境没有活动任务是正常的。已有任务时，`status` 可能查询 Orca 并更新本地任务状态。下文的 `orca-wf` 是上述 Node 命令的简写。要跨目录使用，在克隆目录先保存入口路径。
+
+- PowerShell 执行 `$TRIAD_CLI = "$PWD/plugin/bundled/cli/bin/orca-wf.mjs"`。
+- Bash / Zsh 执行 `TRIAD_CLI="$PWD/plugin/bundled/cli/bin/orca-wf.mjs"`。
+
+在同一终端切到目标项目后，用 `node "$TRIAD_CLI" mode show --workspace "$PWD" --json` 查看生效模式。独立 CLI 不提供侧栏或插件钩子。
+
+### 安装侧栏插件
+
+启动本机 Orca Desktop。插件清单位于 `plugin/`，请安装这个子目录。Windows PowerShell 和 macOS 使用以下命令。
+
+```sh
+orca --version
+orca plugin inspect ./plugin --json
+orca plugin install "$PWD/plugin" --environment local
+```
+
+Linux 请使用 Orca IDE 的 CLI。以下命令保留 Orca 终端提供的路径，在普通终端默认使用 `orca-ide`。
+
+```sh
+export ORCA_CLI_COMMAND="${ORCA_CLI_COMMAND:-orca-ide}"
+"$ORCA_CLI_COMMAND" --version
+"$ORCA_CLI_COMMAND" plugin inspect ./plugin --json
+"$ORCA_CLI_COMMAND" plugin install "$PWD/plugin" --environment local
+```
+
+首次安装通常返回 `approval_required`（退出码 3）。先核对本机目标、来源目录、版本、文件指纹和[五项权限](#权限与本地数据)。这是能运行本机代码的 `trusted-worker`。确认信任后，按 Orca 提示执行本次带 `--approve` 的完整命令，保持 `--environment local`。文件变动或批准过期时重新检查。不要把 inspect 的 `contentHash` 当作批准参数。
+
+用 `orca plugin list --environment local` 确认 `local.triad-workflow` 已启用。Linux 在此及下文用 `"$ORCA_CLI_COMMAND"` 代替命令开头的 `orca`。聚焦工作区，打开右侧栏 **Triad Collaboration → 分工与状态**。普通工作区默认 `OFF`，`lead` 和 `scholar` 默认 `TEAM`。插件自带 CLI，安装后不会在终端创建 `orca-wf` 命令。
+
+### 准备派工
+
+在目标项目的 Orca 协调会话中用 `orca status --environment local` 确认连接，用 `orca agent installed --environment local` 核对已安装的代理，再登录要使用的代理。默认 TEAM 使用 Antigravity、Codex 和 DSH。可在[当前工作区配置角色](#配置模式和角色)，让模型跟随默认。DSH 路由按需配置账户或凭据，切勿把密钥写入仓库或任务描述。
+
+[常见问题](#常见问题) · [升级、回滚和卸载](#更新与卸载) · [可选的本机配置](#可选的本机配置) · [CLI 手册](cli/README.md) · [插件说明](plugin/README.md)
 
 ## 五个角色如何配合
 
@@ -49,117 +107,7 @@ orca-wf status --tree --json --bot lead
 
 加上 `--tree` 时，JSON 会在原有字段之外返回 `hierarchy` 和 `treeText`。按目录查询包含重叠路径，按 Bot 查询包含该 Bot 跨项目派发的任务。省略 `--tree` 时沿用原有摘要和筛选规则。
 
-## 部署前准备
-
-| 组件 | 要求 |
-| --- | --- |
-| Orca Desktop 与 `orca` CLI | [插件清单](plugin/orca-plugin.json) 要求 Orca ≥ 1.4.300。启动桌面端，在本机 Orca 终端确认 `orca --version` 和 `orca status` 可用。Linux 上请确认调用的是 Orca IDE 的 CLI。 |
-| Node.js | 仅使用插件内置的 JavaScript CLI 可用 Node 22、24 或 26。源码 CLI、bootstrap 生成的启动脚本及仓库测试请用 **Node ≥ 26**，与 [package.json](package.json) 一致。 |
-| Git 与 npm | 用 Git 克隆仓库和管理工作树，用 npm 运行检查。仓库无外部 npm 运行时依赖，无需 `npm install`。 |
-| 代理 | 在 Orca 安装并登录所用代理。默认 TEAM 需要 `antigravity`、`codex`、`dsh`，用 `orca agent installed` 核对。仅 Helper 还可选择 `claude`。 |
-| DSH 凭据 | 可选。`deepseek-official` 路由需要环境变量 `DEEPSEEK_API_KEY` 或 DSH 凭据文件中的同名 `refs`。`deepseek-account` 路由使用已登录的账户记录。请勿把密钥写入仓库或任务描述。 |
-
-## 第 1 步 · 克隆并验证
-
-以下命令在 Windows PowerShell 和 macOS / Linux 的 Bash、Zsh 中通用。后续安装、体检、升级和回滚命令均从仓库根目录运行。
-
-```sh
-git clone https://github.com/Altmight/orca-workflow.git
-cd orca-workflow
-node --version
-orca --version
-orca status
-orca agent installed
-npm test
-npm run test:plugin
-```
-
-`npm test` 先检查内置 CLI 与源码是否一致，再跑 CLI、AGY 守卫和运维脚本测试。`npm run test:plugin` 单独通过 Orca 运行插件测试。使用 Node 26 或更高版本完成两项检查后再安装。只有 Node 22 或 24 且仅想使用内置 CLI 时，可直接走第 2 步的 B 路线。
-
-## 第 2 步 · 选择安装方式
-
-| 你的目标 | 选择 |
-| --- | --- |
-| 长期使用 `orca-wf`，同步技能、AGY 守卫和 Bot 模板 | **A · 自动配置**（推荐），然后完成插件安装 |
-| 先试侧栏和 CLI，保留现有技能、Bot 与客户端配置 | **B · 最小安装**，直接安装插件并使用内置 CLI |
-
-### A · 自动配置本机环境
-
-先看 [bootstrap](scripts/bootstrap.mjs) 列出的 `bin`、`sync`、`souls` 和 `staged`。已有同名文件可能被覆盖，先另存本地定制。确认目标后再运行第二行。
-
-```sh
-node scripts/bootstrap.mjs --dry-run
-node scripts/bootstrap.mjs --apply
-```
-
-bootstrap 的 `--apply` 调用 Orca 校验插件、生成类型，并在首次写入各目标前把原状保存在 `~/.orca-workflow/before-bootstrap/`。随后一次完成下列配置。
-
-- 在 `~/.orca-workflow/bin/` 生成指向**当前仓库源码**的 `orca-wf` 启动脚本。Windows 文件名为 `orca-wf.cmd`。请保留仓库位置。
-- 把 `orca-triad-workflow`、`context-governance`、`tokless-shared` 同步到 `~/.agents/skills/`，把 `triad-local-guard` 放到 `~/.gemini/config/plugins/`。启用守卫见下方可选迁移。
-- 写入 [lead 指令](assets/bots/lead/SOUL.md)，暂存 [scholar 模板](assets/bots/scholar/SOUL.md) 到 `~/.orca-workflow/templates/scholar/SOUL.md`。若 `~/.orca/bots/scholar/` 已存在，也更新其 `SOUL.md`。保留 `MEMORY.md`，不会自动创建 Bot。需要 scholar 时，在 Bot 聊天中按输出 `next` 提议创建，确认后重跑 bootstrap。
-
-将启动脚本目录加入当前终端的 `PATH`。长期使用可把对应设置写入自己的 shell 配置，并确保执行任务的 Orca 会话也能访问它。
-
-**Windows PowerShell**
-
-```powershell
-$env:Path = "$HOME\.orca-workflow\bin;$env:Path"
-orca-wf --help
-```
-
-**macOS / Linux**
-
-```sh
-export PATH="$HOME/.orca-workflow/bin:$PATH"
-orca-wf --help
-```
-
-### B · 最小安装与独立 CLI
-
-跳过 bootstrap。插件自带 [JavaScript 入口](plugin/bundled/cli/bin/orca-wf.mjs)，安装后的侧栏可直接调用随包副本。要从终端使用，可在仓库根目录运行以下命令。
-
-```sh
-node ./plugin/bundled/cli/bin/orca-wf.mjs --help
-```
-
-后文的 `orca-wf` 都可以换成 `node ./plugin/bundled/cli/bin/orca-wf.mjs`。跨目录使用时将入口改为带引号的绝对路径。最小安装不会创建全局命令。
-
-### A 和 B 都要安装插件
-
-```sh
-orca plugin install ./plugin
-```
-
-首次安装 `trusted-worker` 时，Orca 可能返回 `approval_required`（退出码 3）。核对来源、文件指纹及下文列出的五项权限，再执行 Orca 输出的带 `--approve` 和本次指纹的完整命令。bootstrap 只列出安装建议，不会安装或代为批准。已从此目录安装过的用户可直接运行 `orca plugin update local.triad-workflow`。
-
-### 可选 · 启用 AGY 守卫并迁移旧配置
-
-仅在选择 A 且需要切换本机配置时运行 [cutover](scripts/cutover.mjs)。先停止相关任务并关闭配置编辑器。下例**保留全局 Zotero**。逐项检查预览的 `archive` 和 `update`，确认后再应用并记下输出的 `backup` 路径。
-
-```sh
-node scripts/cutover.mjs --dry-run --keep-global-zotero
-node scripts/cutover.mjs --apply --keep-global-zotero
-```
-
-- 有改动时，脚本在 `~/.orca-workflow/backups/` 建立带时间戳的快照，纳入 bootstrap 保存的原件。它启用 AGY 的 `triad-local-guard`，停用并归档旧插件 `dsh-cop`、`codex-orchestrator`、`dsh-routing`，归档旧技能 `cop`、`cop-dsh`、`cop-off`、`cop-team`、`dsh-direct`。它还停用 Codex 的 `dsh-orchestrator@local-plugins`，移除调用 `pre_dsh_send_hook.py` 的钩子。
-- 如需把全局 `zotero-mcp` 移交 scholar，预览和应用时都去掉 `--keep-global-zotero`。没有 scholar 时保留全局配置，其他迁移继续。工具无法验证时检查 `warning`，切换可能已跳过。必须迁移成功时改用互斥的 `--require-zotero-migration`。完成后重新加载 AGY 和 Codex。
-- 部署脚本默认预览，`--dry-run` 优先于 `--apply`。**只有 cutover 生成的快照可供 rollback 使用**。仅运行 bootstrap 时，请保留原件和自己的备份。
-
-## 第 3 步 · 确认安装成功
-
-```sh
-orca plugin list
-node scripts/doctor.mjs
-orca-wf mode show
-orca-wf models
-orca-wf status
-```
-
-1. 在插件列表中确认 `local.triad-workflow` 已启用。在 Orca 聚焦目标工作区，打开右侧栏 **Triad Collaboration → 分工与状态**。普通工作区初始为 `OFF`，`lead` 和 `scholar` 默认 `TEAM`。
-2. 查看 [doctor](scripts/doctor.mjs) 的 `healthy` 和每个 `checks` 条目。它同时检查 Node、Orca、代理与钩子、技能、Bot、tokless 和 Zotero。最小安装可能因缺少可选组件返回 `healthy: false`，请逐项判断。当前 CLI 没有 `orca-wf doctor` 子命令。
-3. 核对 `mode show` 与侧栏的生效模式，确认 `models` 能列出所需代理的模型，`status` 能显示活动任务、待审阅数和冻结数。首次安装没有任务是正常的。
-
-## 第 4 步 · 在目标工作区配置模式和角色
+## 配置模式和角色
 
 在 **Triad Collaboration → 角色分工与模型** 选择「当前工作区」或「全局默认」，再选择协作预设。
 
@@ -298,19 +246,109 @@ scholar 只将共享工程问题交给 lead，学术判断留在 scholar。双�
 
 Helper 委派深度限一层。Dev 或 Review 可以调用 Helper，Helper 自身禁止再派工。Review 仅可只读，默认每个父任务最多 6 次只读请求（含追问）、3 次写入启动，写入仅限获准委派的 Dev。详见 [Helper 限制](cli/README.md#lightweight-helpers)。
 
-工作流的配置 `runtime-config.json`、任务状态 `state.json` 和备份默认保存在本机 `~/.orca-workflow/`。将此目录放在被审阅仓库之外。模型请求和任务内容仍会交给所选代理处理，配置、日志和备份都可能包含私密信息。自定义 `ORCA_WF_HOME` 后请同步调整 `PATH`，让插件和 CLI 使用同一目录。其他路径覆盖见 [paths.mjs](scripts/lib/paths.mjs)。
+工作流的配置 `runtime-config.json`、任务状态 `state.json` 和备份默认保存在本机 `~/.orca-workflow/`。将此目录放在被审阅仓库之外。模型请求和任务内容仍会交给所选代理处理，配置、日志和备份都可能包含私密信息。插件宿主[可能过滤终端环境变量](docs/ROADMAP.md)，自定义 `ORCA_WF_HOME` 后请核实插件和 CLI 是否仍指向同一目录。其他路径覆盖见 [paths.mjs](scripts/lib/paths.mjs)。
 
-## 升级、回滚和卸载
+## 更新与卸载
 
-### 升级本地目录安装的插件
+### 更新或退回旧版
 
-在原克隆目录中执行。Bash、Zsh 和 PowerShell 7+ 支持以下写法，Windows PowerShell 5.1 请逐条执行，任一步失败就停止。
+先结束相关任务，备份本地偏好和重要数据。在原克隆目录逐条执行，遇错即停。若第一条有输出，先另存或处理自己的改动。记录第二条打印的旧提交号，确认当前分支是跟踪 `origin/main` 的 `main`。
 
 ```sh
-git pull && npm run check:plugin-cli && orca plugin update local.triad-workflow
+git status --short
+git rev-parse HEAD
+git branch -vv
 ```
 
-Orca 从原目录重新复制插件。同一来源且没有扩大访问范围时会沿用批准。新增权限、命令、快捷键或面板、提升执行级别或更换来源都可能要求重新批准。更新后用 `orca plugin list` 复查。需要同步技能和 Bot 模板时，先对比本地修改，再重新预览和应用 bootstrap。
+确认后运行 `git pull --ff-only`。若分支已分叉，请停下核对本地提交。核对新提交和文件差异，确认可信后重跑快速开始中的 CLI 验证。独立 CLI 直接使用当前目录的代码。装过插件的用户还需重新检查并更新本机副本。
+
+```sh
+orca plugin inspect ./plugin --json
+orca plugin update local.triad-workflow --environment local
+orca plugin list --environment local
+```
+
+同来源且没有扩大访问范围的更新可能沿用批准。若要求重新授权，先核对变更。不要为更新插件重跑 bootstrap。
+
+要回退代码，在干净的原克隆目录执行 `git switch --detach <旧提交号>`，将占位符换成记录的提交号。重复 CLI 验证，已安装插件时也重复上面三条命令。回到新版用 `git switch main` 并再次验证和更新。切换代码不会恢复偏好或任务数据。
+
+### 卸载
+
+仅使用独立 CLI 时，关闭当前终端即可停用临时变量。确认克隆目录没有待保留的修改，也没有插件更新或启动脚本依赖它，再自行移走。使用插件时，先备份需要的数据。以下命令会删除该插件的文件、批准和 Orca 管理的插件数据。
+
+```sh
+orca plugin uninstall local.triad-workflow --environment local
+orca plugin list --environment local
+```
+
+插件卸载会保留独立的 `~/.orca-workflow/` 数据、外部技能和 Bot 文件。做过本机迁移的用户请先看[如何恢复本机配置](#恢复本机配置)。
+
+## 常见问题
+
+| 症状 | 处理方式 |
+| --- | --- |
+| `orca` 找不到或连接失败 | 确认 Orca Desktop 已启动并使用同一台机器的 IDE CLI。Linux 检查 `ORCA_CLI_COMMAND`。在安装时要传入 Orca 主机可读的绝对目录。 |
+| 提示清单无效或批准失效 | 从仓库根目录运行 `orca plugin validate ./plugin --json`，核对 Orca 版本、插件子目录和文件变化，再重新 inspect。 |
+| 源码启动时报 TypeScript 错误 | 检查 `node --version`。使用 Node ≥ 26，或按快速开始改用已随仓库分发的 JavaScript 入口。 |
+| DSH 缺少密钥 | 核对所选路由和 Orca 进程可见的凭据。只有 DSH Helper 在启动前明确不可用时才自动回退到 Codex。普通 Research 或 DUO Dev 需要修复凭据，或在 CUSTOM 重新分配代理。 |
+| 显示的模式与预期不同 | 分开使用 `--workspace "$PWD"` 和 `--bot lead` 查询 `mode show --json`。检查生效范围和覆盖来源，必要时在侧栏恢复继承。 |
+| 侧栏提示「工作区身份冲突」 | 核对工作区 ID、实际目录和 Bot 映射，重新聚焦后刷新。冲突期间只显示全局默认，隐藏工作区活动，暂停本地保存、重置和 Bot 同步。 |
+| 已保存的模型不支持某个 effort | 派工会尝试较低的可用档位或模型默认值。显式传入不支持的 `--effort` 会报错。用 `orca-wf models` 查询可选项。模型本身已下架时请重新选择。 |
+| PowerShell 找不到命令或路径被拆开 | 检查 `PATH`，可直接用 `orca-wf.cmd`。含空格的路径加双引号，长目标可用 `--goal-file` 指向 UTF-8 文件。若侧栏找不到 Node，请检查桌面应用可见的 `PATH` 和 Node 安装位置。 |
+| 代理崩溃或连接中断 | 运行 `orca-wf status --full --json`，用其中的 `dispatchId` 查询 `orca orchestration worker-show --dispatch <dispatchId> --json`。核对工作树、变更和写入归属。对已确认退出且失败或仅有退出证据的活跃 Dev、Research、Sub-research、Review 任务使用 `orca-wf resume <task-id>`。恢复必须沿用原生任务 ID，并返回新的派发 ID。Sub-research 的父 Dev 必须活跃且未冻结。审阅快照变更后，先停止旧审阅再重新派审。仍在运行、用户取消或退出不明时不要重启。冻结任务先按[恢复指南](cli/README.md#recover-a-worker-or-reservation)核查。 |
+| `dispatch_input` 阶段出现 `startFailed` | CLI 最多自动重试两次。Antigravity 在验证结束后、首次启动前及每次重试前预热当前工作区模型目录，单次最多 8 秒。每次释放残留终端前都会核对预约、工作树和派发归属。释放须有明确回执，再由 `worker-show` 确认同一终端已释放、已退出且没有输入送达或执行记录。三次启动均失败且清理确认后，CLI 记录 `start-failed-clean` 并撤销本次预约。只有首次派工失败才释放新建的写锁。证据矛盾或不明时保留归属并冻结。 |
+
+## 可选的本机配置
+
+### 同步技能、守卫和 Bot 模板
+
+仅在需要这些组件时使用 Node ≥ 26 和 Orca CLI。此步骤会改动多个用户目录。首次运行和每次重跑都先预览，逐一检查 `bin`、`sync`、`souls` 和 `staged`，另存同名文件的本地定制。
+
+```sh
+node scripts/bootstrap.mjs --dry-run
+```
+
+确认可以覆盖后才执行 `node scripts/bootstrap.mjs --apply`。它不会安装或批准插件，也不会修改 shell 配置。
+
+bootstrap 的 `--apply` 调用 Orca 校验插件，在首次写入各目标前把原状保存在 `~/.orca-workflow/before-bootstrap/`。开发用的 `orca plugin types` 会改变插件目录内容和指纹，请在[开发副本](plugin/README.md#develop)中单独运行。bootstrap 只同步以下内容。
+
+- 在 `~/.orca-workflow/bin/` 生成指向**当前仓库源码**的 `orca-wf` 启动脚本。Windows 文件名为 `orca-wf.cmd`。请保留仓库位置。
+- 把 `orca-triad-workflow`、`context-governance`、`tokless-shared` 同步到 `~/.agents/skills/`，把 `triad-local-guard` 放到 `~/.gemini/config/plugins/`。启用守卫见下方可选迁移。
+- 写入 [lead 指令](assets/bots/lead/SOUL.md)，暂存 [scholar 模板](assets/bots/scholar/SOUL.md) 到 `~/.orca-workflow/templates/scholar/SOUL.md`。若 `~/.orca/bots/scholar/` 已存在，也更新其 `SOUL.md`。保留 `MEMORY.md`，不会自动创建 Bot。需要 scholar 时，在 Bot 聊天中按输出 `next` 提议创建，确认后重跑 bootstrap。
+
+将启动脚本目录加入当前终端的 `PATH`。长期使用可把对应设置写入自己的 shell 配置，并确保执行任务的 Orca 会话也能访问它。
+
+**Windows PowerShell**
+
+```powershell
+$env:Path = "$HOME\.orca-workflow\bin;$env:Path"
+orca-wf --help
+```
+
+**macOS / Linux**
+
+```sh
+export PATH="$HOME/.orca-workflow/bin:$PATH"
+orca-wf --help
+```
+
+### 可选 · 启用 AGY 守卫并迁移旧配置
+
+仅在完成 bootstrap 且需要切换本机配置时运行 [cutover](scripts/cutover.mjs)。先停止相关任务并关闭配置编辑器。下例**保留全局 Zotero**。逐项检查预览的 `archive` 和 `update`，确认后再应用并记下输出的 `backup` 路径。
+
+```sh
+node scripts/cutover.mjs --dry-run --keep-global-zotero
+```
+
+确认后执行 `node scripts/cutover.mjs --apply --keep-global-zotero`。
+
+- 有改动时，脚本在 `~/.orca-workflow/backups/` 建立带时间戳的快照，纳入 bootstrap 保存的原件。它启用 AGY 的 `triad-local-guard`，停用并归档旧插件 `dsh-cop`、`codex-orchestrator`、`dsh-routing`，归档旧技能 `cop`、`cop-dsh`、`cop-off`、`cop-team`、`dsh-direct`。它还停用 Codex 的 `dsh-orchestrator@local-plugins`，移除调用 `pre_dsh_send_hook.py` 的钩子。
+- 如需把全局 `zotero-mcp` 移交 scholar，预览和应用时都去掉 `--keep-global-zotero`。没有 scholar 时保留全局配置，其他迁移继续。工具无法验证时检查 `warning`，切换可能已跳过。必须迁移成功时改用互斥的 `--require-zotero-migration`。完成后重新加载 AGY 和 Codex。
+- 部署脚本默认预览，`--dry-run` 优先于 `--apply`。**只有 cutover 生成的快照可供 rollback 使用**。仅运行 bootstrap 时，请保留原件和自己的备份。
+
+### 检查可选组件
+
+`node scripts/doctor.mjs` 会读取本机配置、检查代理和钩子、查询插件与 Bot，并探测 Zotero 地址。仅在需要这些检查时运行。未安装可选组件时可能返回 `healthy: false`，请按 `checks` 逐项核对。当前没有 `orca-wf doctor` 子命令。
 
 ### 恢复本机配置
 
@@ -318,33 +356,15 @@ Orca 从原目录重新复制插件。同一来源且没有扩大访问范围时
 
 ```sh
 node scripts/rollback.mjs --dry-run
-node scripts/rollback.mjs --apply
 ```
+
+确认后执行 `node scripts/rollback.mjs --apply`。
 
 [rollback](scripts/rollback.mjs) 校验快照后恢复原文件、整体替换受管目录、移除原先不存在的目标，并核对迁移新增的 Zotero 工具后再解除关联。它保留 Bot 记录、`MEMORY.md` 和已安装的 Orca 插件。若提示 `No snapshot found`，请勿用无关快照覆盖。只运行过 bootstrap 时，对照 `~/.orca-workflow/before-bootstrap/manifest.json` 的 `file` 和 `existed` 字段，按 `id` 从同目录找回原件。原先不存在的目标请先核实是否含有新内容。重新加载客户端并再次体检。
 
-### 卸载插件
-
-```sh
-orca plugin uninstall local.triad-workflow
-orca plugin list
-```
-
-卸载会删除 Orca 管理的插件文件、批准和插件数据。独立工作流目录与 shell 的 `PATH` 设置需另行处理。确认无需恢复后再清理自己的备份。
-
-## 常见问题
-
-| 症状 | 处理方式 |
-| --- | --- |
-| DSH 缺少密钥 | 核对所选路由和 Orca 进程可见的凭据。只有 DSH Helper 在启动前明确不可用时才自动回退到 Codex。普通 Research 或 DUO Dev 需要修复凭据，或在 CUSTOM 重新分配代理。 |
-| 显示的模式与预期不同 | 分开使用 `--workspace "$PWD"` 和 `--bot lead` 查询 `mode show --json`。检查生效范围和覆盖来源，必要时在侧栏恢复继承。 |
-| 侧栏提示「工作区身份冲突」 | 核对工作区 ID、实际目录和 Bot 映射，重新聚焦后刷新。冲突期间只显示全局默认，隐藏工作区活动，暂停本地保存、重置和 Bot 同步。 |
-| 已保存的模型不支持某个 effort | 派工会尝试较低的可用档位或模型默认值。显式传入不支持的 `--effort` 会报错。用 `orca-wf models` 查询可选项。模型本身已下架时请重新选择。 |
-| PowerShell 找不到命令或路径被拆开 | 检查 `PATH`，可直接用 `orca-wf.cmd`。含空格的路径加双引号，长目标可用 `--goal-file` 指向 UTF-8 文件。若侧栏找不到 Node，可将 `ORCA_WF_NODE` 设为 Node 可执行文件的绝对路径。 |
-| 代理崩溃或连接中断 | 运行 `orca-wf status --full --json`，用其中的 `dispatchId` 查询 `orca orchestration worker-show --dispatch <dispatchId> --json`。核对工作树、变更和写入归属。对已确认退出且失败或仅有退出证据的活跃 Dev、Research、Sub-research、Review 任务使用 `orca-wf resume <task-id>`。恢复必须沿用原生任务 ID，并返回新的派发 ID。Sub-research 的父 Dev 必须活跃且未冻结。审阅快照变更后，先停止旧审阅再重新派审。仍在运行、用户取消或退出不明时不要重启。冻结任务先按[恢复指南](cli/README.md#recover-a-worker-or-reservation)核查。 |
-| `dispatch_input` 阶段出现 `startFailed` | CLI 最多自动重试两次。Antigravity 在验证结束后、首次启动前及每次重试前预热当前工作区模型目录，单次最多 8 秒。每次释放残留终端前都会核对预约、工作树和派发归属。释放须有明确回执，再由 `worker-show` 确认同一终端已释放、已退出且没有输入送达或执行记录。三次启动均失败且清理确认后，CLI 记录 `start-failed-clean` 并撤销本次预约。只有首次派工失败才释放新建的写锁。证据矛盾或不明时保留归属并冻结。 |
-
 ## 仓库导航
+
+开发与验证另需 npm、Python 3 和 Orca IDE CLI。仅在信任代码后，从仓库根目录依次运行 `npm test` 和 `npm run test:plugin`。前者先核对随包 CLI，再测试命令、守卫和运维脚本。后者调用 `orca plugin test`，在 Linux 只有 `orca-ide` 时请直接用 `"$ORCA_CLI_COMMAND" plugin test ./plugin --json`。PowerShell 若限制 npm 脚本可用 `npm.cmd`。
 
 | 目录 | 内容 |
 | --- | --- |

@@ -1,19 +1,32 @@
 # orca-wf
 
-Run with Node 26 inside the intended Orca coordinator workspace. Orca resolves
+For [standalone use](../README.md#独立-cli), run the bundled JavaScript entry
+from the repository root with Node 22, 24 or 26. No plugin installation or npm
+dependencies are required.
+
+```sh
+node ./plugin/bundled/cli/bin/orca-wf.mjs --help
+node ./plugin/bundled/cli/bin/orca-wf.mjs status --workspace "$PWD" --json
+```
+
+In the examples, replace `orca-wf` with `node` and the quoted absolute path
+to that entry if you have no launcher. The source entry and bootstrap launcher
+require Node ≥ 26. Run dispatch commands inside the intended Orca coordinator
+workspace with the desktop app running and your chosen agents signed in. Orca resolves
 the current worktree against that coordinator. The CLI uses the absolute
 task cwd for local checks and worker starts. If any workspace is frozen,
 it runs `orca worktree current` from the coordinator directory before using
 an explicit or default `current`. It starts the worker with the verified path
 only if the target matches the requested workspace. ORCA_CLI_COMMAND may
-point to an executable. All Orca calls select the local environment.
+point to an executable. On Linux, use the Orca IDE CLI (`orca-ide` outside
+Orca terminals). All Orca calls select the local environment.
 
 See the [roadmap](../docs/ROADMAP.md) for known limitations and proposed extensions to `advance` and `sync`.
 
 ```sh
-node ./cli/bin/orca-wf.mjs --help
 orca-wf mode set team --workspace "$PWD"
 orca-wf dispatch dev --cwd "$PWD" --task example --goal "Fix the parser" --writable src tests
+# Wait for the developer to settle.
 orca-wf dispatch review --dev-task example --criteria "Check missing inputs"
 # Wait for the reviewer to settle.
 orca-wf finish example --json
