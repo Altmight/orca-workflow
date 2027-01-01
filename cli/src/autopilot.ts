@@ -5,12 +5,13 @@ import { dispatch, type CollaborationFor } from './dispatch.ts'
 import { readReviewPages } from './finish.ts'
 import {
   classifyWorkerFailure, ConfirmedStartFailure, orcaCli, retryConfirmed, settlement,
-  showWorker, type Adapter, type WorkerFailureKind
+  recoveryHints, type Adapter, type WorkerFailureKind
 } from './orca-adapter.ts'
 import { resume } from './resume.ts'
 import { finish, latestReview } from './review.ts'
-import { authorize, packet, rework, unlockCommand, type ReworkPacket } from './rework.ts'
-import { activeDev, available, isFrozen, task, transaction, type Task } from './state.ts'
+import { authorize, packet, repeatedFailure, repeatedMessage, rework, unlockCommand, type ReworkPacket } from './rework.ts'
+import { activeDev, available, isFrozen, retainRecoveryVeto, task, transaction, type Task } from './state.ts'
+import { showTrackedWorker, WorkerCancellation } from './recovery.ts'
 import { retireHelpers } from './sub-helper.ts'
 import { afterVerification, GateFailure } from './verification.ts'
 
@@ -84,9 +85,9 @@ function waitForWorker(worker: Task, stageTimeoutSec: number, overallDeadline: n
   const cap = Math.max(pollMs, timing.maxPollIntervalMs ?? Math.min(pollMs * 5, 5000))
   let delay = Math.min(pollMs, cap)
   for (;;) {
-    let shown: ReturnType<typeof showWorker>
+    let shown: ReturnType<typeof showTrackedWorker>
     try {
-      shown = showWorker(call, worker, { now, sleep, deadline: stageDeadline })
+      shown = showTrackedWorker(call, worker, { now, sleep, deadline: stageDeadline })
     } catch (error) {
       if (now() >= stageDeadline) return { kind: 'timeout' as const, overall: now() >= overallDeadline }
       return { kind: 'error' as const, error }
@@ -116,6 +117,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
   const iso = () => new Date(now()).toISOString()
 
   let rounds = 0
+  let item: string | undefined
   let devAgent = ''
   let reviewAgent: string | undefined = o['review-agent']
   const triedDevAgents = new Set<string>()
@@ -142,7 +144,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
 
   function result(action: AutopilotAction, summary: string, extra: Record<string,unknown> = {}) {
     return {
-      id, action, rounds, devAgent, reviewAgent, switches, history, summary, ...extra,
+      id, item, action, rounds, devAgent, reviewAgent, switches, history, summary, ...extra,
       text: id + ' autopilot ' + action + ' (rounds=' + rounds +
         (devAgent ? ', dev=' + devAgent : '') +
         (reviewAgent ? ', review=' + reviewAgent : '') +
@@ -163,6 +165,11 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
 
   function runRework(currentDev: Task, advice: ReworkPacket, override: AgentOverride, forceFresh: boolean,
     initialPendingSwitch?: PendingSwitch) {
+    if (repeatedFailure(currentDev,advice,autoAuthorize)) {
+      const detail = {reason:'repeated_failure',reviewTask:advice.reviewTask,gateReason:advice.gateReason}
+      record('blocked',detail)
+      return {ok:false as const,response:result('blocked',repeatedMessage,detail)}
+    }
     const buildOpts = (ov: AgentOverride, fresh: boolean) => cleanOptions({}, {
       criteria: o.criteria,
       escalate: o.escalate,
@@ -202,6 +209,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
             authorize(id, gate.gateId, 'autopilot-authorize', call)
             record('auto_authorize', { gateId: gate.gateId, reason: 'autopilot-authorize' })
             active = transaction(s => activeDev(s, id))
+            advice = packet(active,advice)
             continue
           }
           const cmd = gate.suggestedCommand ?? unlockCommand(active)
@@ -257,6 +265,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
       return { dev }
     })
     const { dev } = snapshot
+    item = dev.item
     devAgent = dev.agent
     triedDevAgents.add(dev.agent)
     const resolvedCollab = collaborationFor(dev.workspace, dev)
@@ -293,6 +302,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
 
     const review = snapshot.review
     if (review) {
+      let shown: ReturnType<Adapter> | undefined
       reviewAgent = review.agent
       if (review.dispatchId !== lastReviewDispatchId) {
         lastReviewDispatchId = review.dispatchId
@@ -307,8 +317,9 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
         }
         if (waited.kind === 'error') {
           const detail = waited.error instanceof Error ? waited.error.message : String(waited.error)
-          record('blocked', { stage: 'review', reviewTask: review.id, reason: 'worker_unverifiable', detail })
-          return result('blocked', detail, { stage: 'review', reviewTask: review.id, reason: 'worker_unverifiable' })
+          const reason = waited.error instanceof WorkerCancellation ? 'review_cancelled' : 'worker_unverifiable'
+          record('blocked', { stage: 'review', reviewTask: review.id, reason, detail })
+          return result('blocked', detail, { stage: 'review', reviewTask: review.id, reason })
         }
         if (waited.outcome.status !== 'succeeded') {
           const preCheck = classifyWorkerFailure(waited.shown)
@@ -317,6 +328,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
           const failure = pages ? classifyWorkerFailure(waited.shown, pages) : preCheck
           record('review_failed', { reviewTask: review.id, kind: failure.kind, detail: failure.detail })
           if (failure.kind === 'cancelled' || failure.retryBlocked) {
+            if (failure.kind === 'cancelled') retainRecoveryVeto(review,{...recoveryHints(waited.shown),cancelled:true})
             return result('blocked', 'Review worker cancelled: ' + (failure.detail || waited.outcome.reason), {
               reason: 'review_cancelled', reviewTask: review.id
             })
@@ -375,12 +387,13 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
           const reason = effectiveKind === 'other' || effectiveKind === 'none' ? 'review_failed' : effectiveKind
           return result('blocked', failure.detail || waited.outcome.reason, { reason, reviewTask: review.id })
         }
+        shown = waited.shown
       }
 
       let finished
       try {
         const finishOpts = cleanOptions(o, { 'auto-rework': undefined })
-        finished = finish(id, finishOpts, call, { dev, review }, hostCall)
+        finished = finish(id, finishOpts, call, { dev, review, shown }, hostCall)
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
         record('finish_failed', { reviewTask: review.id, detail })
@@ -389,7 +402,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
       record('review_finished', { reviewTask: review.id, verdict: finished.verdict, action: finished.action })
       if (finished.verdict === 'pass') {
         return result('accepted', finished.summary, {
-          reviewTask: review.id, verdict: 'pass', checks: finished.checks
+          reviewTask: review.id, verdict: 'pass', checks: finished.checks, verification:finished.verification
         })
       }
       if (finished.verdict === 'blocked') {
@@ -405,7 +418,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
       }
       const advice = packet(dev, {
         source: 'review', reviewTask: review.id, summary: finished.summary,
-        violations: finished.violations, checks: finished.checks
+        violations: finished.violations, checks: finished.checks, baselineSha:review.baseline?.sha256
       })
       retireHelpers(call, review.id)
       const latestDev = transaction(s => activeDev(s, id))
@@ -440,8 +453,9 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
     }
     if (waited.kind === 'error') {
       const detail = waited.error instanceof Error ? waited.error.message : String(waited.error)
-      record('blocked', { stage: 'dev', dispatchId: dev.dispatchId, reason: 'worker_unverifiable', detail })
-      return result('blocked', detail, { stage: 'dev', dispatchId: dev.dispatchId, reason: 'worker_unverifiable' })
+      const reason = waited.error instanceof WorkerCancellation ? 'dev_cancelled' : 'worker_unverifiable'
+      record('blocked', { stage: 'dev', dispatchId: dev.dispatchId, reason, detail })
+      return result('blocked', detail, { stage: 'dev', dispatchId: dev.dispatchId, reason })
     }
     if (waited.outcome.status !== 'succeeded') {
       const preCheck = classifyWorkerFailure(waited.shown)
@@ -450,6 +464,7 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
       const failure = pages ? classifyWorkerFailure(waited.shown, pages) : preCheck
       record('dev_failed', { dispatchId: dev.dispatchId, kind: failure.kind, detail: failure.detail })
       if (failure.kind === 'cancelled' || failure.retryBlocked) {
+        if (failure.kind === 'cancelled') retainRecoveryVeto(dev,{...recoveryHints(waited.shown),cancelled:true})
         return result('blocked', 'Dev worker cancelled: ' + (failure.detail || waited.outcome.reason), {
           reason: 'dev_cancelled', dispatchId: dev.dispatchId
         })
@@ -543,8 +558,9 @@ export function autopilot(input: ReturnType<typeof parse>, config: RuntimeConfig
         const current = afterVerification(dev)
         const advice = packet(current, {
           source: 'pre_review_gate', gateReason, summary: error.message,
-          violations, verifyFailure: verifySummary,
-          checks: current.verifyCmd && verifySummary !== undefined ? [current.verifyCmd] : []
+          violations, verifyFailure: verifySummary, baselineSha:error.baselineSha,
+          verifyExit:verifySummary !== undefined ? current.verifyResult?.exitCode : undefined,
+          checks: verifySummary !== undefined ? ['verifyCmd'] : []
         })
         const rw = runRework(current, advice, devOverride, false)
         if (!rw.ok) return rw.response

@@ -231,6 +231,8 @@ orca-wf dispatch dev --cwd "$PWD" --task demo-doc --goal "仅新增 docs/triad-d
 
 这里允许 Dev 改动 `docs/`，实际目标只有一个文件。验证命令会在工作树中执行，请只使用可信命令。此处检查 CLI 是否同步，文档内容由审阅者核对。
 
+修复缺陷时，给出最小复现、预期和实际行为、测试位置及修复前后的退出码。已运行同一条验证命令且失败时，可用 `--before-exit 1` 记录实际退出码为 1 的结果。无法复现就说明原因。高风险改动加 `--high-risk`，让开发者和审阅者核对调用方、数据格式及打包产物，区分已验证的范围与剩余风险。
+
 ### 3. Dev 可选用轻量 Helper
 
 以下命令仅由**仍在执行的 Dev** 按需运行。`--parent-task` 使用工作流任务 ID。需要只读检索时可运行以下命令。
@@ -270,9 +272,15 @@ orca-wf finish demo-doc --json
 - **想逐阶段自动推进**时，可用 `orca-wf advance demo-doc --wait --json` 代替上面的手动审阅与验收。每次只推进一个阶段。看到 `review_dispatched` 后再运行一次等待审阅并处理结论。不要重复派审。
 - **想无人值守跑完整个开发→审阅→返工→验收闭环**时，运行 `orca-wf autopilot demo-doc --max-rounds 6 --fallback-agent antigravity --review-fallback-agent antigravity --json`。它在单进程内轮询，按需执行预审阅门禁、独立只读审阅、返工（支持 `rework --agent <id>` 切代理且不泄漏旧代理模型 ID），并在确认退出后对 `usageLimitReached`、`notSignedIn` 或耗尽的 `startFailed` 执行单次无震荡回退。默认遇到 2/2 返工门禁会停下返回 `gate_required`，只有显式传入 `--auto-authorize` 才自动审批继续；绝不绕过 `writable_violation`、阻塞审阅或用户取消的 worker。
 - **审阅失败**时，根据实际反馈返工，例如 `orca-wf rework demo-doc --feedback "补充插件测试的检查范围" --json`（可加 `--agent antigravity|codex|dsh` 切换开发代理）。若重开会话时输入未送达且终端释放前后双读确认无残留，CLI 会自动预热目录（Antigravity）并单次回退到全新会话启动，记录 `reopen-start-failed-fallback`；清理不明或存在矛盾时仍冻结。返工后重新独立审阅。若结果为 `blocked`，先解决阻塞原因。
-- **Dev 崩溃或传输中断**时，先按下文核实退出状态，符合条件再运行 `orca-wf resume demo-doc --json`。`orca-wf stop` 在收到 `alreadySettled: true` 且 `worker-show` 确认无活终端/矛盾时干净释放锁不再误冻结。已验收的任务无需执行这些命令。
+- **Dev 崩溃或传输中断**时，先按下文核实退出状态，符合条件再运行 `orca-wf resume demo-doc --json`。用户已取消的任务禁止重启。即使 `orca-wf stop` 收到 `alreadySettled: true`，仍需核实工作树、进程退出、终端释放、后继派发与子任务。未审改动、待处理审阅或归属不明时保留写锁。目录缺失、Item 关闭均不会自动解锁。详见[恢复流程](cli/README.md#recover-a-worker-or-reservation)。
 
 更多示例见 [CLI 手册](cli/README.md)，包括[任务模板与依赖](cli/README.md#task-recipes-and-dependencies)、[返工授权](cli/README.md#rework-and-authorization)和[审阅结果格式](cli/README.md#finish-a-team-review)。
+
+## 长任务与匿名交接
+
+先用 `orca bot item list --link <ref>` 查重。调研和开发派工带上已有的 `--item <n>`，沿用同一 Item 跟踪审阅、返工、重试和结果。遇到 `repeated_failure` 时，核对未变化的快照和失败证据，给出新反馈后再返工。已有审阅在运行时，先等它完成或确认停止。
+
+scholar 只将共享工程问题交给 lead，学术判断留在 scholar。双方按[匿名交接模板](assets/skills/orca-triad-workflow/SKILL.md#bot-collaboration)用合成数据复现，执行 `orca-wf handoff check --file brief.json` 并人工检查实际内容。lead 用 `orca-wf handoff result --item <n> --file result.json` 核对验证结果、变更范围和剩余风险，再回填原 Item 并回复原消息。命令只做本地检查，不发信。
 
 ## 权限与本地数据
 

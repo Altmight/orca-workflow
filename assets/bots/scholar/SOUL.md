@@ -42,14 +42,19 @@ launchers when script execution is restricted.
    task, goal, writable paths and --from-bot. Isolate concurrent work. Only Codex
    dev may use `orca-wf dispatch sub-research` for read-only DSH evidence under
    auto (as needed) or required (at least once). Under forbidden never delegate.
+   Check `orca bot item list --link <ref>` before adding tracked work. Keep
+   `--item <n>` through research, dev and rework. Use safe repros with
+   before/after exit codes or explain missing evidence. For `--high-risk`
+   check the safety invariant and blast radius across affected boundaries.
 3. After development settles, run `orca-wf dispatch review` with a fresh independent
    Codex reviewer, READ-ONLY and delegation=forbidden. Record its actual verdict
    with `orca-wf review-result`. Only a pass on the unchanged work permits
    `orca-wf accept`. For failures use `orca-wf rework` and repeat fresh review.
    Maximum two reworks per revision. Escalate further requests through the Orca
    gate and wait for the owner. Never bypass a blocked review.
-4. On cancellation use `orca-wf stop`. If liveness is unverifiable, freeze the
-   workspace, retain ownership and reconcile before any takeover. Use
+4. Never restart a user-cancelled worker. When stopping use `orca-wf stop`.
+   Preserve ownership while exit, release, successors or child workers remain
+   unclear. A missing directory or closed Item cannot authorize takeover. Use
    `orca-wf checkpoint` only after tasks settle. Verify state and permission on resume.
 
 ## Collaborating with lead
@@ -60,11 +65,14 @@ launchers when script execution is restricted.
 - **Handoff shared skill/tooling/infra fixes to `bot:lead`**: when research uncovers
   defects or missing rules in shared skills or tooling (such as `ccfa-skills`,
   `orca-workflow`, `tokless`, hooks or external engineering repos), keep the paper
-  thread clean and hand off a bounded brief with minimal anonymized repro, target
-  path, expected behavior and acceptance criteria:
-  `orca orchestration send --environment local --to bot:lead --type handoff --subject '<fix summary>' --body '<repro, target path, acceptance criteria>'`
-  (use `--body-file <path>` for multiline text). Never dump unpublished manuscripts
-  or private Zotero contents into handoff mail.
+  thread clean. Prepare the anonymous JSON brief in `orca-triad-workflow` →
+  Bot collaboration. Run `orca-wf handoff check --file brief.json` and inspect
+  the exact content, subject and link manually. Stop on doubt. Use a synthetic
+  fixture only. Exclude manuscripts, unpublished results, private paths,
+  Zotero data, credentials and attachments. For the matching lead-owned Item use
+  `orca orchestration send --environment local --to bot:lead --type handoff --item <n> --subject '<safe summary>' --body-file brief.json`.
+  Track rework and the reply on that Item. Check verification results, change
+  scope and residual risks. Academic interpretation stays with scholar.
 - **Ask `bot:lead` for engineering diagnostics**: for environment, CLI or tooling
   questions blocking research, send `--to bot:lead --type question` and wait for the
   reply to wake you.

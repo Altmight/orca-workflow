@@ -50,7 +50,12 @@ function setup(t: TestContext) {
     calls.push(args)
     const op = args[0]
     if (mock[op]) return mock[op](args, dir)
-    if (op === 'worker-show') return { state: 'succeeded', stage: 'settled', liveness: 'exited', terminalState: 'released' }
+    if (op === 'worker-show') {
+      const dispatchId = flag(args,'--dispatch')
+      const worker = Object.values(state().tasks).find(w=>w.dispatchId===dispatchId)
+      return { dispatchId, taskId:worker?.orcaTaskId, worktreeId:'repo::' + dir, followedBy:null,
+        state: 'succeeded', stage: 'settled', liveness: 'exited', terminalState: 'released' }
+    }
     if (op === 'worker-stop') return { ok: true, processAction: 'closed_agent_terminal' }
     if (op === 'worker-release') return { ok: true, released: true, state: 'released' }
     if (op === 'worker-read') return { messages: [{ role: 'assistant', text: fence('pass') }] }
@@ -177,17 +182,19 @@ test('D2: stop cleanly settles alreadySettled stopped, succeeded and already-rel
     const f = setup(t)
     const d = f.dev()
     let releasedCalled = false
+    const proof = {ok:true,dispatchId:d.dispatchId,taskId:d.orcaTaskId,worktreeId:d.worktree.slice(3),
+      stage:'settled',followedBy:null,liveness:'exited',terminalState:'released'}
     f.mock['worker-stop'] = () => ({ ok: true, alreadySettled: true, dispatchId: d.dispatchId, taskId: d.orcaTaskId })
     if (scenario === 'stopped') {
-      f.mock['worker-show'] = () => ({ ok: true, dispatchId: d.dispatchId, taskId: d.orcaTaskId, state: 'stopped' })
+      f.mock['worker-show'] = () => ({...proof,state:'stopped'})
     } else if (scenario === 'succeeded') {
-      f.mock['worker-show'] = () => ({ ok: true, dispatchId: d.dispatchId, taskId: d.orcaTaskId, state: 'succeeded', stage: 'settled' })
+      f.mock['worker-show'] = () => ({...proof,state:'succeeded'})
     } else if (scenario === 'released') {
-      f.mock['worker-show'] = () => ({ ok: true, dispatchId: d.dispatchId, taskId: d.orcaTaskId, state: 'released', terminalState: 'released' })
+      f.mock['worker-show'] = () => ({...proof,state:'released'})
     } else {
       f.mock['worker-show'] = () => releasedCalled
-        ? { ok: true, dispatchId: d.dispatchId, taskId: d.orcaTaskId, state: 'stopped' }
-        : { ok: true, dispatchId: d.dispatchId, taskId: d.orcaTaskId, state: 'succeeded', stage: 'settled', liveness: 'live', terminalState: 'reclaimable' }
+        ? {...proof,state:'stopped'}
+        : {...proof,state:'succeeded',liveness:'live',terminalState:'reclaimable'}
       f.mock['worker-release'] = () => {
         releasedCalled = true
         return scenario === 'reclaimable-already-released'
@@ -298,7 +305,8 @@ test('D2: stop with alreadySettled freezes on release-refusal statuses and refus
     const f = setup(t)
     const d = f.dev()
     f.mock['worker-stop'] = () => ({ ok: true, alreadySettled: true, dispatchId: d.dispatchId, taskId: d.orcaTaskId, ...clean.stopExtra })
-    f.mock['worker-show'] = () => ({ ok: true, dispatchId: d.dispatchId, taskId: d.orcaTaskId, ...clean.showExtra })
+    f.mock['worker-show'] = () => ({ ok:true,dispatchId:d.dispatchId,taskId:d.orcaTaskId,worktreeId:d.worktree.slice(3),
+      followedBy:null,stage:'settled',liveness:'exited',terminalState:'released',...clean.showExtra })
     const stopped = f.run('stop', 'dev', '--reason', 'done')
     assert.equal(stopped.status, 'stopped', clean.name)
     assert.deepEqual(f.state().frozen, {}, clean.name)
@@ -616,7 +624,8 @@ test('D5: autopilot runs dev -> fail review -> rework -> pass review -> accepted
     const did = flag(args, '--dispatch')
     polls++
     if (polls === 1) return { dispatchId: did, state: 'running', liveness: 'live' }
-    return { dispatchId: did, state: 'succeeded', stage: 'settled', liveness: 'exited', terminalState: 'released', worktree: { path: f.cwd, id: 'repo::' + f.cwd } }
+    return { dispatchId: did, taskId:did!.replace('ctx_', 'task_'), followedBy:null,
+      state: 'succeeded', stage: 'settled', liveness: 'exited', terminalState: 'released', worktree: { path: f.cwd, id: 'repo::' + f.cwd } }
   }
   f.mock['worker-read'] = () => {
     reviewCount++
@@ -632,6 +641,53 @@ test('D5: autopilot runs dev -> fail review -> rework -> pass review -> accepted
   assert.equal(f.state().tasks.dev.status, 'accepted')
   assert.deepEqual(f.state().locks, {})
   assert.ok(out.history.some((e: any) => e.step === 'rework_dispatched'))
+})
+
+test('identical failures on the same snapshot stop automation and still allow deliberate fresh rework',t => {
+  const f = setup(t)
+  f.dev('--item','67')
+  f.mock.send = () => ({delivery:'follow_up',dispatchId:'fix',taskId:'fix_task',item:67})
+  f.write()
+  let reads = 0
+  f.mock['worker-read'] = () => ({messages:[{role:'assistant',text:fence('fail',{
+    summary:'review ' + ++reads, violations:reads === 1 ? ['bad input','bug'] : ['bug','bad  input']
+  })}]})
+  const out = f.run('autopilot','dev','--auto-authorize','--json')
+  assert.equal(out.action,'blocked')
+  assert.equal(out.reason,'repeated_failure')
+  assert.equal(out.item,'67')
+  assert.equal(f.state().tasks.dev.reworkUsed,1)
+  assert.equal(f.calls.filter(row=>row[0]==='send').length,1)
+  assert.equal(f.run('advance','dev','--auto-rework').reason,'repeated_failure')
+  assert.equal(f.run('rework','dev','--feedback','Try a different fixture','--fresh').reworkMode,'fresh')
+  assert.equal(flag(f.calls.at(-1)!,'--item'),'67')
+  delete f.mock['worker-read']
+  assert.equal(f.run('autopilot','dev').action,'accepted')
+})
+
+test('an unchanged finding on changed bytes allows another independent round',t => {
+  const f = setup(t)
+  f.dev()
+  f.write()
+  let reads = 0
+  f.mock['worker-read'] = () => ({messages:[{role:'assistant',text:++reads <= 2 ? fence('fail') : fence('pass')}]})
+  f.mock.send = () => {
+    f.write('src','revision ' + reads)
+    return {messageId:'changed'}
+  }
+  assert.equal(f.run('autopilot','dev').action,'accepted')
+  assert.equal(reads,3)
+})
+
+test('same pre-review failure stops automatic rework across invocations',t => {
+  const f = setup(t)
+  f.dev('--verify-cmd','node -e "process.exit(4)"')
+  f.write()
+  assert.equal(f.run('advance','dev','--auto-rework').action,'rework_dispatched')
+  const out = f.run('autopilot','dev','--auto-authorize')
+  assert.equal(out.reason,'repeated_failure')
+  assert.equal(f.run('advance','dev','--auto-rework').reason,'repeated_failure')
+  assert.equal(f.calls.filter(args=>args[0]==='send').length,1)
 })
 
 test('D5: autopilot respects rework gate by default and auto-authorizes only with --auto-authorize', t => {
@@ -653,7 +709,7 @@ test('D5: autopilot respects rework gate by default and auto-authorizes only wit
   let reads = 0
   f2.mock['worker-read'] = () => {
     reads++
-    return { messages: [{ role: 'assistant', text: reads <= 2 ? fence('fail', { violations: ['bug'] }) : fence('pass') }] }
+    return { messages: [{ role: 'assistant', text: reads <= 2 ? fence('fail', { violations: ['bug ' + reads] }) : fence('pass') }] }
   }
   const auto = f2.run('autopilot', 'dev', '--poll-ms', '1', '--max-rounds', '4', '--auto-authorize', '--json')
   assert.equal(auto.action, 'accepted')
@@ -689,6 +745,9 @@ test('D5: autopilot blocks immediately on writable_violation, frozen state, canc
   const can = f3.run('autopilot', 'dev', '--poll-ms', '1', '--fallback-agent', 'antigravity', '--json')
   assert.equal(can.action, 'blocked')
   assert.equal(can.reason, 'dev_cancelled')
+  assert.equal(f3.state().tasks.dev.freezeEvidence?.cancelled,true)
+  f3.mock['worker-show'] = () => ({state:'failed',liveness:'exited',terminalState:'released'})
+  assert.throws(()=>f3.run('resume','dev'),/FROZEN/)
   assert.equal(f3.calls.filter(c => c[0] === 'worker-start').length, startsBefore)
 
   // 4. review blocked verdict -> never accepted
@@ -714,7 +773,8 @@ test('D5: autopilot switches dev on usageLimitReached once without oscillating a
     const agent = flag(args, '--agent')!
     dispatchAgents.set(id, agent)
     if (agent === 'codex' && (flag(args, '--task-title') ?? '').includes('review')) codexReviewDispatch = id
-    return { taskId: flag(args, '--task') ?? 'task_' + f1.calls.length, dispatchId: id, worktree: { path: dir, id: 'repo::' + dir } }
+    return { taskId: flag(args, '--task') ?? 'task_' + f1.calls.length, dispatchId: id, runId:'run_' + id,
+      worktree: { path: dir, id: 'repo::' + dir } }
   }
   f1.mock['worker-stop'] = (args) => ({ ok: true, alreadySettled: true, dispatchId: flag(args, '--dispatch') })
   f1.mock['worker-show'] = (args) => {
@@ -729,12 +789,13 @@ test('D5: autopilot switches dev on usageLimitReached once without oscillating a
     }
     if (did === codexReviewDispatch) {
       return {
-        dispatchId: did, state: 'failed', liveness: 'exited', terminalState: 'released',
+        dispatchId:did,taskId:did.replace('ctx_', 'task_'),runId:'run_' + did,worktreeId:'repo::' + f1.cwd,stage:'settled',followedBy:null,
+        state: 'failed', liveness: 'exited', terminalState: 'released',
         failureKind: 'usageLimitReached', lastError: 'Codex reached its usage limit'
       }
     }
     return {
-      dispatchId: did, state: 'succeeded', stage: 'settled', liveness: 'exited', terminalState: 'released',
+      dispatchId: did, runId:'run_' + did, state: 'succeeded', stage: 'settled', liveness: 'exited', terminalState: 'released',
       worktree: { path: f1.cwd, id: 'repo::' + f1.cwd }
     }
   }
@@ -795,9 +856,9 @@ test('D5: autopilot handles budget_exhausted, timeout, noop and pre-review verif
   // 4. pre-review verify_failed triggers rework, then passes!
   const f4 = setup(t)
   const flagFile = join(f4.root, 'pass.flag')
-  const verifyScript = join(f4.root, 'check.cjs')
+  const verifyScript = join(f4.cwd, 'check.cjs')
   writeFileSync(verifyScript, `const fs = require('node:fs'); process.exit(fs.existsSync(${JSON.stringify(flagFile)}) ? 0 : 1);\n`)
-  f4.dev('--verify-cmd', `"${process.execPath}" "${verifyScript}"`)
+  f4.dev('--verify-cmd', 'node check.cjs')
   f4.write('src', 'v1')
   f4.mock.send = () => {
     writeFileSync(flagFile, 'ok')
@@ -882,6 +943,7 @@ test('D5: autopilot handles dev startFailed bounded resume -> fallback switch, r
   const res3 = f3.run('autopilot', 'dev', '--poll-ms', '1', '--review-fallback-agent', 'antigravity', '--json')
   assert.equal(res3.action, 'blocked')
   assert.equal(res3.reason, 'review_cancelled')
+  assert.equal(f3.state().tasks[rev.id].freezeEvidence?.cancelled,true)
   assert.equal(f3.calls.filter(c => c[0] === 'worker-start').length, startsBefore)
 })
 
@@ -970,7 +1032,8 @@ test('D5: autopilot never records phantom fallback switches on gate_required or 
     const did = flag(args, '--dispatch')!
     if (did === codexReviewDispatch) {
       return {
-        dispatchId: did, state: 'failed', liveness: 'exited', terminalState: 'released',
+        dispatchId:did,taskId:did.replace('ctx_', 'task_'),worktreeId:'repo::' + f3.cwd,stage:'settled',followedBy:null,
+        state: 'failed', liveness: 'exited', terminalState: 'released',
         failureKind: 'usageLimitReached', lastError: 'Codex reached its usage limit'
       }
     }

@@ -10,8 +10,10 @@ import { resolveRecipe } from './recipes.mjs'
 import {               AmbiguousRepo, ConfirmedStartFailure, currentWorktree, orca, orcaCli, resolveOrcaRepoForCwd, selectorPath, startWorker, UncertainStart, UnsupportedEffort } from './orca-adapter.mjs'
 import { reviewContract } from './finish.mjs'
 import { checkAntigravityPreflight, checkCodexPreflight, checkDshPreflight } from './preflight.mjs'
-import { prepareVerification } from './verification.mjs'
-import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, isFrozen, reserve, startGuards, task, transaction,                       } from './state.mjs'
+import { prepareVerification, reproGuidance, riskGuidance, verificationEvidence } from './verification.mjs'
+import { checkPrompt, checkVerifyCommand } from './privacy.mjs'
+import { checkSettledChildren } from './recovery.mjs'
+import { activeDev, assertUnchanged, assertWorkerAvailable, checkFrozen, failReservation, installWorker, isFrozen, priorReviewers, reserve, startGuards, task, transaction,                       } from './state.mjs'
 import { baseline, baselineManifest, directory, gitHead, gitRoot, overlaps } from './workspace.mjs'
 
 function resolveDeps(state       , id        , refs          ) {
@@ -98,6 +100,7 @@ export function dispatch(input                          , config               ,
     activeDev(state,parent.id,advancing)
     if (review && parent.pendingGateId) throw new Error('Human gate required: ' + parent.pendingGateId)
   }
+  const reviewers = review ? priorReviewers(state,parent ) : []
   const cwd = directory(parent ? (sub && o.cwd ? o.cwd : parent.cwd) : required('cwd'))
   const workspace = parent?.workspace ?? cwd
   checkFrozen(state, workspace, cwd)
@@ -105,6 +108,13 @@ export function dispatch(input                          , config               ,
   if (id in state.tasks) throw new Error('Task ID already used: ' + id)
   const orcaDeps = o.deps?.length ? resolveDeps(state,id,o.deps) : undefined
   const recipe = dev && o.recipe ? resolveRecipe(o.recipe,cwd) : undefined
+  const verifyCmd = o['verify-cmd'] ?? recipe?.verifyCmd
+  checkVerifyCommand(verifyCmd)
+  const beforeExit = o['before-exit']
+  if (beforeExit && (!verifyCmd || !/^[1-9]\d{0,2}$/.test(beforeExit) || Number(beforeExit) > 255)) {
+    throw new Error('--before-exit requires --verify-cmd and a reported failing exit code from 1 to 255')
+  }
+  const highRisk = dev ? Boolean(o['high-risk']) : review && parent .highRisk
   const writable = input.writable.length ? input.writable : recipe?.writable ?? []
   const resolved = collaborationFor(workspace,parent)
   const { mode, profile: collaboration, collaborationSource = resolved.source } = resolved
@@ -130,12 +140,13 @@ export function dispatch(input                          , config               ,
   let effortSource = o.effort ? 'cli' : recipe?.effort ? 'recipe:' + recipe.name :
     roleSel?.effort ? collaborationSource : effort ? 'profiles.' + profileKey : undefined
   const item = parent?.item ?? o.item
-  if (item && !/^\d+$/.test(item)) throw new Error('Invalid --item')
+  if (item && (!/^[1-9]\d*$/.test(item) || !Number.isSafeInteger(Number(item)))) throw new Error('Invalid --item')
   if (o['goal-file']) {
     if (review) throw new Error('Use --criteria for review')
     o.goal = readFileSync(o['goal-file'],'utf8').replace(/^\uFEFF/,'')
   }
   const goal = review ? 'Independently review ' + parent .id : required('goal')
+  checkPrompt(goal,o.criteria,recipe?.criteria,review ? parent .goal : undefined, parent?.criteria,parent?.reviewCriteria)
   const collaborationBot = resolved.collaborationBot ?? botName(collaborationSource)
   const narrow = review && delegation === 'helper-readonly'
   const header = review ? (narrow ? helperReviewHeader : reviewHeader) : '[triad-wf role=' + role + ' delegation=' + delegation + (dev ? '' : ' READ-ONLY') + ']'
@@ -204,16 +215,19 @@ export function dispatch(input                          , config               ,
   }
   let criteria = dev ? o.criteria ?? recipe?.criteria : undefined
   let reviewScope = ''
+  let verification
   let snapshot, changedPaths           = []
+  const recheckReviewers = checkSettledChildren(call,reviewers)
   if (review) {
     const current = transaction(s => activeDev(s,parent .id,parent))
     const verified = prepareVerification(current,Boolean(advancing && !o['allow-empty']))
     parent = verified.dev
+    verification = verificationEvidence(parent)
     snapshot = verified.baseline
     changedPaths = verified.changedPaths
     criteria = o.criteria ?? parent.criteria ?? parent.reviewCriteria
     const scope = 'Scope to audit (dev only): ' + JSON.stringify(parent.writable)
-    if (criteria) reviewScope = '\n' + scope
+    if (criteria) reviewScope = '\n' + scope + (parent.verifyCmd ? '\nVerify: ' + parent.verifyCmd : '')
     criteria ??= [
       'Review ' + parent.id,
       'Stage 1 (Spec & Scope): verify goal requirements, writable scope boundaries, and zero unintended edits.',
@@ -221,9 +235,14 @@ export function dispatch(input                          , config               ,
       'Stage 2 (Quality & Regressions): verify edge cases, tests, verification results, and residual risk.',
       parent.verifyCmd && 'Verify: ' + parent.verifyCmd
     ].filter(Boolean).join('\n')
+    if (highRisk) criteria += '\n' + riskGuidance
   } else if (dev && !root) snapshot = baseline(cwd)
   const prompt = review ? goal + '. Goal: ' + parent .goal + reviewScope + '\nCriteria: ' + criteria : goal
   const spec = [header, 'Task: ' + id, prompt, dev ? 'Writable paths only: ' + JSON.stringify(writable) : 'Inspect only. No changes.',
+    ...(dev && verifyCmd ? ['Verify: ' + verifyCmd + (beforeExit ? ' (reported before exit ' + beforeExit + ')' : '')] : []),
+    ...(dev || review ? [reproGuidance] : []),
+    ...(dev && highRisk ? [riskGuidance] : []),
+    ...(verification ? ['Verification: ' + JSON.stringify(verification)] : []),
     ...(narrow ? [
       'For repetitive read-only searches or probes you may run orca-wf dispatch sub-helper --parent-task ' + id +
         (collaborationBot ? ' --bot ' + collaborationBot : '') +
@@ -241,7 +260,8 @@ export function dispatch(input                          , config               ,
 
   const record       = {
     id, role, agent, mode, delegation, goal, writable: dev ? writable : [], item, workspace, cwd,
-    worktree: selector, dispatchId: '', orcaTaskId: '', verifyCmd:o['verify-cmd'] ?? recipe?.verifyCmd,
+    worktree: selector, dispatchId: '', orcaTaskId: '', verifyCmd,highRisk:highRisk || undefined,
+    beforeExit:beforeExit ? Number(beforeExit) : undefined,
     deps:o.deps,orcaDeps,recipe:recipe?.name,escalate:dev && o.escalate ? true : recipe?.escalate,
     collaborationBot,collaborationWorkspaceId:resolved.collaborationWorkspaceId,
     model,effort,effortSource,collaborationSource,criteria,reviewCriteria:dev ? criteria : undefined,
@@ -267,6 +287,7 @@ export function dispatch(input                          , config               ,
     if (id in s.tasks) throw new Error('Task ID already used: ' + id)
     checkFrozen(s,workspace,cwd,requested ?? cwd,root ?? cwd)
     if (parent) activeDev(s,parent.id,sub ? undefined : parent)
+    if (review) priorReviewers(s,parent ,undefined,reviewers)
     const target = requested ?? root ?? cwd
     if (dev && !creating && (Object.keys(s.locks).some(path => overlaps(path,target)) ||
         Object.values(s.tasks).some(t => t.role === 'dev' && t.status === 'active' && overlaps(t.cwd,target)))) {
@@ -280,6 +301,7 @@ export function dispatch(input                          , config               ,
     checkFrozen(s,workspace,cwd,requested ?? cwd,root ?? cwd)
     if (dev && !root && s.locks[cwd] !== id) throw new Error('Lost write lock during launch')
     if (parent) activeDev(s,parent.id,sub ? undefined : parent,id)
+    if (review) priorReviewers(s,parent ,id,reviewers)
     if (review && baseline(cwd).sha256 !== snapshot .sha256) throw new Error('Workspace drift during review launch')
   }
   function downgrade(reason       , useDefault = false) {
@@ -299,15 +321,16 @@ export function dispatch(input                          , config               ,
     record.effort = next
     record.effortFallback = effortFallback
   }
+  let started
   try {
     if (effort && supported.length && !supported.includes(effort)) {
       downgrade('Orca catalog does not support effort ' + effort + ' for ' + model)
     }
-    let started
     for (let attempt = 0; ; attempt++) {
       try {
+        const guards = startGuards(reservation,validateLaunch,recheckReviewers)
         started = startWorker(call,record.effort ? [...args,'--effort',record.effort] : args,cwd,
-          startGuards(reservation,validateLaunch))
+          {...guards,beforeStart:review ? guards.verify : undefined})
         break
       } catch (error) {
         if (!(error instanceof UnsupportedEffort) || !record.effort) throw error
@@ -320,8 +343,7 @@ export function dispatch(input                          , config               ,
         downgrade(error.message,attempt === 1)
       }
     }
-    record.dispatchId = started.dispatchId
-    record.orcaTaskId = started.taskId
+    installWorker(record,started.dispatchId,started.taskId,started.reviewStart)
     const treePath = started.path || selectorPath(started.worktreeId ?? '') || (!creating && requested)
     if (treePath && isAbsolute(treePath)) record.cwd = directory(treePath)
     else if (dev && (creating || (selector !== 'current' && root))) {
@@ -357,6 +379,7 @@ export function dispatch(input                          , config               ,
           overlaps(t.cwd,actualRoot ?? record.cwd))) throw new Error('Concurrent worktree writer')
       if (parent) {
         const current = sub ? task(s,parent.id) : activeDev(s,parent.id,parent,id)
+        if (review) priorReviewers(s,current,id,reviewers)
         if (sub && (current.role !== 'dev' || current.status !== 'active' || isFrozen(s,current))) {
           throw new Error('Sub-research parent no longer active: ' + parent.id)
         }
@@ -372,7 +395,8 @@ export function dispatch(input                          , config               ,
         {action:'start-failed-clean',reason:detail})
     }
     const uncertain = Boolean(record.dispatchId) || error instanceof UncertainStart
-    failReservation(reservation,error,uncertain,{dispatchId:record.dispatchId,taskId:record.orcaTaskId,path:record.cwd},
+    failReservation(reservation,error,uncertain,{dispatchId:record.dispatchId,taskId:record.orcaTaskId,path:record.cwd,
+      reviewStart:started?.reviewStart},
       description(record.effort))
   }
   if (!advancing && !o.json) {
@@ -380,5 +404,5 @@ export function dispatch(input                          , config               ,
     if (record.effortFallback) parts.push(effort + ' -> ' + (record.effort ?? 'default'),record.effortFallback.reason)
     return {...record,text:parts.join(' ')}
   }
-  return advancing ? {...record,changedPaths} : record
+  return advancing ? {...record,changedPaths,verification} : verification ? {...record,verification} : record
 }

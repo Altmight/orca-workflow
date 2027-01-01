@@ -13,94 +13,95 @@ import { probeModels } from './models.ts'
 import { syncOrca } from './sync-orca.ts'
 import { discoverBotHome, scopePath } from './bot-homes.ts'
 import { parse } from './arguments.ts'
+import { checkHandoff } from './handoff.ts'
 import { dispatch } from './dispatch.ts'
 import { dispatchHelper, helperDiff, recordHelperResult, retireHelpers, settleHelper, syncHelpers } from './sub-helper.ts'
 import { resume } from './resume.ts'
 import { advance, type Timing } from './advance.ts'
 import { autopilot } from './autopilot.ts'
-import { alreadySettledExitConfirmed, checkWorkerIdentity, exitConfirmed, isAlreadyReleasedReceipt, isAlreadySettledStop, isSettledReclaimable, orca, orcaCli, requireRelease, researchSettlement, showWorker, type Adapter } from './orca-adapter.ts'
-import { assertNoHelperWriter, assertWorkerLease, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, reconcile, release, reserve, task, transaction, type Task } from './state.ts'
-import { authorize, confirmResolution, manualRework } from './rework.ts'
+import { checkWorkerIdentity, orca, orcaCli, recoveryHints, recoveryVeto, researchSettlement, showWorker, type Adapter } from './orca-adapter.ts'
+import { checkCandidates, checkSettledChildren, inspectStop, recoverTask, retirementScope, showTrackedWorker } from './recovery.ts'
+import { assertNoHelperWriter, assertWorkerLease, atomicWrite, available, checkFrozen, clearReservation, failReservation, inWorkspace, isFrozen, previewState, reconcile, release, reserve, task, transaction, type Task } from './state.ts'
+import { authorize, manualRework } from './rework.ts'
 import { accept, finish, recordVerdict } from './review.ts'
 import { prune } from './prune.ts'
 import { directory } from './workspace.ts'
 
 function stop(id: string, call: Adapter, reason: string) {
-  const t = transaction(state => {
+  const snapshot = previewState(state=>state)
+  function validate(state: State) {
     const t = available(task(state,id))
+    if (t.operationId !== undefined || t.lease !== undefined || isFrozen(state,t)) throw new Error('Task busy or frozen: ' + id)
     if (t.role === 'dev') assertNoHelperWriter(state,t.id)
     if (t.status !== 'active' && !(t.status === 'completed' && t.helperBound && t.dispatchId)) throw new Error('Cannot stop inactive task')
-    return reserve(t,'stop')
-  })
-  let failure
-  const args = ['--dispatch', t.dispatchId]
-  let stopped, shown
-  try { transaction(state => assertWorkerLease(state,t)) }
-  catch (error) { failReservation(t,error,true) }
-  try {
-    stopped = call(['worker-stop',...args],t.cwd)
-    checkWorkerIdentity(stopped,t.dispatchId,t.orcaTaskId)
-  } catch (error) {
-    failure = 'worker-stop failed for ' + t.id + ': ' + String(error)
+    return retirementScope(state,t,[],true)
   }
-  try { shown = showWorker(call,t) }
-  catch (error) { failure ??= String(error) }
-  let confirmed = exitConfirmed(stopped,shown) || alreadySettledExitConfirmed(stopped,shown)
-  if (!failure && !confirmed && isSettledReclaimable(stopped,shown)) {
-    try {
-      transaction(state => assertWorkerLease(state,t))
-      const released = requireRelease(call(['worker-release',...args],t.cwd),t)
-      const after = showWorker(call,t)
-      confirmed = exitConfirmed(released,after) ||
-        ((isAlreadySettledStop(stopped) || isAlreadyReleasedReceipt(released)) &&
-          alreadySettledExitConfirmed(isAlreadyReleasedReceipt(released) ? released : stopped, after))
-    } catch (error) {
-      failure = 'worker-release failed for ' + t.id + ': ' + String(error)
+  const recheckChildren = checkSettledChildren(call,validate(snapshot))
+  const before = transaction(state => {
+    validate(state)
+    reserve(task(state,id),'stop')
+    return state
+  },snapshot)
+  const t = task(before,id)
+  const reports: unknown[] = []
+  const tracked: Adapter = (...args) => {
+    if (args[0][0] === 'worker-release') {
+      const hints = recoveryHints(...reports)
+      if (recoveryVeto(hints,t.dispatchId)) throw new Error('Unsafe release')
     }
-  }
-  if (failure || !confirmed) failReservation(t,failure || reason || 'Stop unverifiable',true)
-  let diff
-  try { diff = t.role === 'sub-helper' ? helperDiff(t) : undefined }
-  catch (error) { failReservation(t,error,true) }
-  let gateError: string | undefined
-  if (t.gateId) {
-    try {
-      confirmResolution(call(['gate-resolve','--id',t.gateId,'--resolution','Cancelled: worker stopped. ' + reason],t.cwd),t.gateId)
-    } catch (error) { gateError = String(error).slice(0,500) }
+    let report
+    try { report = call(...args) }
+    catch (error) { reports.push(error); throw error }
+    reports.push(report)
+    return report
   }
   try {
+    transaction(state=>assertWorkerLease(state,t),before)
+    let stopped
+    try {
+      stopped = tracked(['worker-stop','--dispatch',t.dispatchId],t.cwd)
+      checkWorkerIdentity(stopped,t.dispatchId,t.orcaTaskId)
+    } catch (error) {
+      // Capture cancellation and follow-up evidence even after a lost receipt.
+      try { showWorker(tracked,t) } catch { /* the failed stop remains authoritative */ }
+      throw new Error('worker-stop failed for ' + t.id + ': ' + String(error),{cause:error})
+    }
+    const shown = showWorker(tracked,t)
+    const chain = inspectStop(t,tracked,stopped,shown,before)
+    const hints = recoveryHints(...reports)
+    if (!hints.complete || hints.cancelled) throw new Error('Incomplete or cancelled stop')
+    checkCandidates(chain,hints.dispatches,hints.bindings)
+    recheckChildren()
     return transaction(state => {
       const current = task(state,id)
       assertWorkerLease(state,t)
+      retirementScope(state,current,chain,true)
+      const diff = t.role === 'sub-helper' ? helperDiff(t) : undefined
       clearReservation(current)
       if (diff) return recordHelperResult(state,current,{...diff,ok:false,reason:reason || 'Stopped',exitCode:null,summary:'',evidence:[]})
       current.status = 'stopped'
       current.note = reason
-      if (t.pendingGateId || t.gateId) {
-        state.audit.push({task:id,at:new Date().toISOString(),action:'gate-cancelled',reason:reason || 'Worker stopped',
-          gateId:t.pendingGateId,orcaGateId:t.gateId,orcaGateResolved:t.gateId ? !gateError : undefined,orcaGateError:gateError})
-        delete current.pendingGateId
-        delete current.gateId
-      }
       release(state,current)
       return current
-    })
+    },before)
   } catch (error) {
-    failReservation(t,error,true)
+    failReservation(t,error,true,undefined,undefined,undefined,reports)
   }
 }
 
 export function reconcileActiveResearch(call: Adapter, workspaceFilter?: string,
   inScope?: (task: Task, state: State) => boolean) {
   const workers = transaction(state => Object.values(state.tasks).filter(t =>
-    t.status === 'active' && !t.operation && !isFrozen(state,t) && ['research','sub-research'].includes(t.role) &&
+    t.status === 'active' && !t.operation && t.operationId === undefined && t.lease === undefined &&
+    !isFrozen(state,t) && ['research','sub-research'].includes(t.role) &&
     t.dispatchId?.trim() && (!workspaceFilter || inWorkspace(t,workspaceFilter)) && (!inScope || inScope(t,state))))
   const errors: string[] = []
   const recovery: string[] = []
   const settled = new Map<Task,NonNullable<ReturnType<typeof researchSettlement>>>()
   for (const t of workers) {
     try {
-      const outcome = researchSettlement(showWorker(call,t))
+      const child = t.role === 'sub-research'
+      const outcome = researchSettlement(child ? showTrackedWorker(call,t) : showWorker(call,t),child)
       if (outcome) settled.set(t,outcome)
     } catch (error) { errors.push((t.id + ': ' + String(error)).slice(0,500)) }
   }
@@ -108,8 +109,9 @@ export function reconcileActiveResearch(call: Adapter, workspaceFilter?: string,
   if (settled.size) transaction(state => {
     for (const [snapshot,outcome] of settled) {
       const t = state.tasks[snapshot.id]
-      if (!t || t.status !== 'active' || t.operation || t.dispatchId !== snapshot.dispatchId ||
-          t.role !== snapshot.role || isFrozen(state,t)) continue
+      if (!t || isFrozen(state,t)) continue
+      try { assertWorkerLease(state,snapshot) }
+      catch (error) { errors.push((t.id + ': ' + String(error)).slice(0,500)); continue }
       // Preserve active ownership for resume, including across status refreshes.
       if (outcome.status === 'retryable') {
         recovery.push(t.id + ' ' + outcome.reason + '. Run orca-wf resume ' + t.id + ' or orca-wf stop ' + t.id + ' and dispatch again.')
@@ -234,6 +236,10 @@ function policyWorkspace(config: RuntimeConfig, context: string, bot?: Bot, home
 export function execute(argv: string[], call: Adapter = orca, timing: Timing = {}, hostCall = orcaCli) {
   const input = parse(argv)
   const {positionals:[command, arg, value], options:o, required} = input
+  if (command === 'handoff') {
+    if (arg !== 'check' && arg !== 'result') throw new Error('Expected handoff check or handoff result')
+    return checkHandoff(arg,required('file'),arg === 'result' ? required('item') : undefined)
+  }
   if (command === 'dispatch' && [process.env.TRIAD_WF_ROLE,process.env.ORCA_WF_ROLE].some(
     role => role === 'sub-helper' || role === 'helper')) throw new Error('Helper delegation=forbidden. Nested dispatch is disabled.')
   if (command === 'models') return probeModels(o.agent, o.workspace, hostCall)
@@ -383,10 +389,10 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
   if (command === 'rework') return manualRework(arg,o,call,hostCall,collaborationFor)
   if (command === 'authorize-rework') return authorize(arg,required('gate'),required('reason'),call)
   if (command === 'resume') return resume(arg,call,hostCall)
-  if (command === 'reconcile') return reconcile(arg,required('reason'))
+  if (command === 'reconcile') return o.abandon ? recoverTask(arg,'abandon',required('reason'),call) : reconcile(arg,required('reason'))
   if (command === 'accept') return retiring(arg,() => accept(arg,o.note,modeFor,call,o.reason))
-  if (command === 'stop') return retiring(arg,() => stop(arg,call,o.reason || ''))
-  if (command === 'review-result') return retiring(required('review-task'),() => recordVerdict(required('dev-task'),required('review-task'),required('verdict'),required('summary')))
+  if (command === 'stop') return stop(arg,call,o.reason || '')
+  if (command === 'review-result') return retiring(required('review-task'),() => recordVerdict(required('dev-task'),required('review-task'),required('verdict'),required('summary'),call))
   if (command === 'sync' || command === 'status') {
     // Legacy --bot selects the summary profile only. A tree also scopes
     // reconciliation so another bot's workers and alerts stay untouched.
@@ -453,22 +459,6 @@ export function execute(argv: string[], call: Adapter = orca, timing: Timing = {
       return errors.length ? {file,errors} : {file}
     })
   }
-  if (command !== 'unfreeze') throw new Error('Unknown command. See --help')
-  return transaction(state => {
-    const t = task(state,arg)
-    const reason = required('reason')
-    if (!isFrozen(state,t)) throw new Error('Task is not frozen')
-    delete state.frozen[t.id]
-    for (const [key, ids] of Object.entries(state.frozen)) {
-      state.frozen[key] = ids.filter(id => id !== t.id)
-      if (!state.frozen[key].length) delete state.frozen[key]
-    }
-    t.status = t.dispatchId ? 'active' : 'stopped'
-    if (t.status === 'stopped') {
-      if (t.role === 'sub-helper') t.helperBound = false
-      release(state,t)
-    }
-    state.audit.push({task:t.id, at:new Date().toISOString(), action:'unfreeze', reason})
-    return t
-  })
+  if (command === 'unfreeze') return recoverTask(arg,o.continue ? 'continue' : 'unfreeze',required('reason'),call)
+  throw new Error('Unknown command. See --help')
 }

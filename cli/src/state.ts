@@ -4,7 +4,7 @@ import { hostname } from 'node:os'
 import { unlinkSync } from 'node:fs'
 import type { Bot, Mode } from '../../plugin/src/policy.ts'
 import { overlaps, type Baseline } from './workspace.ts'
-import { checkWorkerWorktree, RetryIdentityConflict, RetryWorktreeConflict, type UncertainStart } from './orca-adapter.ts'
+import { checkWorkerWorktree, nativeId, recoveryHints, recoveryVeto, RetryIdentityConflict, RetryWorktreeConflict, WorkerShowError, UncertainStart, type reviewerBinding, type receipt } from './orca-adapter.ts'
 import type { ReworkPacket } from './rework.ts'
 
 // Windows readers can briefly prevent replacement. Retry only the same
@@ -22,6 +22,7 @@ export function atomicWrite(file: string, text: string) {
 }
 
 export type EffortFallback = { requested:string; applied:string | null; reason:string; source:string }
+type FailedCheck = {exitCode:number; baselineSha:string; at:string}
 
 export type HelperRoute = {
   requestedAgent?: string; requestedModel?: string | null
@@ -42,10 +43,13 @@ export type Task = HelperRoute & {
   goal: string
   writable: string[]
   item?: string
+  highRisk?: boolean
   workspace: string
   cwd: string
   worktree: string
   needsWorktreeConfirmation?: boolean
+  freezeEvidence?: {operation?:string; reason:string; dispatchId:string; taskId:string; candidates:string[];
+    candidateTasks?: [string,string][]; unresolved:boolean; cancelled?:true}
   dispatchId: string
   orcaTaskId: string
   deps?: string[]
@@ -79,11 +83,18 @@ export type Task = HelperRoute & {
   parent?: string
   children: string[]
   latestReview?: string
+  reviewerBinding?: {dispatchId:string; taskId:string} & ReturnType<typeof reviewerBinding>
+  abandonedReview?: {
+    binding:string; supersededBy:string; dispatchId:string; taskId:string; rev:number; attempt:number
+  }
   baseline?: Baseline
   initialHead?: string
   manifest?: Record<string, string>
   verifyCmd?: string
-  verifyResult?: { ok: boolean; exitCode: number | null; baselineSha: string; at: string; summary: string }
+  beforeExit?: number
+  priorFailure?: FailedCheck
+  verifyResult?: { ok: boolean; exitCode: number | null; baselineSha: string; at: string; summary: string
+    before?: FailedCheck }
   rev: number
   reworkUsed: number
   maxRework: number
@@ -103,6 +114,17 @@ export type State = {
     orcaGateId?:string; orcaGateResolved?:boolean; orcaGateError?:string})[]
 }
 
+export function lastFailedCheck(t: Task) {
+  const prior = t.verifyResult
+  return prior?.exitCode ? {exitCode:prior.exitCode,baselineSha:prior.baselineSha,at:prior.at} : prior?.before ?? t.priorFailure
+}
+
+// Retain evidence across a retry without carrying a cached pass or diagnostics.
+export function invalidateVerification(t: Task) {
+  t.priorFailure = lastFailedCheck(t)
+  delete t.verifyResult
+}
+
 export function task(state: State, id: string) {
   if (!Object.hasOwn(state.tasks, id)) throw new Error('Unknown task: ' + id)
   return state.tasks[id]
@@ -120,7 +142,7 @@ export function checkFrozen(state: State, ...paths: string[]) {
 }
 
 export function isFrozen(state: State, t: Task) {
-  return t.status === 'FROZEN' || t.status === 'frozen' || Object.hasOwn(state.frozen,t.id) ||
+  return t.freezeEvidence !== undefined || t.status === 'FROZEN' || t.status === 'frozen' || Object.hasOwn(state.frozen,t.id) ||
     Object.values(state.frozen).some(ids => ids.includes(t.id))
 }
 
@@ -133,6 +155,83 @@ export function assertNoHelperWriter(state: State, id: string) {
   const writer = Object.values(state.tasks).find(t => t.parent === id && t.role === 'sub-helper' && t.writable.length &&
     (t.status === 'active' || isFrozen(state,t)))
   if (writer) throw new Error('Writable helper still active. Settle or stop ' + writer.id + ' first.')
+}
+
+// Writable helpers are linked by parent even when absent from dev.children.
+// Their local result describes an earlier observation, not current ownership.
+export function settledWriters(state: State, dev: Task, expected?: Task[]) {
+  assertNoHelperWriter(state,dev.id)
+  const writers = Object.values(state.tasks).filter(t => t.role === 'sub-helper' &&
+    (t.parent === dev.id || dev.children.includes(t.id)) && t.writable.length)
+  if (expected && writers.length !== expected.length) throw new Error('Writable helper set changed before acceptance')
+  for (const t of writers) {
+    if (t.parent !== dev.id || t.worktree !== dev.worktree || t.workspace !== dev.workspace ||
+        !['completed','stopped'].includes(t.status) || t.operation !== undefined || t.operationId !== undefined ||
+        t.lease !== undefined || t.helperBound || t.scopeViolationPending || t.needsWorktreeConfirmation ||
+        t.pendingGateId !== undefined || t.gateId !== undefined || !nativeId(t.dispatchId) || !nativeId(t.orcaTaskId)) {
+      throw new Error('Unverified writable helper ' + t.id)
+    }
+    assertWorkerLease(state,t)
+  }
+  for (const prior of expected ?? []) assertWorkerLease(state,prior)
+  return writers
+}
+
+export function assertNoActiveReview(state: State, dev: Task, completing?: string) {
+  const running = Object.values(state.tasks).find(child =>
+    child.role === 'review' && child.id !== completing && child.status === 'active' &&
+    (child.parent === dev.id || dev.children.includes(child.id) || child.id === dev.latestReview))
+  if (running) throw new Error('Active review ' + running.id + '. Wait for its result or run orca-wf stop ' + running.id + ' first.')
+}
+
+// Only an actual dispatched rework can retire the FAIL that authorized
+// abandoning an older failed reader. Opening a new budget is insufficient.
+export function checkAbandonedReview(state: State, dev: Task, reader: Task, reworking = false) {
+  const proof = reader.abandonedReview
+  if (proof === undefined) return
+  const later = task(state,proof.supersededBy)
+  const last = dev.lastReworkPacket
+  const reworked = last && (last.rev > proof.rev || last.rev === proof.rev && last.attempt > proof.attempt)
+  if (reader.role !== 'review' || reader.status !== 'stopped' || reader.parent !== dev.id || reader.verdict ||
+      reader.writable.length || !reader.baseline || !dev.children.includes(reader.id) ||
+      dev.children.indexOf(later.id) <= dev.children.indexOf(reader.id) ||
+      later.id !== proof.supersededBy || later.role !== 'review' || later.parent !== dev.id ||
+      later.dispatchId !== proof.dispatchId || later.orcaTaskId !== proof.taskId ||
+      JSON.stringify(later.baseline) !== JSON.stringify(reader.baseline) ||
+      (reworked ? later.status !== 'stale' || later.verdict :
+        !reworking || dev.latestReview !== later.id || later.status !== 'completed' || later.verdict !== 'fail')) {
+    throw new Error('Unverified abandoned reviewer or binding FAIL, rework required: ' + reader.id)
+  }
+}
+
+// Stale describes the verdict, not the native worker. Look in both directions
+// so a lost children/latestReview pointer cannot hide a superseded reviewer.
+export function priorReviewers(state: State, dev: Task, current?: string, expected?: Task[], reworking = false) {
+  assertNoActiveReview(state,dev,current)
+  const linked = new Set(dev.children)
+  if (dev.latestReview) linked.add(dev.latestReview)
+  for (const id of linked) {
+    const child = task(state,id)
+    if (child.id !== id || child.parent !== dev.id || id === dev.latestReview && child.role !== 'review') {
+      throw new Error('Inconsistent child ownership: ' + id)
+    }
+  }
+  const reviewers = Object.values(state.tasks).filter(t=>t.role === 'review' && t.parent === dev.id && t.id !== current)
+  if (expected && reviewers.length !== expected.length) throw new Error('Prior reviewer set changed')
+  for (const t of reviewers) {
+    checkAbandonedReview(state,dev,t,reworking)
+    if (!['completed','stale','stopped'].includes(t.status) || isFrozen(state,t) ||
+        t.cwd !== dev.cwd || t.workspace !== dev.workspace || t.worktree !== dev.worktree || t.writable.length ||
+        t.operation !== undefined || t.operationId !== undefined || t.lease !== undefined ||
+        t.helperBound || t.scopeViolationPending || t.needsWorktreeConfirmation ||
+        t.pendingGateId !== undefined || t.gateId !== undefined ||
+        !nativeId(t.dispatchId) || !nativeId(t.orcaTaskId) || Object.values(state.locks).includes(t.id)) {
+      throw new Error('Unverified prior reviewer ' + t.id)
+    }
+    assertWorkerLease(state,t)
+  }
+  for (const prior of expected ?? []) assertWorkerLease(state,prior)
+  return reviewers
 }
 
 export function activeDev(state: State, id: string, expected?: Task, completingReview?: string) {
@@ -165,6 +264,78 @@ export function freeze(state: State, t: Task, reason: string, actualPath = t.cwd
     if (!ids.includes(t.id)) ids.push(t.id)
   }
   state.audit.push({at:new Date().toISOString(), task:t.id, action:'freeze', reason})
+}
+
+// Only vetoes survive a rejected probe. Never use an observed ID as the
+// target of an action or replace an earlier candidate with the latest one.
+function mergeHints(t: Task, hints: ReturnType<typeof recoveryHints>) {
+  const evidence = t.freezeEvidence!
+  evidence.candidates = [...new Set([...evidence.candidates,...hints.dispatches])]
+  for (const [id,taskId] of hints.bindings ?? []) {
+    if (id === t.dispatchId) continue
+    const bindings = evidence.candidateTasks ??= []
+    if (!bindings.some(([d,n])=>d===id && n===taskId)) bindings.push([id,taskId])
+  }
+  if (hints.cancelled) evidence.cancelled = true
+  if (hints.cancelled || !hints.complete) evidence.unresolved = true
+}
+
+export function retainRecoveryVeto(observed: Task, hints: ReturnType<typeof recoveryHints>, conflict?: string) {
+  if (!recoveryVeto(hints,observed.dispatchId)) return
+  updateState(state=>recordVeto(state,observed,hints,conflict),{recover:false})
+}
+
+// Only a veto can merge into a newer snapshot. Registration of a child can
+// change the parent while the RPC is in flight.
+function recordVeto(state: State, observed: Task, hints: ReturnType<typeof recoveryHints>, conflict?: string) {
+  const current = task(state,observed.id)
+  const evidence = current.freezeEvidence
+  const retiredChild = (current.role === 'sub-helper' || current.role === 'sub-research') &&
+    (current.status === 'completed' || current.status === 'stopped')
+  if (current.id !== observed.id || current.role !== observed.role || current.parent !== observed.parent ||
+      current.dispatchId !== observed.dispatchId || current.orcaTaskId !== observed.orcaTaskId ||
+      evidence && (evidence.dispatchId !== current.dispatchId || evidence.taskId !== current.orcaTaskId) ||
+      !['active','FROZEN','frozen'].includes(current.status) && !retiredChild &&
+      !(current.role === 'review' && ['completed','stale','stopped'].includes(current.status))) {
+    throw new Error('Task changed during recovery')
+  }
+  assertWorkerAvailable(state,current,current.dispatchId,current.orcaTaskId)
+  if (!evidence) {
+    const reason = hints.cancelled ? 'User cancellation prevents recovery' : conflict ?? 'Unverified worker succession'
+    current.freezeEvidence = {operation:'reconcile',reason,dispatchId:current.dispatchId,taskId:current.orcaTaskId,
+      candidates:[current.dispatchId],unresolved:isFrozen(state,current)}
+    freeze(state,current,reason)
+  }
+  mergeHints(current,hints)
+}
+
+// Persist only new claims, under the same lease as the read. A newer
+// observation can add information but cannot erase or replace an earlier one.
+export function retainReviewerBinding(review: Task, claims: ReturnType<typeof reviewerBinding>) {
+  const supplied = Object.entries(claims)
+  if (review.reviewerBinding === undefined && !supplied.length) return
+  const incoming = {dispatchId:review.dispatchId,taskId:review.orcaTaskId,...claims}
+  function conflicts(saved: Task['reviewerBinding']) {
+    if (saved === undefined) return false
+    if (saved?.dispatchId !== review.dispatchId || saved?.taskId !== review.orcaTaskId) return true
+    return supplied.some(([key,value])=>Object.hasOwn(saved,key) &&
+      JSON.stringify(saved[key as keyof typeof saved]) !== JSON.stringify(value))
+  }
+  const previous = review.reviewerBinding
+  if (previous && !conflicts(previous) && Object.keys(incoming).every(key=>Object.hasOwn(previous,key))) return
+  const saved = updateState(state=>{
+    const current = task(state,review.id)
+    if (conflicts(previous) || conflicts(current.reviewerBinding)) {
+      const reason = 'Reviewer identity changed: ' + review.id
+      recordVeto(state,review,{...recoveryHints(),complete:false},reason)
+      throw new Error(reason)
+    }
+    assertWorkerLease(state,review)
+    current.reviewerBinding = {...current.reviewerBinding,...incoming}
+    return current
+  },{recover:false})
+  // Keep the caller's expected snapshot in sync with this write only.
+  Object.assign(review,saved)
 }
 
 export function release(state: State, t: Task) {
@@ -203,7 +374,9 @@ export function reconcile(id: string, reason: string) {
       }
     }
     const detail = 'Abandoned reservation ' + t.operationId + ' ' + JSON.stringify(lease ?? t.operation) + ': ' + reason
+    const operation = t.operation
     clearReservation(t)
+    t.freezeEvidence = {operation,reason:detail,dispatchId:t.dispatchId,taskId:t.orcaTaskId,candidates:[t.dispatchId].filter(Boolean),unresolved:true}
     freeze(state,t,detail)
     return t
   })
@@ -222,7 +395,7 @@ export function invalidateReviews(state: State, dev: Task) {
 // A retry can retain its own native Task, but never reuse a retired dispatch.
 function workerConflict(state: State, owner: Task, dispatchId?: string, taskId?: string) {
   for (const t of Object.values(state.tasks)) {
-    if (dispatchId && ((t.id !== owner.id && dispatchId === t.dispatchId) || t.previousDispatchIds?.includes(dispatchId))) {
+    if (dispatchId && ((t.id !== owner.id && (dispatchId === t.dispatchId || t.freezeEvidence?.candidates.includes(dispatchId))) || t.previousDispatchIds?.includes(dispatchId))) {
       return 'Dispatch ' + dispatchId + ' already belongs to task ' + t.id
     }
     if (taskId && ((t.id !== owner.id && taskId === t.orcaTaskId) || t.previousOrcaTaskIds?.includes(taskId))) {
@@ -245,8 +418,9 @@ export function assertWorkerLease(state: State, lease: Task) {
   assertWorkerAvailable(state,lease,lease.dispatchId,lease.orcaTaskId)
 }
 
-export function startGuards(lease: Task, validate: (state: State) => void) {
+export function startGuards(lease: Task, validate: (state: State) => void, recheckChildren?: () => void) {
   function verify(dispatchId?: string, taskId?: string, retry = false) {
+    recheckChildren?.()
     transaction(state => {
       assertWorkerLease(state,lease)
       checkFrozen(state,lease.workspace,lease.cwd)
@@ -261,17 +435,33 @@ export function startGuards(lease: Task, validate: (state: State) => void) {
         reason:JSON.stringify({failure:'startFailed',dispatchId,taskId})})
     })
   }
-  return {verify,beforeRetry:(dispatchId?:string,taskId?:string) => verify(dispatchId,taskId,true)}
+  const review = lease.role === 'review' ? {cwd:lease.cwd,worktree:lease.worktree} : undefined
+  return {verify,beforeRetry:(dispatchId?:string,taskId?:string) => verify(dispatchId,taskId,true),review}
 }
 
-export function rotateWorker(state: State, dev: Task, dispatchId: string, taskId: string) {
+type ReviewStart = ReturnType<typeof receipt>['reviewStart']
+
+// Install the binding together with its dispatch, including when a confirmed
+// pre-input failure required a native retry before the successful receipt.
+export function installWorker(t: Task, dispatchId: string, taskId: string, reviewStart?: ReviewStart) {
+  t.dispatchId = dispatchId
+  t.orcaTaskId = taskId
+  delete t.reviewerBinding
+  if (t.role === 'review' && reviewStart) {
+    if (reviewStart.binding) t.reviewerBinding = reviewStart.binding
+    if (reviewStart.previousDispatchIds.length) {
+      t.previousDispatchIds = [...new Set([...(t.previousDispatchIds ?? []),...reviewStart.previousDispatchIds])]
+    }
+  }
+}
+
+export function rotateWorker(state: State, dev: Task, dispatchId: string, taskId: string, reviewStart?: ReviewStart) {
   assertWorkerAvailable(state,dev,dispatchId,taskId)
   if (dev.dispatchId) (dev.previousDispatchIds ??= []).push(dev.dispatchId)
   if (dev.orcaTaskId && dev.orcaTaskId !== taskId) (dev.previousOrcaTaskIds ??= []).push(dev.orcaTaskId)
   state.audit.push({task:dev.id,at:new Date().toISOString(),action:'rotate-worker',
     reason:JSON.stringify({from:[dev.dispatchId,dev.orcaTaskId],to:[dispatchId,taskId]})})
-  dev.dispatchId = dispatchId
-  dev.orcaTaskId = taskId
+  installWorker(dev,dispatchId,taskId,reviewStart)
 }
 
 type GateResult =
@@ -297,7 +487,8 @@ export function applyGateResult(state: State, dev: Task, result: GateResult) {
   return dev
 }
 
-type Recovery = {reason:string; dispatchId?:string; taskId?:string; path?:string; paths?:string[];
+type Recovery = {reason:string; dispatchId?:string; taskId?:string; path?:string; paths?:string[]; reviewStart?:ReviewStart;
+  hints?:ReturnType<typeof recoveryHints>; conflict?:boolean;
   gate?:{snapshot:string; childCount?:number; result:GateResult}}
 
 // A sub-research launch already in flight may append a child while Orca
@@ -352,20 +543,21 @@ function applyRecovery(state: State, t: Task, recovery: Recovery) {
     return
   }
   const {reason,dispatchId,taskId,path} = recovery
-  const initialLaunch = t.operation === 'worker-start'
+  const operation = t.operation
+  const original = t.dispatchId
+  const initialLaunch = operation === 'worker-start'
   clearReservation(t)
-  // A delayed receipt can race another task's commit. Keep conflicting
-  // candidates in the audit only, even after a subsequent unfreeze.
+  // A delayed receipt can race another task's commit. Conflicting candidates
+  // are evidence for the freeze and must never replace the current target.
   const conflict = workerConflict(state,t,dispatchId,taskId)
   if (!conflict && taskId && !t.orcaTaskId) t.orcaTaskId = taskId
   if (!conflict && dispatchId && dispatchId !== t.dispatchId) {
     if (t.dispatchId) {
-      rotateWorker(state,t,dispatchId,taskId ?? '')
+      rotateWorker(state,t,dispatchId,taskId ?? '',recovery.reviewStart)
       invalidateReviews(state,t)
-      delete t.verifyResult
+      invalidateVerification(t)
     } else {
-      t.dispatchId = dispatchId
-      t.orcaTaskId = taskId ?? ''
+      installWorker(t,dispatchId,taskId ?? '',recovery.reviewStart)
       // A lost receipt leaves the launch selector unresolved. Pin the
       // reservation's directory, never a path from the uncertain reply.
       if (initialLaunch && t.role === 'dev' && t.worktree === 'current' && t.workspace === t.cwd) {
@@ -376,11 +568,20 @@ function applyRecovery(state: State, t: Task, recovery: Recovery) {
   }
   const parent = t.parent && state.tasks[t.parent]
   if (parent && t.role !== 'sub-helper' && !parent.children.includes(t.id)) parent.children.push(t.id)
-  freeze(state,t,conflict ? reason + '. ' + conflict : reason,path,recovery.paths)
+  const detail = conflict ? reason + '. ' + conflict : reason
+  const hints = recovery.hints
+  // The audit can be pruned. Keep the original and every reported candidate
+  // with the freeze, including through delayed receipts and rejected rotations.
+  const candidates = [...new Set([...(t.freezeEvidence?.candidates ?? []),original,...(hints?.dispatches ?? []),t.dispatchId].filter(Boolean))]
+  t.freezeEvidence = {...t.freezeEvidence,operation,reason:detail,dispatchId:t.dispatchId,taskId:t.orcaTaskId,candidates,
+    unresolved:!!(conflict || recovery.conflict || !hints?.complete || hints.cancelled ||
+      !initialLaunch && operation !== 'stop' || t.freezeEvidence)}
+  if (hints) mergeHints(t,hints)
+  freeze(state,t,detail,path,recovery.paths)
 }
 
 type Candidate = Pick<UncertainStart,'dispatchId'|'taskId'|'paths'|'tree'> & {
-  path?:string; worktreeId?:string; verifiedId?:string
+  path?:string; worktreeId?:string; verifiedId?:string; reviewStart?:ReviewStart
 }
 
 // Check both successful receipts and partial transport errors before storing
@@ -408,7 +609,7 @@ function replacementEvidence(reserved: Task, candidate: Candidate) {
 // budget, leave the receipt beside state.json for the next holder of this
 // exact reservation. A stale receipt cannot be applied to another operation.
 export function failReservation(reserved: Task, error: unknown, uncertain: boolean,
-  started?: Candidate, context?:string, audit?: { action: string; reason: string }): never {
+  started?: Candidate, context?:string, audit?: { action: string; reason: string }, reports: unknown[] = []): never {
   // Only an initial dispatch reserves worker-start. A rework can send or
   // launch, so only its explicit launch receipt can supply replacement IDs.
   const launchError = reserved.operation === 'worker-start' ? error as typeof started : undefined
@@ -419,14 +620,34 @@ export function failReservation(reserved: Task, error: unknown, uncertain: boole
     ? replacementEvidence(reserved,started) : undefined
   const auditOnly = error instanceof WorkerConflict || error instanceof RetryIdentityConflict || replacement?.conflict ||
     (replacement && error instanceof RetryWorktreeConflict)
-  const detail = context ? (error instanceof Error ? error.message : String(error)) + ' (' + context + ')' : String(error)
+  const hints = recoveryHints(error,started,{dispatchId:reserved.dispatchId},...reports)
+  // A rejected launch without a verified reviewer binding cannot be
+  // repaired by a later poll that omits the contradictory claims.
+  if (reserved.role === 'review' && reserved.operation === 'worker-start' && !started?.reviewStart) hints.complete = false
+  if (error instanceof UncertainStart && error.reviewerVeto) {
+    const veto = error.reviewerVeto
+    hints.dispatches.push(...veto.dispatches)
+    hints.bindings.push(...veto.bindings)
+    hints.cancelled ||= veto.cancelled
+    hints.complete = false
+  }
+  // A cancellation can be present only on a rejected RPC or its cause.
+  // Persist the veto across deferred recovery without copying its diagnostic.
+  // A failed preflight may name another dispatch even when no launch was
+  // attempted. Keep those observations separate from a clean launch failure.
+  const inspected = error instanceof WorkerShowError || reports.some(Boolean)
+  uncertain ||= hints.cancelled || inspected && !audit && (reserved.operation === 'resume' || reserved.operation === 'rework') &&
+    recoveryVeto(hints,reserved.dispatchId)
+  const detail = hints.cancelled ? 'User cancellation makes worker unverifiable' :
+    context ? (error instanceof Error ? error.message : String(error)) + ' (' + context + ')' : String(error)
   const reason = detail + ' (' + reserved.operation + ' for ' + reserved.id + (dispatch ? ' dispatchId ' + dispatch : '') +
     (taskId ? ' taskId ' + taskId : '') + ')' + (auditOnly && replacement ? replacement.detail : '') +
     (uncertain ? ' Check orca orchestration worker-list before orca-wf unfreeze ' + reserved.id : '')
   // A conflicting owner could be pruned before recovery acquires the lock.
-  // Once rejected, these IDs are audit evidence only.
-  const candidate = auditOnly ? {} : {dispatchId,taskId}
-  const recovery = {reason,...candidate,path:started?.path,paths:replacement?.paths ?? started?.paths ?? launchError?.paths}
+  // Once rejected, these IDs can only veto recovery.
+  const candidate = auditOnly ? {} : {dispatchId,taskId,reviewStart:started?.reviewStart}
+  const recovery = {reason,...candidate,path:started?.path,paths:replacement?.paths ?? started?.paths ?? launchError?.paths,
+    hints:uncertain ? hints : undefined,conflict:!!auditOnly}
   try {
     transaction(state => {
       const t = task(state,reserved.id)
@@ -439,7 +660,7 @@ export function failReservation(reserved: Task, error: unknown, uncertain: boole
         } else clearReservation(t)
         if (audit) state.audit.push({at:new Date().toISOString(),task:reserved.id,action:audit.action,reason:audit.reason})
       }
-    })
+    },reserved.operation === 'stop' ? previewState(s=>s) : undefined)
   } catch (commitError) {
     recovery.reason += '. Could not commit: ' + String(commitError)
     saveRecovery(reserved,recovery)
@@ -477,17 +698,23 @@ export function previewState<T>(action: (state: State) => T) {
   return action(readState(runtimePaths().state))
 }
 
-export function transaction<T>(action: (state: State) => T) {
+export function transaction<T>(action: (state: State) => T, expected?: State) {
+  return updateState(action,{expected,recover:!expected})
+}
+
+function updateState<T>(action: (state: State) => T, {expected,recover}: {expected?:State; recover:boolean}) {
   const {state: file} = runtimePaths()
   return withStateLock(file, () => {
     const state = readState(file)
     const original = JSON.stringify(state)
+    // Targeted recovery and vetoes must not consume unrelated deferred receipts.
+    if (expected && JSON.stringify(expected) !== original) throw new Error('State changed during recovery. Inspect and retry.')
     const before = new Map(Object.values(state.tasks).map(t => [t.id,JSON.stringify(t)]))
     const recovered: string[] = []
     let sequence = 0
     for (const t of Object.values(state.tasks)) {
       sequence = Math.max(sequence,t.updateSequence ?? 0)
-      if (!t.operationId || !/^[a-f0-9-]{36}$/.test(t.operationId)) continue
+      if (!recover || !t.operationId || !/^[a-f0-9-]{36}$/.test(t.operationId)) continue
       const path = file + '.' + t.operationId + '.recovery.json'
       const recovery = readJson<Recovery | null>(path,null)
       if (!recovery) continue

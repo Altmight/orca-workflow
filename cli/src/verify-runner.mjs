@@ -2,24 +2,40 @@
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+import { hasPrivateData } from './privacy.ts'
 
 const limit = Number(process.env.ORCA_WF_VERIFY_TIMEOUT_MS)
 const timeout = Number.isInteger(limit) && limit > 0 && limit <= 2147483647 ? limit : 120000
-let head = '', tail = '', total = 0, timedOut = false
-function capture(chunk) {
+let head = '', tail = '', total = 0, timedOut = false, suppressed = false
+function capture(chunk, previous = '') {
+  // Detect markers even in the discarded middle, before retaining any tail.
+  if (suppressed) return
+  if (hasPrivateData(previous + chunk)) {
+    suppressed = true
+    head = tail = ''
+    return
+  }
   total += chunk.length
   if (head.length < 2048) head += chunk.slice(0,2048-head.length)
   tail = (tail + chunk).slice(-2048)
 }
+function captureStream(stream) {
+  let previous = ''
+  stream.setEncoding('utf8').on('data',chunk => {
+    capture(chunk,previous)
+    previous = suppressed ? '' : (previous + chunk).slice(-256)
+  })
+}
 function report(exitCode, signal) {
-  const output = total > 4096 ? head + '\n...[truncated ' + (total - 4096) + ' chars]...\n' + tail :
+  const output = suppressed ? '[sensitive diagnostics omitted]' :
+    total > 4096 ? head + '\n...[truncated ' + (total - 4096) + ' chars]...\n' + tail :
     head + tail.slice(Math.max(0,tail.length + head.length - total))
   console.log(JSON.stringify({exitCode,timedOut,signal,output}))
 }
 
 function runPosix(command) {
   const child = spawn(command, {shell:true, detached:true, stdio:['ignore','pipe','pipe']})
-  for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data',capture)
+  for (const stream of [child.stdout, child.stderr]) captureStream(stream)
   const timer = setTimeout(() => {
     timedOut = true
     if (child.pid) {
@@ -292,13 +308,17 @@ function runWindows(command) {
     child.stderr.destroy()
     child.unref()
     process.exitCode = 1
+    // Add-Type prefixes compiler diagnostics with a private temporary
+    // filename. Keep the line number and localized error when safe.
+    const detail = reason.replace(/(^|error )[a-z]:[\\/][^\r\n]*?\.cs(?=\(\d+\)\s*:)/gim,'$1[supervisor]')
     console.error((cancelling ? 'Verification timed out. ' : '') +
-      'Windows verification job failed, cleanup unconfirmed: ' + reason.slice(0,1024))
+      'Windows verification job failed, cleanup unconfirmed: ' +
+      (hasPrivateData(detail) ? '[sensitive diagnostics omitted]' : detail.slice(0,1024)))
     report(null,null)
   }
   child.on('error',error => fail(error.message))
   for (const stream of [child.stdin,child.stdout,child.stderr]) stream.on('error',error => fail(error.message))
-  child.stderr.setEncoding('utf8').on('data',capture)
+  captureStream(child.stderr)
   child.stdout.setEncoding('utf8').on('data',chunk => {
     status += chunk
     if (status.length > 1024) return fail('invalid job status')

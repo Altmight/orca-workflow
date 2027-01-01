@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
-import { checked, checkWorkerIdentity, scanOrcaValues, successful, showWorker, validReadMetadata,              } from './orca-adapter.mjs'
+import { checked, checkWorkerIdentity, scanOrcaValues, transcriptSources, usableCursor, validReadMetadata,              } from './orca-adapter.mjs'
+import { readTiming, trackedRead } from './recovery.mjs'
 
 
 const missing = 'Missing ORCA_WF_REVIEW_JSON block in review output'
@@ -33,7 +34,7 @@ function strings(value         , field        )           {
 
 // JSON.parse validates the grammar. Tokenize the same source before using its
 // result, since parsing alone discards shadowed object properties.
-function rejectDuplicateKeys(raw        ) {
+export function rejectDuplicateKeys(raw        , context = 'ORCA_WF_REVIEW_JSON') {
   const objects                = []
   for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
     if (token === '{') objects.push(new Set())
@@ -41,7 +42,7 @@ function rejectDuplicateKeys(raw        ) {
     else if (token.endsWith(':')) {
       const key = JSON.parse(token.slice(0,-1))
       const keys = objects.at(-1)
-      if (keys.has(key)) throw new Error('Duplicate key in ORCA_WF_REVIEW_JSON')
+      if (keys.has(key)) throw new Error('Duplicate key in ' + context)
       keys.add(key)
     }
   }
@@ -79,26 +80,18 @@ export function parseReviewVerdict(text        )                            {
 }
 
 
-function pageSources(page      )         {
-  const sources         = []
-  // The bounded scan includes shadowed outer fields from the real adapter.
-  const complete = scanOrcaValues(page,value => {
-    if (value && typeof value === 'object' && !Array.isArray(value)) sources.push(value)
-  },(_owner,key) => key === 'result' || key === 'transcript' ? true : 'skip')
-  if (!complete) throw new Error(invalidPage)
-  return sources
-}
 const invalidPage = 'Failed or malformed review transcript page. Use --report-file <path> with the complete reply.'
 function reviewPage(page      ) {
   if (!validReadMetadata(page)) throw new Error(invalidPage)
   let rows
   let limited
+  let hasMore
   const bookmarks = new Set               ()
   let hasNextCursor = false
-  for (const source of pageSources(page)) {
+  for (const source of transcriptSources(page)) {
     if ([source.transcript,source.result].some(value => value != null && (typeof value !== 'object' || Array.isArray(value))) ||
         (source.limited !== undefined && typeof source.limited !== 'boolean') ||
-        [source.nextCursor,source.cursor].some(value => value != null && (typeof value !== 'string' || !value.trim()))) {
+        [source.nextCursor,source.cursor].some(value => value != null && !usableCursor(value))) {
       throw new Error(invalidPage)
     }
     // A wrapper cannot redirect a transcript to a different continuation
@@ -106,6 +99,12 @@ function reviewPage(page      ) {
     if (source.limited !== undefined) {
       if (limited !== undefined && limited !== source.limited) throw new Error(invalidPage)
       limited = source.limited
+    }
+    for (const key of Object.keys(source)) {
+      if (!/^has[_-]?more$/i.test(key)) continue
+      const more = source[key]
+      if (typeof more !== 'boolean' || hasMore !== undefined && hasMore !== more) throw new Error(invalidPage)
+      hasMore = more
     }
     if (source.nextCursor !== undefined) bookmarks.add(source.nextCursor)
     if (source.cursor !== undefined) bookmarks.add(source.cursor)
@@ -120,7 +119,11 @@ function reviewPage(page      ) {
   if (limited && !hasNextCursor) {
     throw new Error('Incomplete clipped review transcript: limited without nextCursor. Use --report-file <path>.')
   }
-  return {rows,limited,next:bookmarks.values().next().value}
+  const next = bookmarks.values().next().value
+  if (hasMore && !next || hasMore !== undefined && limited !== undefined && hasMore !== limited) {
+    throw new Error(invalidPage)
+  }
+  return {rows,limited:limited ?? hasMore,next}
 }
 const PAGE_ITEM_CLIPPING_WARNING = /^Oversized (?:transcript text|tool input) was clipped\.?$/i
 const NON_TEXT_BLOCKS = new Set(['tool-call','tool-result','image-ref','image','file','reasoning','thinking'])
@@ -198,7 +201,7 @@ export function extractReviewVerdict(pages        ) {
   let finalClipped = false
   let pageHardClipped = false, pageItemClipped = false
   for (const page of pages) {
-    for (const source of pageSources(page)) {
+    for (const source of transcriptSources(page)) {
       const clipping = scanPageClipping(source)
       if (clipping.hard) pageHardClipped = true
       if (clipping.item) pageItemClipped = true
@@ -251,9 +254,10 @@ export function readReviewPages(call         , review      , maxPages = 200) {
   while (pages.length < maxPages) {
     let page
     try {
-      page = checked(call(['worker-read','--dispatch',review.dispatchId,'--source','auto','--limit','50',
-        ...(cursor ? ['--cursor',cursor] : [])],review.cwd),'worker-read')
-      for (const source of pageSources(page)) checkWorkerIdentity(source,review.dispatchId,review.orcaTaskId)
+      const read = () => checked(call(['worker-read','--dispatch',review.dispatchId,'--source','auto','--limit','50',
+        ...(cursor ? ['--cursor',cursor] : [])],review.cwd,readTiming(review,true)),'worker-read')
+      page = trackedRead(review,'read',read)
+      for (const source of transcriptSources(page)) checkWorkerIdentity(source,review.dispatchId,review.orcaTaskId)
     } catch (error) {
       throw new Error(invalidPage + ' ' + String(error),{cause:error})
     }
@@ -274,11 +278,6 @@ export function readReviewPages(call         , review      , maxPages = 200) {
     cursor = next
   }
   throw new Error('Review transcript exceeded pagination limit (' + maxPages + ' pages); refusing to parse incomplete transcript')
-}
-
-export function readSettledVerdict(call         , review      , report         ) {
-  if (!successful(showWorker(call,review),review)) throw new Error('Review worker ' + review.id + ' is not settled yet')
-  return readVerdict(call,review,report)
 }
 
 export function readVerdict(call         , review      , report         ) {

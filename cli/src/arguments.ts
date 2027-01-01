@@ -4,6 +4,8 @@ export const help = [
   'orca-wf <command> [--json]',
   '  models [--agent antigravity|codex|dsh] [--workspace path] [--json]',
   '  recipes [--cwd path] [--json]',
+  '  handoff check --file <path|-> [--json] (local anonymous brief check, human inspection required)',
+  '  handoff result --item n --file <path|-> [--json] (local check only, never sends)',
   '  mode [show] [--workspace path|id OR --bot lead|scholar]',
   '  mode set [team|duo|off] [--internal-subagents deny|ask|allow] [--workspace path|id OR --bot lead|scholar OR --global]',
   '  dispatch research --cwd abs --task id --goal text [--item n] [--worktree selector]',
@@ -15,7 +17,7 @@ export const help = [
   '  dispatch sub-helper --parent-task id [--readonly | --writable paths...] (--goal text | --goal-file path)',
   '    [--wait] [--timeout ms] [--agent dsh|codex|antigravity|claude] [--model id] [--effort level]',
   '  settle helperTaskId [--json]',
-  '  Replace --goal text with --goal-file <path> (UTF-8). Dev accepts [--verify-cmd <cmd>].',
+  '  Replace --goal text with --goal-file <path> (UTF-8). Dev accepts [--verify-cmd <cmd> [--before-exit 1..255]].',
   '  All dispatches accept [--model id] [--effort level]. Only non-helper dispatches accept repeatable [--deps ref[,ref] ...].',
   '  New child worktrees accept [--repo selector] (defaults to the registered Git root).',
   '  review-result --dev-task id --review-task id --verdict pass|fail|blocked --summary text',
@@ -28,10 +30,11 @@ export const help = [
   '    [--auto-authorize] [--criteria text] [--allow-empty] [--note text] [--escalate] [--fresh] [--json]',
   '  resume id (retry an exited dev, research, sub-research or review worker in its original workspace)',
   '  reconcile id --reason text (freeze an abandoned reservation before manual unfreeze)',
+  '  reconcile id --abandon --reason text (retire a verified closed dev or obsolete review as stopped)',
   '  accept id [--note text] [--manual-override --reason text] | rework id (--feedback text | --feedback-file path) [--agent id] [--criteria text]',
   '  Rework, finish and advance accept [--fresh] [--escalate] [--model id] [--effort level].',
   '  authorize-rework id --gate id --reason text',
-  '  stop id [--reason text] | unfreeze id --reason text',
+  '  stop id [--reason text] | unfreeze id [--continue] --reason text',
   '  status [--tree] [--full] [--workspace path OR --bot lead|scholar] [--active] [--limit n] [--json]',
   '    --tree shows live tasks and the role blueprint. Add --json for a structured hierarchy.',
   '  prune [--older-than 7d|24h|30m] [--all] [--dry-run] [--keep-audit n]',
@@ -53,11 +56,11 @@ export function parse(args: string[]) {
   const options: Record<string, string> = Object.create(null)
   const writable: string[] = []
   const deps = new Set<string>()
-  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','auto-authorize','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree','global','leader-options']
+  const booleans = ['readonly','manual-override','isolate','high-risk','from-bot','full','json','auto-rework','auto-authorize','escalate','wait','allow-empty','fresh','all','active','dry-run','apply','tree','global','leader-options','abandon','continue']
   const expectations = ['expected-current','expected-desired']
   const guards = [...expectations,'expected-model','expected-effort','expected-home','expected-workspace-id']
-  const unique = [...guards,'repo','recipe','internal-subagents']
-  const values = 'review-agent review-model review-effort review-fallback-agent review-fallback-model review-fallback-effort fallback-agent fallback-model fallback-effort max-rounds total-timeout poll-ms agent workspace bot task goal goal-file verify-cmd model effort cwd item worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
+  const unique = [...guards,'repo','recipe','internal-subagents','before-exit','item','file']
+  const values = 'review-agent review-model review-effort review-fallback-agent review-fallback-model review-fallback-effort fallback-agent fallback-model fallback-effort max-rounds total-timeout poll-ms agent workspace bot task goal goal-file verify-cmd model effort cwd worktree delegation name parent-task dev-task criteria review-task report-file verdict summary note feedback reason next timeout max-rework feedback-file gate older-than keep-audit limit'.split(' ')
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (!arg.startsWith('--')) { positionals.push(arg); continue }
@@ -65,7 +68,7 @@ export function parse(args: string[]) {
     if (booleans.includes(key)) options[key] = 'true'
     else {
       if (!values.includes(key) && !unique.includes(key) && !['writable','deps'].includes(key)) {
-        throw new Error('Unknown option ' + arg)
+        throw new Error(args[0] === 'handoff' ? 'Unknown handoff option' : 'Unknown option ' + arg)
       }
       if (!args[i+1]?.trim() || args[i+1].startsWith('--')) throw new Error('Missing value for ' + arg)
       if (key === 'deps') {
@@ -153,7 +156,8 @@ export function parse(args: string[]) {
   const allowed: Record<string,string> = {
     mode:positionals[1] === 'set' ? 'workspace bot global internal-subagents' : 'workspace bot',
     models:'agent workspace',recipes:'cwd',
-    'dispatch dev':'task cwd goal goal-file writable verify-cmd recipe max-rework criteria delegation escalate isolate high-risk from-bot item worktree name repo model effort deps bot workspace',
+    handoff:positionals[1] === 'result' ? 'file item' : 'file',
+    'dispatch dev':'task cwd goal goal-file writable verify-cmd before-exit recipe max-rework criteria delegation escalate isolate high-risk from-bot item worktree name repo model effort deps bot workspace',
     'dispatch research':'task cwd goal goal-file item worktree name repo model effort deps bot workspace',
     'dispatch sub-research':'parent-task goal goal-file cwd model effort deps bot workspace',
     'dispatch sub-helper':'parent-task goal goal-file readonly writable wait timeout agent model effort workspace bot',
@@ -163,9 +167,9 @@ export function parse(args: string[]) {
     advance:'wait timeout allow-empty criteria auto-rework report-file note fresh escalate model effort review-model review-effort bot workspace',
     autopilot:'max-rounds timeout total-timeout poll-ms agent model effort fallback-agent fallback-model fallback-effort review-agent review-model review-effort review-fallback-agent review-fallback-model review-fallback-effort auto-authorize criteria allow-empty note escalate fresh bot workspace',
     finish:'review-task auto-rework note report-file fresh escalate model effort criteria',
-    accept:'note manual-override reason workspace bot',resume:'',reconcile:'reason',
+    accept:'note manual-override reason workspace bot',resume:'',reconcile:'reason abandon',
     rework:'feedback feedback-file criteria fresh escalate agent model effort',
-    'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason',status:'full workspace bot active limit tree',
+    'authorize-rework':'gate reason',stop:'reason',unfreeze:'reason continue',status:'full workspace bot active limit tree',
     prune:'older-than all dry-run keep-audit',sync:'workspace',
     'sync-orca':'bot apply leader-options ' + guards.join(' '),checkpoint:'cwd summary next'
   }

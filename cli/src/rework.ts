@@ -3,12 +3,14 @@ import { readFileSync } from 'node:fs'
 import { collaborators } from '../../plugin/src/collaboration.ts'
 import { preflight, type CollaborationFor } from './dispatch.ts'
 import { dispatchModel, launchModel } from './models.ts'
-import { checkWorkerWorktree, ConfirmedStartFailure, delivery, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isSystemErrorCode, isUncertainSendText, orca, orcaCli, requireRelease,
-  recoverReopenedStart, reviewSettled, scanOrcaValues, selectorPath, sendRecoveryPaths, showWorker, startWorker, UNRESUMABLE_MESSAGE,
+import { checkPrompt, checkVerifyCommand } from './privacy.ts'
+import { checkSettledChildren } from './recovery.ts'
+import { assertNotCancelled, checkWorkerWorktree, ConfirmedStartFailure, followUpDelivery, exactToken, exitConfirmed, getOuterEnvelope, getRawResult, hostResult, isAmbiguousLifecycle, isSystemErrorCode, isUncertainSendText, orca, orcaCli, requireRelease,
+  followUpItem, currentWorkerWorktree, recoverReopenedStart, replacementProof, reviewSettled, scanOrcaValues, selectorPath, sendRecoveryPaths, showWorker, startWorker, UNRESUMABLE_MESSAGE, verifyWorkerReceipt,
   UncertainStart, warmAntigravityCatalog, workerWorktree, type Adapter } from './orca-adapter.ts'
-import { activeDev, applyGateResult, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, reserve, rotateWorker, startGuards, task, transaction, type State, type Task } from './state.ts'
-import { changedPathsSinceDev, directory, gitRoot, overlaps } from './workspace.ts'
-import { excerpt } from './verification.ts'
+import { activeDev, applyGateResult, assertNoActiveReview, assertUnchanged, checkFrozen, clearReservation, failReservation, finalizeGate, invalidateReviews, priorReviewers, reserve, rotateWorker, startGuards, task, transaction, WorkerConflict, type State, type Task } from './state.ts'
+import { baseline, changedPathsSinceDev, directory, gitRoot, overlaps } from './workspace.ts'
+import { excerpt, reproGuidance, riskGuidance, verificationEvidence } from './verification.ts'
 
 type Options = Record<string,string>
 type Advice = {
@@ -19,6 +21,8 @@ type Advice = {
   reviewTask?:string
   gateReason?:string
   verifyFailure?:string
+  baselineSha?:string
+  verifyExit?:number | null
 }
 export type ReworkPacket = Advice & {rev:number; attempt:number; writable:string[]; changedPaths:string[]}
 
@@ -31,6 +35,21 @@ export function packet(dev: Task, advice: Advice): ReworkPacket {
     writable:dev.writable,changedPaths:changedPathsSinceDev(dev).slice(0,50)
   }
 }
+
+// Compare only against the last *dispatched* round. Re-reading a failure
+// before acting, a manual intervention or a new revision must remain usable.
+export function repeatedFailure(dev: Task, next: ReworkPacket, autoAuthorize = false) {
+  const last = dev.lastReworkPacket
+  if (!last || next.source === 'manual' || last.source !== next.source || last.rev !== dev.rev ||
+      dev.nextReworkFresh || !next.baselineSha || last.baselineSha !== next.baselineSha ||
+      (!autoAuthorize && dev.reworkUsed >= dev.maxRework)) return false
+  const normalize = (s:string) => s.trim().replace(/\s+/g,' ')
+  const signature = (p:ReworkPacket) => JSON.stringify([p.gateReason,p.verifyExit,
+    p.violations?.length ? p.violations.map(normalize).sort() : normalize(p.verifyFailure ?? p.summary)])
+  return signature(last) === signature(next) && baseline(dev.cwd).sha256 === next.baselineSha
+}
+
+export const repeatedMessage = 'Identical failure on unchanged work. Inspect the evidence and provide new feedback with orca-wf rework before another independent review.'
 
 export function unlockCommand(dev: Task) {
   return 'orca-wf authorize-rework ' + dev.id + ' --gate ' + dev.pendingGateId + " --reason '<reason>'"
@@ -305,13 +324,6 @@ function unresumable(error: unknown, dev: Task) {
   return scanOrcaValues(payload,() => {},allowKey) && rejected
 }
 
-function noReview(state: State, dev: Task) {
-  const running = Object.values(state.tasks).find(child =>
-    child.role === 'review' && child.status === 'active' &&
-    (child.parent === dev.id || dev.children.includes(child.id) || child.id === dev.latestReview))
-  if (running) throw new Error('Active review ' + running.id + '. Wait for its result or run orca-wf stop ' + running.id + ' before rework.')
-}
-
 export function manualRework(id: string, o: Options, call: Adapter, hostCall: Adapter = orcaCli, collaborationFor?: CollaborationFor) {
   const dev = transaction(state => activeDev(state,id))
   const feedback = o['feedback-file'] ? readFileSync(o['feedback-file'],'utf8').replace(/^\uFEFF/,'') : o.feedback
@@ -331,16 +343,25 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
   fullFeedback?: string, collaborationFor?: CollaborationFor) {
   const id = dev.id
   const freshAgent = (o.agent ?? dev.agent) as Task['agent']
+  checkVerifyCommand(dev.verifyCmd)
+  checkPrompt(dev.goal,o.criteria,fullFeedback,advice.summary,...advice.checks ?? [],...advice.violations ?? [])
   if (!collaborators.some(agentId => agentId === freshAgent)) {
     throw new Error('Invalid --agent: ' + freshAgent)
   }
+  const reworkReviewers = (state: State, parent: Task, expected?: Task[]) => priorReviewers(state,parent,undefined,expected,true)
+  const reviewers = transaction(state => {
+    const current = activeDev(state,id,dev)
+    assertNoActiveReview(state,current)
+    if (current.pendingGateId || current.reworkUsed >= current.maxRework) return
+    return reworkReviewers(state,current)
+  })
+  if (!reviewers) return humanGate(dev,call,advice.summary)
+  const recheckReviewers = checkSettledChildren(call,reviewers)
   const reserved = transaction(state => {
     const current = activeDev(state,id,dev)
-    noReview(state,current)
-    if (current.pendingGateId || current.reworkUsed >= current.maxRework) return
+    reworkReviewers(state,current,reviewers)
     return reserve(current,'rework')
   })
-  if (!reserved) return humanGate(dev,call,advice.summary)
   const agentChanged = freshAgent !== dev.agent
   const resolvedCollab = agentChanged && collaborationFor ? collaborationFor(dev.workspace,dev) : undefined
   const roleSel = agentChanged && resolvedCollab?.profile.roles.dev === freshAgent
@@ -356,33 +377,41 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
     !dev.dispatchId ? 'session_unresumable' : undefined
   const subject = 'Rework ' + id + ' (rev ' + advice.rev + ' #' + advice.attempt + ')'
   const body = ['Inspect existing incremental changes. Fix all listed issues strictly within writable paths and rerun checks.',
-    JSON.stringify(advice),fullFeedback && fullFeedback.length > 800 ? fullFeedback : '',
+    JSON.stringify(advice),
+    reproGuidance,dev.highRisk && riskGuidance,
+    dev.verifyResult && 'Prior verification: ' + JSON.stringify(verificationEvidence(dev)),
+    fullFeedback && fullFeedback.length > 800 ? fullFeedback : '',
     o.criteria && 'Criteria: ' + o.criteria].filter(Boolean).join('\n')
   const guards = startGuards(reserved,state => {
-    noReview(state,dev)
+    reworkReviewers(state,dev,reviewers)
     const root = gitRoot(dev.cwd)
     if ((!root && state.locks[dev.cwd] !== id) ||
         Object.entries(state.locks).some(([path,owner]) => owner !== id && overlaps(path,root ?? dev.cwd))) {
       throw new Error('Lost write lock during rework')
     }
-  })
+  },recheckReviewers)
   let mutation = false
   let launchAttempted = false
   let defaulted = false
   let response: ReturnType<Adapter> | undefined
+  const reports: ReturnType<Adapter>[] = []
   let started: ReturnType<typeof startWorker> | undefined
   let verifiedId = dev.worktree.startsWith('id:') ? dev.worktree.slice(3) : undefined
   function verifyPriorTree(report: ReturnType<Adapter>) {
     const tree = workerWorktree(report)
     checkWorkerWorktree(tree,{cwd:dev.cwd,worktree:verifiedId ? 'id:' + verifiedId : dev.worktree})
-    verifiedId ??= tree.ids.values().next().value
   }
   let reopenedStartFailed: ConfirmedStartFailure | undefined
   try {
     if (!freshReason) {
+      const show = showWorker(call,dev)
+      reports.push(show)
+      const itemArgs = followUpItem(show,dev)
+      verifyWorkerReceipt(show,dev,'poll')
+      guards.verify()
       mutation = true
       try {
-        response = call(['send','--to','dispatch:' + dev.dispatchId,'--type','handoff','--subject',subject,'--body',body],dev.cwd)
+        response = call(['send','--to','dispatch:' + dev.dispatchId,'--type','handoff','--subject',subject,'--body',body,...itemArgs],dev.cwd)
       } catch (error) {
         try { recoverReopenedStart(call,error,dev,guards.verify) }
         catch (recovered) {
@@ -410,14 +439,9 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       }
       if (!freshReason) {
         const tree = workerWorktree(response ?? {},true)
-        const sent = delivery(response,dev.dispatchId)
+        const sent = followUpDelivery(response!,dev,itemArgs)
         checkWorkerWorktree(tree,dev,'Send ' + JSON.stringify(sent))
-        const changedDispatch = sent.dispatchId && sent.dispatchId !== dev.dispatchId
-        const changedTask = sent.taskId && sent.taskId !== dev.orcaTaskId
-        if (sent.followUp || changedDispatch || changedTask) {
-          if (!changedDispatch || !changedTask) throw new Error('Ambiguous follow-up dispatch')
-          started = {dispatchId:sent.dispatchId,taskId:sent.taskId,path:undefined,worktreeId:undefined}
-        }
+        if (sent) started = {...sent,path:undefined,worktreeId:undefined}
       } else mutation = false
     }
     if (freshReason) {
@@ -440,21 +464,42 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
         }
       }
       preflight(freshAgent,call,model,hostCall)
+      let beforeStart = guards.verify
       if (dev.dispatchId) {
-        const show = showWorker(call,dev)
-        verifyPriorTree(show)
+        const inspect = () => {
+          const show = showWorker(call,dev)
+          reports.push(show)
+          assertNotCancelled(show)
+          verifyPriorTree(show)
+          verifiedId ??= currentWorkerWorktree(show).ids.values().next().value
+          return show
+        }
+        const show = inspect()
         if (!reviewSettled(show)) throw new Error('Prior worker is still active or unverifiable: ' + dev.dispatchId)
-        if (!exitConfirmed(show,show)) {
-          mutation = true
-          guards.verify()
-          const released = requireRelease(call(['worker-release','--dispatch',dev.dispatchId],dev.cwd),dev)
-          const after = showWorker(call,dev)
-          verifyPriorTree(released)
-          verifyPriorTree(after)
-          if (!exitConfirmed(released,after) || !reviewSettled(after)) {
+        const reclaim = !exitConfirmed(show,show)
+        const prior = replacementProof(show,dev,reclaim)
+        let released: ReturnType<Adapter> | undefined
+        const recheck = () => {
+          const current = inspect()
+          if (released && (!exitConfirmed(released,current) || !reviewSettled(current))) {
             throw new Error('Prior worker release not confirmed: ' + dev.dispatchId)
           }
+          const fresh = replacementProof(current,dev,reclaim && !released)
+          if (fresh.binding !== prior.binding || !released && fresh.status !== prior.status) {
+            throw new Error('Prior worker changed during rework: ' + dev.dispatchId)
+          }
+          guards.verify()
         }
+        if (reclaim) {
+          recheck()
+          mutation = true
+          const reply = call(['worker-release','--dispatch',dev.dispatchId],dev.cwd)
+          reports.push(reply)
+          assertNotCancelled(reply)
+          released = requireRelease(reply,{...dev,runId:prior.runId,terminalId:prior.terminalId})
+          verifyPriorTree(released)
+        }
+        beforeStart = recheck
       }
       const spec = ['[triad-wf role=dev delegation=' + dev.delegation + ']','Task: ' + id,dev.goal,
         'Writable paths only: ' + JSON.stringify(dev.writable),dev.verifyCmd && 'Verify: ' + dev.verifyCmd,subject,body].filter(Boolean).join('\n')
@@ -464,7 +509,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       if (dev.item) args.push('--item',dev.item)
       guards.verify()
       launchAttempted = true
-      started = startWorker(call,args,dev.cwd,guards,
+      started = startWorker(call,args,dev.cwd,{...guards,beforeStart},
         verifiedId ? 'id:' + verifiedId : dev.worktree)
       mutation = true
       const path = started.path ?? selectorPath(started.worktreeId ?? '')
@@ -478,7 +523,7 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
       const t = task(state,id)
       assertUnchanged(t,reserved)
       checkFrozen(state,t.workspace,t.cwd)
-      noReview(state,t)
+      reworkReviewers(state,t,reviewers)
       const at = new Date().toISOString()
       if (started) {
         rotateWorker(state,t,started.dispatchId,started.taskId)
@@ -509,9 +554,9 @@ export function rework(dev: Task, advice: ReworkPacket, o: Options, call: Adapte
     if (!started && error instanceof ConfirmedStartFailure) {
       failReservation(reserved,error,false,undefined,undefined,{action:'start-failed-clean',reason:error.message})
     }
-    const frozen = mutation || error instanceof UncertainStart
+    const frozen = mutation || error instanceof UncertainStart || error instanceof WorkerConflict
     const launch = started ?? (launchAttempted && error instanceof UncertainStart ? error : undefined)
     const recovery = launch ? {...launch,verifiedId} : freshReason ? undefined : {paths:sendRecoveryPaths(response,error)}
-    failReservation(reserved,error,frozen,recovery)
+    failReservation(reserved,error,frozen,recovery,undefined,undefined,[response,...reports])
   }
 }

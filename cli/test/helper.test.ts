@@ -46,7 +46,12 @@ function fixture(t: TestContext, git = false, devOptions: string[] = []) {
     assert.ok(!existsSync(runtimePaths().state + '.lock'))
     calls.push(args)
     if (args[0] === 'gate-create') return {gateId:'gate_test'}
-    if (args[0] === 'worker-show') return {state:mock.state,...(mock.state !== 'running' && {liveness:'exited'}),...mock.show}
+    if (args[0] === 'worker-show') {
+      const dispatchId = flag(args,'--dispatch')
+      const current = Object.values(state().tasks).find(worker=>worker.dispatchId===dispatchId)
+      return {dispatchId,taskId:current?.orcaTaskId ?? dispatchId.replace(/^d/,'t'),worktreeId:'repo::'+cwd,followedBy:null,state:mock.state,
+        ...(mock.state !== 'running' && {stage:'settled',terminalState:'released',liveness:'exited'}),...mock.show}
+    }
     if (args[0] === 'worker-read') return {messages:[{role:'assistant',text:mock.summary}]}
     if (args[0] === 'worker-stop') return {ok:true}
     if (args[0] === 'send') return mock.send ?? {messageId:'delivered',dispatchId:'d'+calls.length,taskId:'t'+calls.length}
@@ -65,6 +70,81 @@ function fixture(t: TestContext, git = false, devOptions: string[] = []) {
   run('dispatch','dev','--cwd',cwd,'--task','dev','--goal','implement','--writable','src',...devOptions)
   return {run,helper,calls,cwd,root,mock,review,state}
 }
+
+for (const show of [{ok:false,error:'show unavailable'},{closedBy:'user'},{state:'cancelled'}]) {
+  test('pre-send read errors cost no helper use and cancellation stays binding: ' + Object.keys(show)[0],t => {
+    const {helper,calls,mock,state} = fixture(t,false,['--item','67'])
+    const first = helper('dev','--readonly')
+    mock.show=show
+    const next = helper('dev','--readonly')
+    assert.equal(next.ok,false)
+    assert.match(next.reason,/worker-show|cancel/i)
+    const saved = state().tasks[first.helperTaskId]
+    assert.equal(saved.operation,undefined)
+    assert.equal(saved.status,show.error ? 'active' : 'FROZEN')
+    if (!show.error) {
+      assert.equal(saved.freezeEvidence?.cancelled,true)
+      mock.show = {}
+      assert.throws(()=>helper('dev','--readonly'),/unavailable|frozen/i)
+    }
+    assert.equal(saved.helperBound,true)
+    assert.equal(saved.helperUses,1)
+    assert.equal(saved.dispatchId,first.dispatchId)
+    assert.equal(calls.some(args=>args[0]==='send'),false)
+  })
+}
+
+test('failed read preserves a completed helper result but a lost send freezes the binding exactly once',t => {
+  const {helper,calls,mock,state} = fixture(t,false,['--item','67'])
+  const first = helper('dev','--readonly','--wait')
+  const prior = state().tasks[first.helperTaskId]
+  mock.show={ok:false,error:'read failed'}
+  assert.equal(helper('dev','--readonly').ok,false)
+  const saved = state().tasks[first.helperTaskId]
+  assert.equal(saved.status,'completed')
+  assert.equal(saved.operation,undefined)
+  assert.deepEqual(saved.helperResult,prior.helperResult)
+  assert.equal(saved.helperUses,1)
+  mock.show={}
+  mock.send={messageId:'ambiguous'}
+  assert.equal(helper('dev','--readonly').ok,false)
+  assert.equal(state().tasks[first.helperTaskId].status,'FROZEN')
+  assert.equal(calls.filter(args=>args[0]==='send').length,1)
+})
+
+for (const linked of [false,true]) test('helper settling during send needs a confirmed item on the replacement ' + linked,t => {
+  const {helper,calls,mock,state} = fixture(t,false,['--item','67'])
+  const first = helper('dev','--readonly')
+  mock.state='running'
+  mock.send={messageId:'sent',delivery:{followUp:{dispatchId:'new_d',taskId:'new_t',...linked ? {item:67} : {}}}}
+  const next = helper('dev','--readonly')
+  assert.equal(next.ok,linked)
+  assert.equal(next.item,linked ? '67' : undefined)
+  const saved = state().tasks[first.helperTaskId]
+  assert.equal(saved.status,linked ? 'active' : 'FROZEN')
+  assert.equal(saved.dispatchId,linked ? 'new_d' : first.dispatchId)
+  assert.equal(calls.filter(a=>a[0]==='send').length,1)
+  assert.equal(calls.at(-1)!.includes('--item'),false)
+})
+
+test('review helpers inherit the item on start and finished follow-up, never on live guidance',t => {
+  const {helper,review,calls,mock,state} = fixture(t,false,['--item','67'])
+  const r = review()
+  const first = helper(r.id)
+  assert.equal(state().tasks[first.helperTaskId].item,'67')
+  assert.equal(flag(calls.at(-1)!,'--item'),'67')
+  mock.state='running'
+  mock.send={messageId:'live'}
+  helper(r.id)
+  assert.equal(calls.at(-1)![0],'send')
+  assert.equal(calls.at(-1)!.includes('--item'),false)
+  mock.state='succeeded'
+  mock.send=undefined
+  helper(r.id,'--wait')
+  const finished = helper(r.id,'--wait')
+  assert.equal(finished.item,'67')
+  for (const args of calls.filter(a=>a[0]==='send').slice(1)) assert.equal(flag(args,'--item'),'67')
+})
 
 test('named helper pins the safe catalog effort in the launch and state', t => {
   const {helper,mock,calls,state} = fixture(t)
@@ -108,11 +188,13 @@ test('review has one clean session per revision, retires on verdict and stop, st
   const fresh = helper(next.id)
   assert.equal(fresh.reused,false)
   assert.notEqual(fresh.dispatchId,b.dispatchId)
+  assert.throws(()=>run('stop',next.id),/Resolve child/)
+  run('stop',fresh.helperTaskId)
   run('stop',next.id)
   assert.equal(state().tasks[fresh.helperTaskId].status,'stopped')
+  assert.throws(() => review('--delegation','auto'),/Invalid delegation/)
   const strict = review('--delegation','forbidden')
   assert.throws(() => helper(strict.id),/helper-readonly/)
-  assert.throws(() => review('--delegation','auto'),/Invalid delegation/)
 })
 
 for (const command of ['finish','advance']) test(command + ' retires review and dev bindings on pass', t => {
@@ -192,7 +274,7 @@ test('a completed helper cannot settle a new turn from a message-only receipt', 
   assert.match(next.reason,/ambiguous helper follow-up/i)
   assert.equal(next.summary,'')
   assert.deepEqual(next.evidence,[])
-  assert.deepEqual(calls.slice(offset).map(a => a[0]),['send'])
+  assert.deepEqual(calls.slice(offset).map(a => a[0]),['worker-show','send'])
   assert.equal(state().tasks[first.helperTaskId].status,'FROZEN')
   assert.deepEqual(state().tasks[parent],before)
 })
@@ -203,7 +285,7 @@ test('worker-show nonzero exit overrides success and a zero helper reply on wait
   for (const show of [{exitCode:17},{exitCode:0,result:{worker:{exitCode:17}}},{terminal:{exitCode:17},state:'failed'}]) {
     mock.show = show
     const result = helper('dev','--readonly','--wait')
-    assert.equal(result.exitCode,17)
+    assert.equal(result.exitCode,17,result.reason)
     assert.equal(result.ok,false)
     assert.equal(run('settle',result.helperTaskId).exitCode,17)
     assert.equal(state().tasks[result.helperTaskId].status,'stopped')
@@ -349,6 +431,9 @@ test('bot-scoped review generated command and implicit helper dispatch retain th
   process.env.ORCA_BOT_NAME = 'scholar'
   assert.equal(helper(r.id).reused,true)
   assert.equal(helper('dev','--readonly').effectiveAgent,'claude')
+  assert.throws(()=>run('stop',r.id),/Resolve child/)
+  run('stop',result.helperTaskId)
+  run('stop',r.id)
   assert.equal(review().collaborationSource,'bot:lead')
 })
 

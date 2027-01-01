@@ -44,26 +44,140 @@ calling Orca again. A sub-research worker that registers during gate
 processing keeps its place in the child list. Conflicting task changes
 freeze the task for inspection during recovery.
 
-Stopping a worker requires fresh exit evidence from `worker-show`, including
-a released terminal on a settled worker. When `worker-stop` returns
-`alreadySettled: true` with no contradictions and fresh `worker-show` confirms
-a settled/exited worker (or a clean `alreadyReleased` / `already_released`
-receipt followed by a clean `worker-show`), `stop` releases the lock cleanly
-without freezing. The CLI attempts `worker-release`
-for a settled reclaimable worker, then inspects it again.
-An explicit `running: true`, `active: true` or `exited: false` blocks retry
-and unlock even when another field reports a released terminal.
-A bare `stopped` status (without `alreadySettled: true`), missing evidence or
-contradictory results (`live`, `openSession`, `active`, `unsafe`, `conflict`,
-or identity mismatch) still freeze the task and workspace while retaining the lease. While a workspace is frozen,
-use an absolute path selector for other worktrees if their names cannot be
-resolved locally.
-If stop cannot be verified, inspect the worker first. Use unfreeze with a
-reason after reconciling it. This resumes tracking the task and preserves
-its lease until accepted or stopped. An unknown launch with no dispatch ID
-is retired by explicit unfreeze. Checkpoint refuses active or frozen work.
+Use `orca-wf stop <id>` only when you intend to stop the worker.
+The CLI checks local protections before contacting Orca. A dev must still
+match its launch snapshot. Pending gates, failed verification, binding
+reviews, active children and unreviewed edits keep the dev protected.
+Stopping a review leaves the dev's independent review requirement in place.
+Drift invalidates a verdict but cannot prove that its reviewer exited.
+When a manual result encounters drift and settlement is unclear, the
+review stays active. Before stopping or abandoning a dev, the CLI also
+checks stale reviewers for exit, release and successors.
+
+Every stop requires fresh `worker-show` evidence of the worker identity,
+worktree, settlement, exit, terminal release and end of lineage.
+An `alreadySettled` receipt alone is insufficient, with or without
+`processAction: none`. For an explicitly reclaimable settled terminal the
+CLI rechecks ownership before requesting release and verifies the result
+again. A bare `stopped` status, open session or conflicting evidence leaves
+ownership protected. Checkpoint refuses active or frozen work.
 
 ## Recover a worker or reservation
+
+### Inspect a frozen or obsolete task
+
+1. Run `orca-wf status --full --json`. Check the task's role, worker IDs,
+   reservations, children, latest review, verification and gates. Preserve
+   any changes that still need review. Check the actual worktree and
+   `orca orchestration worker-show --environment local --dispatch <dispatchId> --json`,
+   including the successor named by `dispatch.followedBy`. Check
+   `orca orchestration worker-list --environment local --json` for untracked
+   writers and compare every dispatch in `freezeEvidence.candidates` and
+   any recorded native task IDs in `freezeEvidence.candidateTasks`.
+2. For a confirmed live worker, `orca-wf unfreeze parser --reason "Verified current worker"`
+   resumes tracking and retains write ownership. For a closed dispatch
+   that still needs review or retry, use
+   `orca-wf unfreeze parser --continue --reason "Continue pending review"`
+   only after checking its original directory and identity. This requires
+   the same dispatch with no successor. Continue through the normal
+   `advance`, `finish` or `resume` checks as appropriate.
+3. Only when deliberately abandoning an obsolete attempt, run
+   `orca-wf reconcile parser --abandon --reason "Obsolete attempt, unchanged worktree"`.
+   This targeted command works for active and frozen dev records. For a
+   superseded review, use its own workflow ID. Its parent must have ended
+   or have a newer binding review. Resolve active children and current
+   review obligations first. Run `orca-wf status --full --json` again to
+   check the stopped record, audit reason, remaining locks and reviews.
+
+`--abandon` makes read-only Orca queries and records **stopped** locally.
+It removes only that task's lock and freeze entries, preserves worker IDs
+and files, and grants no approval or review verdict. A missing directory
+allows a read-only worker lookup from the caller's directory. A superseded
+review can still be retired. For a dev, the original worktree, launch
+manifest and Git HEAD or directory snapshot must be verifiable. If the
+worktree was removed, preserve the record until the original workspace
+and its contents can be verified. Creating an empty directory is unsafe.
+Neither age, Item status, nor a status refresh retires dev or review work.
+
+For a failed reviewer, use `reconcile <old-review-id> --abandon --reason TEXT`
+only if it has exited and released its terminal without a successor, and
+the active dev has a newer completed **FAIL** on the same current snapshot.
+The failed process can report `worker.exitCode: 1` in this case. An error
+from the command or cleanup still blocks retirement.
+Explicit abandonment saves the failed worker's identity, exit and the
+newer FAIL it depends on. Each rework, review launch and acceptance checks
+the old worker again. A stopped record alone cannot explain a nonzero exit.
+The newer FAIL stays binding until a successful rework dispatch. Rework
+uses the normal budget, and only a fresh independent PASS can unlock the dev.
+Each reviewer dispatch keeps the first run, terminal and predecessor IDs
+reported by the host, starting with the successful `worker-start` receipt.
+The CLI saves these fields with the dispatch and native task IDs, without
+copying the raw receipt. Pending polls, all transcript pages, manual verdicts,
+acceptance and rework must agree, even across separate CLI commands. An
+omitted field leaves earlier evidence in place. An explicit null predecessor
+means the dispatch has no predecessor. Conflicting aliases or evidence of
+a successor freeze the reviewer and keep the dev lock and rework budget
+intact. A confirmed retry with a new dispatch starts a new identity check
+from its own launch receipt, even when it reuses the native task.
+
+Other retirement requires fresh, consistent success, settlement, exit and
+terminal release for the recorded worker and any direct follow-up. A follow-up must
+have a new dispatch and native task ID, point back to the original dispatch,
+match its run and worktree, and have an explicit end of lineage. Only an
+explicit retry can reuse the same native task. Longer or changing chains, missing lineage,
+open sessions, cancellation, conflicting identity, reservations, failed
+verification, unresolved gates and active dependencies block recovery.
+The CLI rereads each worker before committing and rejects changes to the
+workflow state or workspace. After a refusal, inspect the new evidence
+before retrying. Leave uncertain replacements, conflicting worktrees,
+unknown freeze origins and user cancellations protected. Never edit the
+state or delete lock files to resolve a workflow record.
+
+A refused probe can freeze an active task or add evidence to an existing
+freeze. A user cancellation blocks retry, continuation and release even
+if later reports omit it. A successor must be verified directly on both
+reads with matching identity and terminal ownership. A later report of
+`followedBy: null` cannot clear a previously observed successor. If reports
+name different successors or disagree on a native task, preserve the
+freeze and escalate the conflicting records for operator inspection.
+
+Before a retry or fresh replacement the CLI checks the prior worker again.
+It also rechecks a reclaimable terminal before requesting release. Open
+sessions, stale reads and inconsistent resource or worktree IDs block the
+action. If `worker-release` names a successor or a different owner, the CLI
+freezes the task before starting a replacement. A later lookup that omits
+the transfer cannot authorize a retry. Inspect the recorded candidates
+and keep the lock and rework budget intact while ownership is uncertain.
+
+Check the worktree on the current dispatch, worker or projection. A worktree
+named only by cleanup, a release receipt or a resource owner cannot establish
+ownership. All reported owners must agree. A live worker with a released
+resource cannot be unfrozen. A nonzero command exit blocks the operation
+even if the embedded worker looks settled.
+
+These checks also protect a completed PASS awaiting acceptance. If a later
+worker lookup reports a user cancellation or a successor, the review freezes
+and the dev keeps its lock. A new lookup that omits that fact cannot clear
+the freeze. Inspect the review's recorded candidates and escalate conflicting
+receipts. Repeating `accept` or supplying a report file cannot clear them.
+
+Check every review page, including failed reads. If Orca reports a user
+cancellation or a successor in the response metadata alongside a transport
+error, the CLI preserves that evidence and stops retrying. Text in the
+conversation and tool output cannot establish either fact. If a child
+registered during the lookup, inspect both records with
+`orca-wf status --full --json`. Syncing the child does not clear the
+parent's evidence or release its lock.
+
+Check `sub-helper` and `sub-research` records even if an older CLI marked
+them completed or stopped. Parent retirement checks each child's recorded
+worker twice. A changed or unverifiable child blocks retirement. If a
+refresh reports a successor, a different owner or user cancellation,
+inspect the child's own `freezeEvidence`. Resolve the conflicting ownership
+with the operator before trying to retire the parent. A writable helper
+retains its write slot while frozen.
+
+### Recover an interrupted launch
 
 A lost launch receipt freezes the workspace and preserves candidate IDs in
 the audit. A timeout or explicit failure with IDs also freezes ownership.
@@ -155,19 +269,21 @@ cannot override a conflicting folder ID.
   Sub-research requires an active, unfrozen dev parent.
   Review also requires an active, ungated dev parent and an unchanged snapshot.
   If the snapshot changed, run `orca-wf stop <review-id>`.
-  If `review-result` already marked it completed,
-  skip that step. In team mode, run `orca-wf dispatch review --dev-task parser`
-  and wait for the new reviewer. The new review supersedes the manual verdict.
+  A completed manual review can be superseded once Orca confirms that the
+  reviewer exited and released its resources without a successor. In team
+  mode, run `orca-wf dispatch review --dev-task parser` and wait for the new
+  reviewer. Resolve any uncertain ownership before trying again.
 - If the CLI died before persisting a receipt, inspect the reservation's
   `lease` in `status --full --json` for owner host, PID, start time, operation
   and task. Run `orca-wf reconcile parser --reason "Owner exited before receipt"`
   to freeze the abandoned reservation. A live owner blocks reconciliation.
-  After verifying all candidate workers and stopping any untracked writer,
-  run `orca-wf unfreeze parser --reason "Verified worker-list and exits"`.
+  An abandoned reservation, missing native IDs or a lost replacement
+  receipt leaves ownership uncertain. Preserve the freeze and escalate
+  for operator inspection. A reason alone cannot clear the freeze.
   No reservation expires automatically.
 
-A confirmed stop cancels any pending gate locally. Check the
-`gate-cancelled` audit entry for native resolution failures before cleanup.
+Resolve any pending gate through the normal authorization process before
+attempting recovery. A stop cannot cancel the gate.
 
 ## Roles and Orca settings
 
@@ -344,7 +460,8 @@ orca-wf sync --workspace "$PWD" --json
   for strict review. Cite exit codes and file:line evidence and personally check
   high-risk findings and all core fail conclusions.
 - Each parent reuses its own read-only session by follow-up delivery. Completion
-  or stop of the parent retires it. Each new review starts without prior context.
+  of the parent retires it. Before explicitly stopping a parent, stop its bound
+  helper by workflow ID. Each new review starts without prior context.
   Use the same agent and model for follow-ups. Stop the binding before changing them.
 - A dev write requires a subset of its writable paths relative to the worktree
   root. One writable helper holds the slot at a time. Pause all other edits
@@ -437,6 +554,28 @@ acceptance.
   `{ id, action, rounds, devAgent, reviewAgent, switches, history, summary, text }`.
 
 ## Rework and authorization
+
+Only one active reviewer can own a dev task. If dispatch reports an existing
+review, use `advance` to follow it or stop that reviewer before replacing it.
+The reservation check also covers launches in progress. A stale pointer or a
+different worktree digest does not free an active reviewer.
+
+Before rework, resume or a replacement review, the CLI checks prior reviewers
+for confirmed exit, release and any successor. It checks them again before
+launch or delivery. `accept`, `finish` and `advance` repeat these checks before
+unlocking, even for stale reviews from older clients. A live worker, successor,
+missing evidence or conflicting ownership keeps the lock in place. A blocked
+rework consumes no attempt.
+
+Automatic rework compares the current failure with the last dispatched
+feedback in this revision. On the same workspace digest it compares normalized
+violations (or the summary if none), or the pre-review gate, exit code and
+bounded diagnostic. A repeat returns `reason: "repeated_failure"` before
+spending another attempt, including under `autopilot --auto-authorize`.
+Existing hard limits and manual gates still apply. Review the evidence, then
+give new instructions with `orca-wf rework parser --fresh --feedback-file fixes.txt`
+if warranted. A changed snapshot, different failure or authorized new revision
+can proceed. Every rework needs a fresh independent pass.
 
 ```sh
 orca-wf rework parser --feedback-file fixes.txt --escalate
@@ -593,11 +732,15 @@ at any depth invalidate the report, including escaped spellings of the same key.
 After `worker-show` confirms settlement without conflicting activity, `finish`
 reads assistant text via `worker-read`. Every page, including an empty final
 page, must agree with the review's dispatch and native task IDs when supplied.
-If the worker status or projection reports failure, the CLI rejects the
-transcript even after a successful `worker-show`. A repeated cursor at explicit
-end of transcript is valid. A cursor cycle during pagination or incomplete
+If host metadata on any page reports an active worker, pending input,
+failure or a different resource owner, the CLI rejects the transcript even
+after a successful `worker-show`. A PASS cannot override an explicit
+`released: false`, even if the process exited and `terminalState` is absent.
+The final page can repeat the previous cursor if it explicitly marks the
+end of the transcript. A cursor cycle during pagination or an incomplete
 transcript at the 200-page limit stops parsing. A limited page needs a
-continuation cursor. The response and nested transcript must agree on the
+`nextCursor`. A page with `hasMore: true` must supply a usable continuation
+cursor that advances the read. The response and nested transcript must agree on the
 cursor and whether more pages remain. The final page must contain a valid messages array,
 which may be empty. Failed or malformed pages prevent acceptance of an
 earlier pass. Each assistant message supersedes the previous verdict, even
@@ -632,8 +775,9 @@ and baseline checks still apply.
 - A blocked review leaves the dev task active even with `--auto-rework`.
   Resolve the blocker and request a fresh review.
 
-For a manual workflow, record the actual verdict with `review-result` and
-run `accept` separately. Both native workers must have succeeded, including
+For a manual workflow, `review-result` checks that the native reviewer has
+settled successfully before recording any verdict, including FAIL or BLOCKED.
+Run `accept` separately. Both native workers must have succeeded, including
 after a manual pass. Switching back to Duo still requires the linked Team
 review to pass. A terminal release or exit alone cannot establish success.
 Only for local tasks with no Orca IDs, `accept parser --manual-override --reason "Offline review verified"`
@@ -691,12 +835,18 @@ Use `orca-wf sync` to reconcile active research and sub-research with Orca.
 remain active and sync reports transport errors. Confirmed retryable failures
 and exits without a success report stay active so you can run the suggested
 `orca-wf resume <task-id>` or stop and redispatch. Other settled failures
-and cancellations are recorded as stopped with an outcome note.
+are recorded as stopped with an outcome note. Standalone research keeps
+that behavior for cancellation. Cancellation of a child freezes it for
+inspection and prevents automatic parent retirement.
 Dev, review and frozen tasks require explicit handling.
 Orca calls, verification commands and polling sleeps run outside
 `state.json.lock`. State transactions reserve launches and recheck task
 identity before committing results. Before accepting a reviewed task the
 CLI also rechecks the workspace digest inside the final transaction.
+Both `accept` and a passing `finish` check previously settled writable
+helpers before verification and again before unlocking. A successor,
+cancellation, incomplete release or changed helper record blocks acceptance.
+No earlier PASS can override those checks.
 `worker-show`, `worker-read`, `gate-resolve` and `worktree` calls time out after 10 seconds. All other
 Orca calls, including worker startup, default to 60 seconds. Set
 `ORCA_CLI_TIMEOUT_MS` to a positive integer in milliseconds to override both.
@@ -745,8 +895,95 @@ the job and checks for zero active processes. Output can finish draining
 after an on-time exit. The host must still close cleanly. Missing PowerShell,
 blocked native calls or unconfirmed cleanup fail verification. Allow up to
 20 extra seconds on Windows for setup, cleanup and result delivery.
-The runner keeps the first and last 2048 output characters and stores a
-head and tail summary of at most 1600 characters. Avoid printing credentials.
+The runner checks both output streams before truncation. A recognized sensitive marker suppresses
+the whole diagnostic. Otherwise it buffers the first and last 2048 characters
+and stores a summary of at most 1600 characters. Use a trusted project script
+such as `node test/verify.cjs`. The command is stored on the dev task and
+shared with workers. Keep paths relative. Checks reject recognizable private
+paths, credentials, query URLs and manuscript markers. Filtering can miss
+secrets, especially when encoded or split across streams.
+Never include private data or secrets in arguments, output, goals or feedback.
+
+### Reproducing a fix
+
+Use the smallest check that exercises the failure. For example, if
+`node --test test/zero.ts` actually failed with exit 1 on the original input,
+record that observation when starting the dev task.
+
+```sh
+orca-wf dispatch dev --cwd "$PWD" --task parser --goal-file goal.md --writable src test \
+  --verify-cmd "node --test test/zero.ts" --before-exit 1 --high-risk --item 67 --json
+```
+
+Replace 67 with the existing Item number. Omit `--before-exit` if no failing
+run was observed and explain the gap in the brief. It accepts 1–255 for the
+same configured command, including a recipe's command. It never executes a
+second command or counts toward acceptance. Dev and review prompts request
+the synthetic trigger or test location, expected and actual behavior and
+exit codes. `--high-risk` adds an audit of callers and external formats even
+with custom review criteria. Name the safety invariant, what was executed,
+what was only inspected and what remains unverified. Use the existing compact
+`summary` and `checks` in the strict review block.
+
+When configured, review dispatch and finish JSON expose `verification`.
+`check` points to the dev task's `verifyCmd`. A runner-observed failing exit
+and its digest and timestamp take precedence over a `source: "reported"`
+before value. Resume discards the cached pass and diagnostics while preserving
+the last failing exit, digest and timestamp for the next check.
+The after entry records the actual exit, digest, time and gate
+result. Null exit means no normal completion. Confirm the failure was for the
+intended reason. A passing check alone cannot accept team work.
+
+These practices draw on Cursor pstack's [proof](https://github.com/cursor/plugins/blob/aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb/pstack/skills/principle-prove-it-works/SKILL.md),
+[regression tests](https://github.com/cursor/plugins/blob/aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb/pstack/skills/tdd/SKILL.md)
+and [blast radius](https://github.com/cursor/plugins/blob/aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb/pstack/skills/blast-radius/SKILL.md)
+guides ([MIT, © 2026 Lauren Tan](https://github.com/cursor/plugins/blob/aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb/pstack/LICENSE)).
+This implementation uses the existing Triad runner and state. No upstream
+plugin, script or hook is needed.
+
+## Item tracking and anonymous handoffs
+
+From the bot chat, look up a safe reference with `orca bot item list --link <ref>`
+before adding an Item. Confirm the owner, then pass the same `--item <n>` to
+research and dev. Review, sub-research, helpers, retries and fresh launches
+carry that number. The CLI returns `item` on linked
+`advance`, `finish` and `autopilot` results. Orca owns Item tracking.
+
+Rework and helper reuse read the worker before sending. User cancellation
+blocks reuse and relaunch. A failed read costs no helper use. For a finished
+worker, the CLI sends `--item` and requires new dispatch and task IDs. Live
+guidance omits the flag. If the worker finishes during delivery, the receipt
+must explicitly link the new dispatch to that Item. An ambiguous write
+freezes ownership for inspection. Check the receipt and Item before recovery.
+Never resend to repair an uncertain link.
+
+Use the [shared brief and result examples](../assets/skills/orca-triad-workflow/SKILL.md#bot-collaboration)
+for engineering work from scholar to lead. Keep the original lead-owned Item,
+workflow task and message ID. Run these local checks on the exact JSON bodies
+(replace 67 with the original Item number).
+
+```sh
+orca-wf handoff check --file brief.json --json
+orca-wf handoff result --item 67 --file result.json --json
+```
+
+Use `--file -` for stdin. Each check accepts up to 16 KiB of UTF-8 JSON with
+unique, exact fields and single-line text up to 1024 characters per value.
+Use simple slash-separated repository names for `target_component` and start
+`minimal_repro` with `synthetic:`. Keep all three attestations literally true.
+The result requires a matching numeric `item`, `verification_results`,
+`change_scope` and `residual_risks`. Name each check and its actual integer
+exit code, such as `npm test exit 0`. A bare `exit 0` is insufficient.
+For a skipped run use `not run: <reason>`.
+Invalid input exits 1 without echoing the document.
+No checks create, update, send, execute or persist a handoff.
+
+Both sides must inspect the subject, body and links. Filtering obvious paths,
+credentials, identifiers, manuscript and library markers cannot detect all
+sensitive content or prove synthetic origin. On doubt, stop and ask for a
+new anonymous brief without quoting the input. After validation and manual
+inspection, lead comments the same safe result on the original Item and
+replies to the original message. Scholar retains all academic decisions.
 
 ## CCFA skills
 

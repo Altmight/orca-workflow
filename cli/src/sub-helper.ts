@@ -10,10 +10,12 @@ import type { parse } from './arguments.ts'
 import { preflight, type CollaborationFor } from './dispatch.ts'
 import { lastHelperReply, readReviewPages } from './finish.ts'
 import { effortAdvice, helperCatalog, lowerEfforts } from './models.ts'
-import { type Adapter, checkWorkerIdentity, checkWorkerWorktree, ConfirmedStartFailure, delivery, orca, selectorPath, settlement, showWorker,
+import { type Adapter, checkWorkerIdentity, checkWorkerWorktree, ConfirmedStartFailure, followUpDelivery, followUpItem, orca, selectorPath, settlement,
   startWorker, UncertainStart, UnsupportedEffort, workerFailureExit, workerWorktree } from './orca-adapter.ts'
 import { checkHelperInstalled } from './preflight.ts'
-import { assertNoHelperWriter, assertUnchanged, assertWorkerAvailable, available, checkFrozen, clearReservation,
+import { checkPrompt } from './privacy.ts'
+import { showTrackedWorker } from './recovery.ts'
+import { assertNoHelperWriter, assertUnchanged, assertWorkerAvailable, assertWorkerLease, available, checkFrozen, clearReservation,
   failReservation, inWorkspace, isFrozen, reserve, rotateWorker, startGuards, task, transaction, type State, type Task } from './state.ts'
 import { allowedTargets, baselineManifest, contains, gitHead, gitRoot, writableScope } from './workspace.ts'
 
@@ -30,7 +32,7 @@ function route(t: Task) {
 
 function output(t: Task, result: Partial<Result> = {}) {
   const details = {ok:true,exitCode:null,changedPaths:[],outOfScopePaths:[],summary:'',evidence:[],...result}
-  return {mode:mode(t),reused:(t.helperUses ?? 1) > 1,helperTaskId:t.id,dispatchId:t.dispatchId,
+  return {mode:mode(t),reused:(t.helperUses ?? 1) > 1,helperTaskId:t.id,dispatchId:t.dispatchId,item:t.item,
     agent:t.agent,model:t.model ?? null,...route(t),...details,
     text:t.id + ' ' + (details.reason || details.summary || t.status)}
 }
@@ -104,6 +106,7 @@ function acquire(input: Input, config: RuntimeConfig, collaborationFor: Collabor
   }
   const goal = o['goal-file'] ? readFileSync(o['goal-file'],'utf8').replace(/^\uFEFF/,'') : required('goal')
   if (!goal.trim()) throw new Error('Empty helper goal')
+  checkPrompt(goal)
   const {profile,mode:currentMode,collaborationSource} = collaborationFor(parent.workspace,parent)
   if (currentMode === 'off' || parent.role === 'review' && currentMode !== 'team') throw new Error('Mode does not permit helper')
   const agent = helperAgents.find(a => a === (o.agent ?? profile.roles.helper))
@@ -139,22 +142,16 @@ function acquire(input: Input, config: RuntimeConfig, collaborationFor: Collabor
           bound.requestedModel !== (model ?? null) || (o.effort && bound.effort !== effort)) {
         throw new Error('Bound helper unavailable or selection changed. Inspect and stop ' + bound.id + ' first.')
       }
-      bound.helperUses = (bound.helperUses ?? 1) + 1
-      bound.goal = goal
-      delete bound.note
-      // Keep the previous lifecycle until send proves which worker owns the turn.
-      delete bound.completedAt
-      delete bound.helperResult
-      return {parent,lease:reserve(bound,'send'),reused:true}
+      return {parent,lease:reserve(bound,'send'),nextGoal:goal}
     }
     const id = parent.id + '-helper-' + randomUUID().slice(0,8)
     if (id in s.tasks) throw new Error('Helper task ID collision')
-    const lease = s.tasks[id] = reserve({id,role:'sub-helper',parent:parent.id,mode:currentMode,agent,goal,
+    const lease = s.tasks[id] = reserve({id,role:'sub-helper',parent:parent.id,item:parent.item,mode:currentMode,agent,goal,
       model,effort,requestedAgent:agent,requestedModel:model ?? null,fallbackUsed:false,fallbackReason:null,
       workspace:parent.workspace,cwd,worktree:parent.worktree,writable:paths,delegation:'forbidden',collaborationSource,
       status:'active',dispatchId:'',orcaTaskId:'',children:[],rev:1,reworkUsed:0,maxRework:0,helperUses:1,
       helperBound:!write},'worker-start')
-    return {parent,lease,reused:false}
+    return {parent,lease}
   })
 }
 
@@ -174,8 +171,10 @@ function unavailable(error: unknown) {
     /DSH .*: configure |temporarily unavailable/i.test(detail)
 }
 
-function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Adapter, host: Adapter) {
+function run(lease: Task, parent: Task, nextGoal: string | undefined, input: Input, call: Adapter, host: Adapter) {
+  const reused = nextGoal !== undefined
   const t = {...lease}
+  if (reused) t.goal = nextGoal
   const spec = prompt(t)
   let uncertain = false
   let checkingAgent = false
@@ -246,15 +245,28 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
 
   try {
     if (reused) {
+      if (t.item && parent.item && t.item !== parent.item) throw new Error('Bound helper belongs to a different Item')
+      const target = {...t,item:t.item ?? parent.item}
+      const itemArgs = followUpItem(showTrackedWorker(call,target),target)
+      // Charge the use and retire the old result only after the read succeeds.
+      lease = transaction(s => {
+        const current = task(s,t.id)
+        assertUnchanged(current,lease)
+        assertUnchanged(available(task(s,parent.id)),parent)
+        checkFrozen(s,parent.workspace,t.cwd)
+        current.helperUses = (current.helperUses ?? 1) + 1
+        current.goal = t.goal
+        delete current.note
+        delete current.completedAt
+        delete current.helperResult
+        return current
+      })
       uncertain = true
-      const reply = call(['send','--to','dispatch:' + t.dispatchId,'--type','handoff','--subject',t.id,'--body',spec],t.cwd)
-      const sent = delivery(reply,t.dispatchId)
+      const reply = call(['send','--to','dispatch:' + t.dispatchId,'--type','handoff','--subject',t.id,'--body',spec,
+        ...itemArgs],t.cwd)
+      const sent = followUpDelivery(reply,target,itemArgs,true)
       checkWorkerWorktree(workerWorktree(reply,true),t,'Helper follow-up')
-      if (lease.status !== 'active' || sent.followUp ||
-          sent.dispatchId && sent.dispatchId !== dispatchId || sent.taskId && sent.taskId !== taskId) {
-        if (!sent.dispatchId || !sent.taskId || sent.dispatchId === dispatchId || sent.taskId === taskId) {
-          throw new Error('Ambiguous helper follow-up: expected fresh dispatch and task IDs')
-        }
+      if (sent) {
         dispatchId = sent.dispatchId
         taskId = sent.taskId
       }
@@ -286,7 +298,10 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
       if (!reused) {
         current.dispatchId = dispatchId
         current.orcaTaskId = taskId
-      } else if (dispatchId !== current.dispatchId) rotateWorker(s,current,dispatchId,taskId)
+      } else if (dispatchId !== current.dispatchId) {
+        rotateWorker(s,current,dispatchId,taskId)
+        current.item ??= parent.item
+      }
       current.status = 'active'
       clearReservation(current)
       s.audit.push({task:t.id,at:at(),action:reused ? 'helper-reused' : 'helper-started',reason:dispatchId,...route(current)})
@@ -294,12 +309,19 @@ function run(lease: Task, parent: Task, reused: boolean, input: Input, call: Ada
     })
   } catch (error) {
     const reason = compact(error)
+    if (reused && !uncertain) {
+      transaction(s => {
+        const current = task(s,t.id)
+        if (current.operationId === lease.operationId) clearReservation(current)
+      })
+      return {...t,status:'stopped' as const,note:reason}
+    }
     if (uncertain || error instanceof UncertainStart) {
       // Reuse the durable recovery path for ambiguous receipts. Only the helper
       // is frozen. Its write slot stays occupied until manual reconciliation.
       try { failReservation(lease,error,true,{dispatchId,taskId}) }
       catch (failure) {
-        return {...t,status:'FROZEN' as const,note:compact(failure)}
+        return {...lease,item:undefined,status:'FROZEN' as const,note:compact(failure)}
       }
     }
     const action = error instanceof ConfirmedStartFailure ? 'start-failed-clean' : 'helper-failure'
@@ -347,7 +369,7 @@ export function recordHelperResult(s: State, t: Task, result: Result) {
 export function settleHelper(id: string, call: Adapter, timeout = 0, timing: Timing = {}) {
   const t = transaction(s => {
     const t = available(task(s,id))
-    if (t.role !== 'sub-helper' || isFrozen(s,t)) throw new Error('Expected unfrozen helper task')
+    if (t.role !== 'sub-helper' || isFrozen(s,t) || t.operationId !== undefined || t.lease !== undefined) throw new Error('Expected unfrozen, available helper task')
     return t
   })
   if (t.helperResult) return output(t,t.helperResult)
@@ -358,14 +380,23 @@ export function settleHelper(id: string, call: Adapter, timeout = 0, timing: Tim
   const expired = () => output(t,{ok:false,reason:'Helper timeout. Run orca-wf settle ' + id + ' or stop it.'})
   try {
     for (;;) {
-      const report = showWorker(call,t,timeout ? {now,sleep,deadline} : undefined)
+      const report = showTrackedWorker(call,t,timeout ? {now,sleep,deadline} : undefined)
       if (timeout && now() >= deadline) return expired()
-      const state = settlement(report)
+      const state = settlement(report,'helper')
       if (state.status !== 'pending') {
         let reply = report.summary ?? report.worker?.summary ?? report.result?.summary ?? ''
-        const read: Adapter = (args,cwd) => call(args,cwd,timeout ? {now,sleep,deadline} : undefined)
+        let received = false
+        const read: Adapter = (args,cwd) => {
+          const page = call(args,cwd,timeout ? {now,sleep,deadline} : undefined)
+          received = true
+          return page
+        }
         try { reply = lastHelperReply(readReviewPages(read,t,4)) || reply }
-        catch { /* Worker-show remains authoritative. Only the compact brief is optional. */ }
+        catch (error) {
+          // A missing brief is optional. Never ignore contradictory metadata
+          // from a returned page or a veto retained on a failed read.
+          if (received) throw error
+        }
         if (timeout && now() >= deadline) return expired()
         const diff = helperDiff(t)
         const parsed = helperReply(typeof reply === 'string' ? reply : '')
@@ -374,7 +405,8 @@ export function settleHelper(id: string, call: Adapter, timeout = 0, timing: Tim
         const ok = state.status === 'succeeded' && exitCode === 0
         return transaction(s => {
           const current = task(s,t.id)
-          assertUnchanged(current,t)
+          assertWorkerLease(s,t)
+          if (isFrozen(s,current)) throw new Error('Helper froze during settlement')
           return recordHelperResult(s,current,{...diff,...parsed,ok,exitCode,
             reason:ok ? undefined : 'Helper failed: ' + compact(state.status === 'succeeded' ? 'exit ' + exitCode : state.reason)})
         })
@@ -392,8 +424,8 @@ export function dispatchHelper(input: Input, config: RuntimeConfig, collaboratio
   call: Adapter, host: Adapter, timing: Timing) {
   const acquired = acquire(input,config,collaborationFor)
   if (acquired.refused) return acquired.refused
-  const {lease,parent,reused} = acquired
-  const t = run(lease,parent,reused,input,call,host)
+  const {lease,parent,nextGoal} = acquired
+  const t = run(lease,parent,nextGoal,input,call,host)
   if (t.status !== 'active') return output(t,{ok:false,reason:t.note})
   if (input.options.wait) return settleHelper(t.id,call,Number(input.options.timeout ?? 120000),timing)
   return output(t)

@@ -53,6 +53,14 @@ function setup(t: TestContext) {
       if (!mock.current) throw new Error('Coordinator unavailable')
       return mock.current
     }
+    if (args[0] === 'worker-show' && !mock.showReport && mock.liveness === 'exited') {
+      const dispatchId = flag(args,'--dispatch')!
+      const worker = Object.values(state().tasks).find(t=>t.dispatchId===dispatchId)
+      if (worker?.role==='review' || calls.some(a=>a[0]==='worker-stop' && flag(a,'--dispatch')===dispatchId)) {
+        return {dispatchId,taskId:worker?.orcaTaskId,worktreeId:'repo::'+dir,
+          state:'succeeded',stage:'settled',liveness:'exited',terminalState:'released',followedBy:null}
+      }
+    }
     if (args[0] === 'worker-show') return mock.showReport ?? (mock.liveness === undefined ? {} : {state:mock.liveness === 'exited' ? 'succeeded' : 'running',observation: {liveness:mock.liveness}})
     if (args[0] === 'worker-stop' && mock.stopUnknown) throw new Error('stop_unknown')
     if (args[0] === 'worker-stop') return mock.stopReport
@@ -1859,10 +1867,13 @@ test('rework invalidates pass, sends twice, then opens one gate',t => {
   assert.throws(retry,/gate-42/)
   assert.throws(retry,/gate-42/)
   assert.equal(state().tasks.dev.reworkUsed,2)
-  assert.deepEqual(calls.map(c => c[0]),['worker-start','worker-start','send','send','gate-create'])
+  const reviewerPolls = calls.filter(c=>c[0]==='worker-show' && flag(c,'--dispatch')===r.dispatchId)
+  assert.equal(reviewerPolls.length,5) // Manual verdict, then two checks per rework.
+  assert.deepEqual(calls.filter(c=>!reviewerPolls.includes(c)).map(c => c[0]),
+    ['worker-start','worker-start','worker-show','send','worker-show','send','gate-create'])
 })
 
-test('rework keeps an active review stoppable and checkpoint blocked after dev stops',t => {
+test('a binding review must be stopped before an unchanged dev can stop',t => {
   const {mode,dev,review,run,state,calls,cwd} = setup(t)
   mode('team')
   dev()
@@ -1871,11 +1882,12 @@ test('rework keeps an active review stoppable and checkpoint blocked after dev s
   assert.equal(state().tasks[r.id].status,'active')
   assert.equal(state().tasks.dev.reworkUsed,0)
   assert.deepEqual(calls.map(args => args[0]),['worker-start','worker-start'])
-  run('stop','dev')
+  assert.throws(()=>run('stop','dev'),/pending review/)
   const checkpoint = () => run('checkpoint','--cwd',cwd,'--summary','Done')
   assert.throws(checkpoint,/Active/)
   run('stop',r.id)
   assert.equal(flag(calls.at(-1)!,'--dispatch'),r.dispatchId)
+  run('stop','dev')
   checkpoint()
 })
 
@@ -1884,7 +1896,14 @@ test('rework waits for older linked reviews even if the latest settled',t => {
   mode('team')
   dev()
   const older = review()
+  assert.throws(review,/Active review/)
+  verdict(older,'fail')
   verdict(review(),'fail')
+  // Simulate an installation that already had overlapping reviewers.
+  const saved = state()
+  saved.tasks[older.id].status = 'active'
+  delete saved.tasks[older.id].verdict
+  writeFileSync(runtimePaths().state,JSON.stringify(saved))
   const retry = () => run('rework','dev','--feedback','Fix')
   assert.throws(retry, new RegExp('orca-wf stop ' + older.id))
   run('stop',older.id)
@@ -1928,7 +1947,10 @@ for (const liveness of [undefined,'pending','unknown','live','stopped']) {
     assert.equal(state().locks[cwd],'dev')
     assert.throws(() => run('checkpoint','--cwd',cwd,'--summary','Transfer'),/FROZEN/)
     assert.throws(() => dev('other'),/FROZEN/)
+    const current = state().tasks.dev
+    mock.showReport = {dispatchId:current.dispatchId,taskId:current.orcaTaskId,worktreeId:current.worktree.slice(3),state:'running',liveness:'live',followedBy:null}
     run('unfreeze','dev','--reason','Retry verification')
+    mock.showReport = undefined
     assert.equal(state().locks[cwd],'dev')
     mock.liveness = 'exited'
     run('stop','dev')
@@ -1950,7 +1972,10 @@ for (const unknown of [true,false]) test('freeze on ' + (unknown ? 'stop_unknown
   for (const fn of [checkpoint, () => dev('other'), () => start('research','r'), () => review(),
     () => run('accept','dev'), () => run('rework','dev','--feedback','fix')]) assert.throws(fn,/FROZEN/)
   assert.throws(() => run('unfreeze','dev'),/reason/)
+  const current = state().tasks.dev
+  mock.showReport = {dispatchId:current.dispatchId,taskId:current.orcaTaskId,worktreeId:current.worktree.slice(3),state:'running',liveness:'live',followedBy:null}
   run('unfreeze','dev','--reason','Verified')
+  mock.showReport = undefined
   assert.equal(state().audit.at(-1)?.reason,'Verified')
   mock.liveness = 'exited'
   run('accept','dev')
@@ -2087,16 +2112,16 @@ test('Git isolation cannot bypass an unresolved explicit worktree selector',t =>
   refused()
 })
 
-test('successful stop releases path and a blocked verdict cannot authorize acceptance', t => {
+test('a blocked verdict prevents acceptance and lock retirement', t => {
   const {dev,mode,review,verdict,run,state} = setup(t)
   mode('team')
   dev('dev','--delegation','forbidden')
   assert.throws(() => run('dispatch','sub-research','--parent-task','dev','--goal','help'),/forbidden/)
   verdict(review(),'blocked')
   assert.throws(() => run('accept','dev'),/must pass/)
-  run('stop','dev')
-  assert.equal(state().tasks.dev.status,'stopped')
-  assert.deepEqual(state().locks,{})
+  assert.throws(()=>run('stop','dev'),/pending review/)
+  assert.equal(state().tasks.dev.status,'active')
+  assert.equal(state().locks[state().tasks.dev.cwd],'dev')
 })
 
 test('executable override receives local JSON arguments and preserves literal goal text',t => {
@@ -2177,13 +2202,14 @@ test('Orca 1.4 exit evidence and contradictory reports', () => {
 for (const released of [true,false]) test('settled reclaimable stop requires fresh release evidence ' + released,t => {
   const {mode,dev,mock,calls,run,state,cwd,adapter} = setup(t)
   mode('duo')
-  dev()
-  mock.stopReport = released ? {alreadySettled:true} : {}
-  mock.showReport = {state:'succeeded',stage:'settled',liveness:'live',terminalState:'reclaimable'}
+  const d = dev()
+  const ids = {dispatchId:d.dispatchId,taskId:d.orcaTaskId,worktreeId:d.worktree.slice(3),followedBy:null}
+  mock.stopReport = released ? {dispatchId:d.dispatchId,alreadySettled:true} : {ok:true}
+  mock.showReport = {...ids,state:'succeeded',stage:'settled',liveness:'live',terminalState:'reclaimable'}
   const stop = () => execute(['stop','dev'], (args,dir) => {
     if (args[0] === 'worker-release') {
       calls.push(args)
-      mock.showReport = {state:'released',terminalState:'released'}
+      mock.showReport = {...ids,stage:'settled',state:'released',terminalState:'released',liveness:'exited'}
       return released ? {ok:true,release:{released:true,exitCode:0}} : {status:'release_unknown'}
     }
     return adapter(args,dir)
@@ -2197,8 +2223,8 @@ for (const released of [true,false]) test('settled reclaimable stop requires fre
     assert.equal(state().locks[cwd],'dev')
     run('sync')
   }
-  const expected = ['worker-stop','worker-show','worker-release']
-  if (released) expected.push('worker-show')
+  const expected = ['worker-stop','worker-show','worker-show','worker-release']
+  if (released) expected.push('worker-show','worker-show')
   assert.deepEqual(calls.slice(1).map(c => c[0]),expected)
 })
 
@@ -2236,17 +2262,18 @@ for (const [failure,report] of Object.entries({
   test('release failure immediately freezes and keeps the lease: ' + failure,t => {
     const {mode,dev,mock,calls,state,cwd,adapter} = setup(t)
     mode('duo')
-    dev()
-    mock.stopReport = {alreadySettled:true}
-    mock.showReport = {state:'succeeded',liveness:'live',terminalState:'reclaimable'}
+    const d = dev()
+    mock.stopReport = {dispatchId:d.dispatchId,alreadySettled:true}
+    mock.showReport = {dispatchId:d.dispatchId,taskId:d.orcaTaskId,worktreeId:d.worktree.slice(3),followedBy:null,
+      stage:'settled',state:'succeeded',liveness:'live',terminalState:'reclaimable'}
     assert.throws(()=>execute(['stop','dev'],(args,dir)=>{
       if (args[0] !== 'worker-release') return adapter(args,dir)
       calls.push(args)
       mock.showReport = {liveness:'exited'}
       if (!report) throw Error('release_unknown from Orca')
       return report
-    }),/FROZEN: worker-release/)
-    assert.deepEqual(calls.slice(1).map(c=>c[0]),['worker-stop','worker-show','worker-release'])
+    }),/FROZEN: .*worker-release/)
+    assert.deepEqual(calls.slice(1).map(c=>c[0]),['worker-stop','worker-show','worker-show','worker-release'])
     assert.equal(state().tasks.dev.status,'FROZEN')
     assert.equal(state().locks[cwd],'dev')
     assert.match(state().audit.at(-1)!.reason,/worker-release/)
@@ -2510,7 +2537,7 @@ for (const change of ['src/allowed','outside']) {
       "if (fs.existsSync(process.env.ORCA_WF_HOME + '/state.json.lock')) process.exit(2)",
       "fs.writeFileSync(" + JSON.stringify(change) + ",'late change')"
     ].join('\n'))
-    dev('dev','--verify-cmd','"' + process.execPath + '" verify.cjs')
+    dev('dev','--verify-cmd','node verify.cjs')
     assert.throws(()=>review(),change === 'outside' ? /outside --writable scope/ : /drift during verification/)
     assert.equal(calls.length,1)
     assert.equal(state().tasks.dev.verifyResult?.ok,false)
@@ -2523,7 +2550,7 @@ test('duo accept refuses drift between successful verification and lock reacquis
   mode('duo')
   mkdirSync(join(cwd,'src'))
   writeFileSync(join(cwd,'verify.cjs'),"require('node:fs').writeFileSync('../finished','done')")
-  dev('dev','--verify-cmd','"' + process.execPath + '" verify.cjs')
+  dev('dev','--verify-cmd','node verify.cjs')
   const home = process.env.ORCA_WF_HOME
   let changed = false
   Object.defineProperty(process.env,'ORCA_WF_HOME',{enumerable:false,configurable:true,get() {
@@ -2552,7 +2579,7 @@ test('verify runs outside state lock, reuses only unchanged passes and rechecks 
     "console.log('x'.repeat(100000))",
     "console.log('end')"
   ].join('\n'))
-  dev('dev','--verify-cmd','"' + process.execPath + '" verify.cjs')
+  dev('dev','--verify-cmd','node verify.cjs')
   const checked = review()
   assert.equal(checked.baseline!.sha256,state().tasks.dev.verifyResult!.baselineSha)
   verdict(checked)
@@ -2578,7 +2605,7 @@ for (const [script,reason] of [
   mode('team')
   mkdirSync(join(cwd,'src'))
   writeFileSync(join(cwd,'verify.cjs'),script)
-  dev('dev','--verify-cmd','"' + process.execPath + '" verify.cjs')
+  dev('dev','--verify-cmd','node verify.cjs')
   assert.throws(()=>review(),reason)
   assert.equal(calls.length,1)
   assert.equal(state().tasks.dev.verifyResult?.ok,false)
@@ -2591,7 +2618,7 @@ test('duo verifies before accept and retries failed commands',t => {
   mkdirSync(join(cwd,'src'))
   const file = join(cwd,'src','verify.cjs')
   writeFileSync(file,'process.exit(3)')
-  dev('dev','--verify-cmd','"' + process.execPath + '" src/verify.cjs')
+  dev('dev','--verify-cmd','node src/verify.cjs')
   assert.throws(()=>run('accept','dev'),/exit 3/)
   assert.equal(state().tasks.dev.verifyResult?.exitCode,3)
   writeFileSync(file,'process.exit(0)')
@@ -2755,7 +2782,14 @@ test('finish requires settled, non-conflicting worker-show evidence even with a 
 
 test('finish revalidates the latest active pair after off-lock worker reads',t => {
   const {call,run,state,review} = finishFixture(t)
-  const next = () => run('dispatch','review','--dev-task','dev') as Task
+  const next = () => {
+    // Simulate an older CLI replacing the latest pointer while finish is reading.
+    const saved = state()
+    saved.tasks.next = {...saved.tasks[review.id],id:'next',dispatchId:'other',orcaTaskId:'replacement'}
+    saved.tasks.dev.latestReview = 'next'
+    saved.tasks.dev.children.push('next')
+    writeFileSync(runtimePaths().state,JSON.stringify(saved))
+  }
   assert.throws(() => execute(['finish','dev'],(args,cwd) => {
     if (args[0] === 'worker-read') next()
     return call(args,cwd)
@@ -2836,7 +2870,7 @@ for (const exit of [0,9]) {
       "fs.appendFileSync('../runs','x')",
       "if (fs.existsSync('../retry')) process.exit(" + exit + ")"
     ].join('\n'))
-    dev('dev','--verify-cmd','"' + process.execPath + '" verify.cjs')
+    dev('dev','--verify-cmd','node verify.cjs')
     const r = review()
     const data = state()
     delete data.tasks.dev.verifyResult // Simulate a review without a cached verification.
@@ -2917,11 +2951,12 @@ test('finish never accepts or reworks a blocked verdict',t => {
 })
 
 test('finish refuses a workspace frozen during the transcript read',t => {
-  const {call,run,mock,cwd,state,review} = finishFixture(t)
+  const {call,run,mock,cwd,state,review,start} = finishFixture(t)
+  const concurrent = start('research','concurrent')
   assert.throws(() => execute(['finish','dev'],(args,dir) => {
     if (args[0] === 'worker-read') {
       mock.liveness = 'live'
-      assert.throws(() => run('stop','dev'),/FROZEN/)
+      assert.throws(() => run('stop',concurrent.id),/FROZEN/)
     }
     return call(args,dir)
   }),/FROZEN workspace/)

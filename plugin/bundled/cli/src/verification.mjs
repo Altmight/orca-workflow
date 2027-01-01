@@ -1,7 +1,26 @@
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { activeDev, assertUnchanged, transaction,           } from './state.mjs'
+import { activeDev, assertUnchanged, lastFailedCheck, transaction,           } from './state.mjs'
 import { baseline, writableScope } from './workspace.mjs'
+import { checkVerifyCommand, hasPrivateData } from './privacy.mjs'
+
+export const reproGuidance = 'For fixes, give a minimal safe repro or test file:line, expected vs observed, before and after exit codes or why unavailable. Omit raw logs and private data.'
+export const riskGuidance = 'Blast radius: identify the safety invariant, affected callers and wire/JSON, storage or bundle boundaries. Cite executed checks vs inspection. Separate Cleared from Risks.'
+
+// The command already lives on the dev task. Project only the evidence needed
+// by the reviewer and coordinator, with no copy of command output or argv.
+export function verificationEvidence(dev      ) {
+  const result = dev.verifyResult
+  if (!result) return
+  const before = result.before ? {source:'runner',...result.before} :
+    dev.beforeExit ? {source:'reported',exitCode:dev.beforeExit} : undefined
+  const {ok,exitCode,baselineSha,at} = result
+  return {check:'verifyCmd',before,after:{ok,exitCode,baselineSha,at}}
+}
+
+function diagnostic(text        ) {
+  return hasPrivateData(text) ? '[sensitive diagnostics omitted]' : excerpt(text)
+}
 
 export function excerpt(text        , limit = 1600) {
   if (text.length <= limit) return text
@@ -16,14 +35,14 @@ export function runnerResult(run                                                
     if (run.status === 0 && !run.error && !run.signal && typeof data.output === 'string' &&
         typeof data.timedOut === 'boolean' && (data.exitCode === null || Number.isInteger(data.exitCode))) {
       const exitCode = data.timedOut || data.signal ? null : data.exitCode
-      const reason = data.timedOut ? 'Verification timed out. ' : data.signal ? 'Signal ' + data.signal + '. ' : ''
-      return {ok:exitCode === 0,exitCode,summary:excerpt(reason + data.output.trim())}
+      const reason = data.timedOut ? 'Verification timed out. ' : data.signal ? 'Verification interrupted. ' : ''
+      return {ok:exitCode === 0,exitCode,summary:reason + diagnostic(data.output.trim()).slice(0,1600-reason.length)}
     }
   } catch { /* Include runner diagnostics below. */ }
   const expired = (run.error                                     )?.code === 'ETIMEDOUT'
   const summary = 'Verification runner failed (status ' + run.status + ', signal ' + run.signal + '): ' +
     (expired ? 'Outer deadline exceeded, process tree cleanup unconfirmed. ' : '') +
-    [run.error?.message,run.stderr,run.stdout].filter(Boolean).map(s => excerpt(s ,650)).join('\n')
+    diagnostic([run.error?.message,run.stderr,run.stdout].filter(Boolean).join('\n'))
   return {ok:false,exitCode:null,summary:excerpt(summary)}
 }
 
@@ -32,12 +51,14 @@ export class GateFailure extends Error {
   changedPaths
   violations
   verifySummary
-  constructor(reason                       , message        , scope                                  , summary         ) {
+  baselineSha
+  constructor(reason                       , message        , scope                                  , summary         , baselineSha         ) {
     super(message)
     this.reason = reason
     this.changedPaths = scope.changedPaths
     this.violations = scope.violations
     this.verifySummary = summary
+    this.baselineSha = baselineSha
   }
 }
 
@@ -56,10 +77,11 @@ export function afterVerification(dev      ) {
 // Bracket the scope scan and command with digests. Only persist a pass after
 // checking the same dev snapshot and the entire cumulative writable scope.
 export function prepareVerification(dev      , requireChanges = false) {
+  checkVerifyCommand(dev.verifyCmd)
   const initial = baseline(dev.cwd)
   const scope = writableScope(dev)
   enforceScope(scope)
-  if (requireChanges && !scope.changedPaths.length) throw new GateFailure('empty_diff','No changes since dev started',scope)
+  if (requireChanges && !scope.changedPaths.length) throw new GateFailure('empty_diff','No changes since dev started',scope,undefined,initial.sha256)
   const cached = dev.verifyResult?.ok && dev.verifyResult.baselineSha === initial.sha256
   let result
   if (dev.verifyCmd && !cached) {
@@ -71,14 +93,15 @@ export function prepareVerification(dev      , requireChanges = false) {
     const run = spawnSync(process.execPath,[fileURLToPath(new URL('./verify-runner.mjs',import.meta.url))],{
       cwd:dev.cwd, input:dev.verifyCmd, encoding:'utf8', windowsHide:true, timeout:timeout + grace, maxBuffer:65536
     })
-    result = {...runnerResult(run),baselineSha:initial.sha256,at:new Date().toISOString()}
+    const before = lastFailedCheck(dev)
+    result = {...runnerResult(run),baselineSha:initial.sha256,at:new Date().toISOString(),before}
     transaction(state => activeDev(state,dev.id,dev))
   }
   const failure = result && !result.ok ? 'Verification failed (exit ' + result.exitCode + '): ' + result.summary : ''
   try {
     const finalScope = result ? writableScope(dev) : scope
     enforceScope(finalScope,failure ? failure + '\n' : '')
-    if (failure) throw new GateFailure('verify_failed',failure,finalScope,result .summary)
+    if (failure) throw new GateFailure('verify_failed',failure,finalScope,result .summary,initial.sha256)
     if (baseline(dev.cwd).sha256 !== initial.sha256) {
       throw new Error('Workspace drift during verification. Retry on an unchanged baseline.')
     }
