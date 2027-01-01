@@ -36,6 +36,62 @@ test('full worker evidence requires live owned identity and work, blocking contr
   assert.equal(observeDispatch(request,{...full,terminalResource:{ownerDispatchId:'ctx_new'}}).state,'superseded')
 })
 
+for (const role of ['dev','research'] as const) {
+  test('worker-show with a null result.terminal preserves verified ' + role + ' activity',async () => {
+    const dispatchId = 'ctx_' + role, taskId = 'task_' + role, handle = 'orca_session_id:' + role
+    const cwd = '/repo/' + role, worktreeId = 'repo::' + cwd, model = 'live-' + role
+    const task = {role,status:'active',dispatchId,orcaTaskId:taskId,workspace:cwd,cwd,worktree:'path:'+cwd}
+    const state = {tasks:{[role]:task}}, config = fromSettings(), focus = {key:cwd,displayName:role}
+    const entry = {id:worktreeId,path:cwd,name:role,hostId:'local'}
+    const targets:Dispatch[] = []
+    buildWorkbenchData(state,config,focus,[entry],{...team,collect:r => targets.push(r)})
+    const worker = {dispatchId,state:'ready',stage:'input_accepted',worktreeId,
+      startOptions:{runtime:{model,effort:'high'}}}
+    const resource = {terminalState:'active',ownershipState:'owned',ownerDispatchId:dispatchId}
+    const projection = {id:dispatchId,taskId,workspace:{id:worktreeId},provider:{id:'codex'},outcome:'in_progress',
+      stage:{worker:'ready',dispatch:'dispatched',detail:'input_accepted',activity:'working'},
+      liveness:{verdict:'live',source:'execution_host'},resource}
+    const result = {worker:{...worker,agentTerminalHandle:handle},projection,terminal:null,observation:{exactWorker:true,status:'live'},
+      dispatch:{id:dispatchId,taskId,status:'dispatched',assigneeHandle:handle}}
+    for (const [expected,patch] of [
+      ['running',{}],
+      ['settled',{worker:{...result.worker,stage:'settled'}}],
+      ['settled',{projection:{...projection,resource:{...resource,terminalState:'released'}}}],
+      ['superseded',{projection:{...projection,resource:{...resource,ownerDispatchId:'ctx_other'}}}],
+      ['unknown',{worker}], ['unknown',{worker:{...worker,agentTerminalHandle:null}}],
+      ['unknown',{worker:{...result.worker,terminal:null}}], ['unknown',{terminal:''}],
+      ['unknown',{terminal:{id:null}}], ['unknown',{terminal:{handle:'other'}}],
+      ['unknown',{projection:{...projection,id:null}}], ['unknown',{observation:{taskId:null}}],
+      ['unknown',{cleanup:{result:{terminal:null}}}],
+      ['unknown',{cleanup:{status:'pending'}}], ['pending',{waitingOnHuman:true}]
+    ] as const) {
+      const observations = await readActivity(targets,async () => ({ok:true,result:{...result,...patch}}))
+      assert.equal(observations.get(dispatchId)?.state,expected,JSON.stringify(patch))
+      const running = expected === 'running', counted = expected !== 'settled' && expected !== 'superseded'
+      for (const liveAgents of [[],[process('unrelated-chat')]]) {
+        const {hierarchy,roleActivity,runtimeCounts} = buildWorkbenchData(state,config,focus,[entry],
+          {...team,observations,liveAgents})
+        const node = hierarchy.blueprint.children.find(child => child.role === role)!
+        assert.equal(runningLabel(node),running ? '运行中' : '')
+        assert.equal(node.activeCount,running ? 1 : 0)
+        assert.equal(hierarchy.unlinkedCount,liveAgents.length)
+        assert.equal(runtimeCounts.activeTasks,counted ? 1 : 0)
+        assert.deepEqual(roleActivity,counted ? {[role]:1} : {})
+        assert.deepEqual(hierarchy.indicators?.[role],counted ? {
+          pending:expected === 'pending' ? 1 : 0,unknown:expected === 'unknown' ? 1 : 0,
+          details:running ? ['运行 · codex · ' + model + ' · high'] : []
+        } : undefined)
+      }
+      if (running) {
+        const moved = buildWorkbenchData(state,config,focus,[{...entry,path:'/repo/sibling'}],{...team,observations})
+        assert.equal(moved.runtimeCounts.activeTasks,0)
+        assert.equal(moved.hierarchy.indicators?.[role],undefined)
+        assert.deepEqual(moved.roleActivity,{})
+      }
+    }
+  })
+}
+
 test('nested worker identities must agree and terminal flags override a still-working projection', async () => {
   const stale = [
     {...full,task:{id:'other'}}, {...full,observation:{...full.observation,dispatchId:'ctx_previous'}},

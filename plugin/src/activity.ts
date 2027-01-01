@@ -190,6 +190,9 @@ export function observeDispatch(request: Dispatch, input: unknown): Observation 
         visit(v,key,depth+1,'diagnostic')
       }
       if (diagnosticOnly) continue
+      // worker-show can omit the terminal record as result.terminal = null.
+      // A current handle is still required and every explicit ID must agree.
+      if (depth === 1 && field === 'result' && raw === 'terminal' && v === null) continue
       const id = identityField(field,key,r)
       if (id) {
         if (typeof v !== 'string' || !v.trim() || v !== v.trim()) invalid = true
