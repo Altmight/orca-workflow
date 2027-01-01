@@ -1642,6 +1642,203 @@ function superseded(t: TestContext) {
   return {...f,old}
 }
 
+function acceptedReview(t: TestContext) {
+  const f = superseded(t)
+  f.dev.status = 'accepted'
+  f.initial.locks = {elsewhere:'other'}
+  Object.assign(f.initial.tasks.new,{verdict:'pass',summary:'reviewed',violations:[]})
+  f.save(f.initial)
+  return f
+}
+
+function releasedReview() {
+  const row = closed()
+  const handle = 'term_agent'
+  const terminal = {kind:'terminal',role:'agent',action:'created',surface:'background',id:handle,sessionId:'session_old'}
+  Object.assign(row,{handedOnTo:null,autoReleaseAt:null,coordinatedFrom:null})
+  Object.assign(row.dispatch,{assigneeHandle:handle,assigneePaneKey:'pane_a',processIncarnation:'inc_a',
+    retryOfDispatchId:null,creatorDispatchId:null,terminationReason:null})
+  Object.assign(row.worker,{agentTerminalHandle:handle,setupState:'not_applicable',lastError:null,
+    startOptions:{resolvedWorktreeId:'tree',worktree:'id:tree',terminal:null},effects:[
+    {kind:'worktree',action:'reused',id:'tree'},{kind:'setup',action:'not_applicable',state:'not_applicable'},terminal,
+    {kind:'dispatch_input',role:'agent',state:'accepted',id:handle}
+  ],residualResources:[{...terminal}]})
+  row.projection.id = row.dispatch.id
+  row.projection.workspace = {id:'tree',kind:'folder_or_worktree'}
+  row.projection.evidence.lastObservedAt = null
+  row.projection.attention.requiresAction = false
+  row.projection.resource.id = 'resource_a'
+  row.observation = {status:'exited',exactWorker:true,addressable:false}
+  Object.assign(row.terminalResource,{id:'resource_a',terminalHandle:handle,worktreeId:'tree',
+    endpointId:'rt_a',endpointIncarnation:'inc_a',retainedReason:null,lastRecoveryAt:null,autoReleaseAt:null,
+    recoveryAttemptCount:0,archive:{source:'transcript',status:'captured'},
+    originDispatchId:'ctx_a',priorOwnerDispatchIds:[],releaseRequestedAt:'2026-12-28 03:01:02',releaseCompletedAt:'2026-12-28 03:01:02'})
+  return {ok:true,_meta:{runtimeId:'rt_a'},result:row}
+}
+
+test('obsolete review under accepted parent recognizes only the exact historical terminal residual',t=>{
+  const f = acceptedReview(t)
+  f.reports.ctx_a = releasedReview()
+  assert.equal(f.abandon('old').status,'stopped')
+})
+
+test('obsolete review under accepted parent uses two full released receipts and preserves the PASS and locks',t=>{
+  const f = acceptedReview(t)
+  const compact = closed()
+  delete compact.dispatch.followedBy
+  compact.terminal = 'term_agent'
+  f.mock.during = () => {
+    f.reports.ctx_a = f.calls.at(-1)?.includes('--full') ? releasedReview() : compact
+  }
+  assert.equal(f.abandon('old').status,'stopped')
+  const show = ['worker-show','--dispatch','ctx_a','--full']
+  assert.deepEqual(f.calls,[show,show])
+  const after = f.state()
+  assert.deepEqual(after.tasks.dev,f.dev)
+  assert.deepEqual(after.tasks.new,f.initial.tasks.new)
+  assert.deepEqual(after.locks,f.initial.locks)
+  assert.equal(after.tasks.old.verdict,undefined)
+  assert.equal(after.tasks.old.abandonedReview,undefined)
+  assert.equal(after.audit.at(-1)?.action,'reconcile-stopped')
+  assert.doesNotMatch(JSON.stringify(after),/session_old|resource_a|rt_a/)
+})
+
+test('obsolete review under accepted parent checks full CLI envelopes without trusting shadowed fields',t=>{
+  const f = acceptedReview(t)
+  process.env.ORCA_CLI_COMMAND = process.execPath
+  const report = releasedReview()
+  report.result.terminalResource.releaseCompletedAt = '2026-12-28 03:01:03'
+  const run = (outer:object) => {
+    writeFileSync(join(f.cwd,'orchestration'),[
+      "if (process.argv.slice(2).join(' ') !== 'worker-show --dispatch ctx_a --full --environment local --json') process.exit(1)",
+      'console.log(JSON.stringify({id:String(process.pid),...' + JSON.stringify({...report,...outer}) + '}))'
+    ].join('\n'))
+    return execute(['reconcile','old','--abandon','--reason','superseded'],orca) as Task
+  }
+  for (const extra of [{terminalResource:{id:'other'}},{worker:{agentTerminalHandle:'other'}},
+    {observation:{addressable:true}},{_meta:{runtimeId:'other'}},{worker:{residualResources:[]}}]) {
+    assert.throws(()=>run(extra))
+    assert.deepEqual(f.state(),f.initial)
+  }
+  assert.equal(run({}).status,'stopped')
+})
+
+test('obsolete review under accepted parent refuses incomplete, extra or conflicting release evidence on either read',t=>{
+  const f = acceptedReview(t)
+  const changes: Record<string,(row:Record<string,any>)=>void> = {
+    lineage:r=>{delete r.dispatch.followedBy}, predecessor:r=>{delete r.dispatch.followUpOf},
+    retry:r=>{r.dispatch.retryOfDispatchId='ctx_other'},creator:r=>{r.dispatch.creatorDispatchId='ctx_other'},
+    task:r=>{delete r.dispatch.task_id},run:r=>{r.projection.runId='run_other'},
+    handle:r=>{r.worker.agentTerminalHandle='other'},assignee:r=>{r.dispatch.assigneeHandle='other'},
+    alias:r=>{r.terminal_id='other'},shadow:r=>{r.metadata={agent_terminal_handle:'other'}},
+    resource:r=>{r.projection.resource.id='other'},origin:r=>{r.terminalResource.originDispatchId='ctx_other'},
+    owners:r=>{r.terminalResource.priorOwnerDispatchIds=['ctx_other']},
+    endpoint:r=>{r.terminalResource.endpointId='rt_other'},incarnation:r=>{r.dispatch.processIncarnation='other'},
+    resolved:r=>{r.worker.startOptions.resolvedWorktreeId='other'},selector:r=>{r.worker.startOptions.worktree='id:other'},
+    workspace:r=>{r.projection.workspace.id='other'},tree:r=>{r.terminalResource.worktreeId='other'},
+    terminal:r=>{delete r.terminal},open:r=>{r.terminal='term_agent'},session:r=>{r.worker.sessionId='session_old'},
+    outstanding:r=>{r.openSessions=['other']},address:r=>{r.observation.addressable=true},
+    observed:r=>{r.observation.status='missing'},exact:r=>{r.observation.exactWorker=false},
+    activity:r=>{r.projection.stage.activity='running'},sample:r=>{r.projection.evidence.lastObservedAt=1},
+    source:r=>{r.projection.liveness.source='timeout'},action:r=>{r.projection.nextAction.argv=['worker-release']},
+    pending:r=>{r.projection.attention.requiresAction=true},otherActivity:r=>{r.metadata={activity:'other'}},
+    release:r=>{r.terminalResource.releaseState='pending'},error:r=>{r.terminalResource.releaseError='error'},
+    retained:r=>{r.terminalResource.retainedReason='pending'},attempt:r=>{r.terminalResource.recoveryAttemptCount=1},
+    date:r=>{r.terminalResource.releaseCompletedAt='2026-12-28 03:01:01'},
+    invalid:r=>{r.terminalResource.releaseRequestedAt='2026-02-30 03:01:01'},
+    missing:r=>{delete r.terminalResource.releaseCompletedAt},extra:r=>{r.worker.effects.push({kind:'terminal'})},
+    order:r=>{r.worker.effects.reverse()},reuse:r=>{r.worker.effects[0].id='other'},
+    setup:r=>{delete r.worker.effects[1].action},input:r=>{r.worker.effects[3].id='other'},
+    state:r=>{r.worker.effects[3].state='unknown'},mismatch:r=>{r.worker.residualResources[0].id='other'},
+    historical:r=>{r.worker.effects[2].sessionId='other'},empty:r=>{r.worker.residualResources=[]},
+    both:r=>{r.worker.effects[2].extra=r.worker.residualResources[0].extra=true},
+    absent:r=>{delete r.worker.residualResources},duplicate:r=>{r.worker.residualResources.push(r.worker.effects[2])},
+    another:r=>{r.residualResources=[]},unbound:r=>{r.worker.effects[2].sessionId=r.worker.residualResources[0].sessionId=''}
+  }
+  for (const [name,change] of Object.entries(changes)) for (const read of [1,2]) {
+    f.calls.length = 0
+    f.mock.during = () => {
+      const receipt = releasedReview()
+      if (f.calls.length === read) change(receipt.result)
+      f.reports.ctx_a = receipt
+    }
+    assert.throws(()=>f.abandon('old'),name)
+    assert.equal(f.calls.length,read,name)
+    assert.deepEqual(f.state(),f.initial,name)
+  }
+})
+
+test('obsolete review under accepted parent pins the released endpoint, resource, session and local decision',t=>{
+  const f = acceptedReview(t)
+  const changes: ((report:ReturnType<typeof releasedReview>)=>void)[] = [
+    r=>{r._meta.runtimeId=r.result.terminalResource.endpointId='rt_b'},
+    r=>{r.result.projection.resource.id=r.result.terminalResource.id='resource_b'},
+    r=>{r.result.worker.effects[2].sessionId=r.result.worker.residualResources[0].sessionId='session_changed'},
+    r=>{r.result.terminalResource.releaseCompletedAt='2026-12-28 03:01:03'}
+  ]
+  for (const change of changes) {
+    f.calls.length = 0
+    f.mock.during = () => {
+      const report = releasedReview()
+      if (f.calls.length===2) change(report)
+      f.reports.ctx_a = report
+    }
+    assert.throws(()=>f.abandon('old'),/changed/)
+    assert.deepEqual(f.state(),f.initial)
+  }
+  f.calls.length = 0
+  const newer = structuredClone(f.initial)
+  newer.tasks.new.verdict = 'fail'
+  f.mock.during = () => { if (f.calls.length===2) f.save(newer) }
+  assert.throws(()=>f.abandon('old'))
+  assert.deepEqual(f.state(),newer)
+})
+
+test('obsolete review under accepted parent retains cancellation and successor vetoes across later clean shows',t=>{
+  const f = acceptedReview(t)
+  for (const patch of [{cancelRequestedAt:0},{followedBy:'ctx_b'},{ownerDispatchId:'ctx_b'}]) {
+    f.save(f.initial)
+    f.calls.length = 0
+    f.mock.during = () => {
+      const report = releasedReview()
+      if (f.calls.length===2) Object.assign('ownerDispatchId' in patch ? report.result.terminalResource : report.result.dispatch,patch)
+      f.reports.ctx_a = report
+    }
+    assert.throws(()=>f.abandon('old'))
+    const evidence = protectedTask(f,'cancelRequestedAt' in patch ? 'ctx_a' : 'ctx_b','old')
+    if ('cancelRequestedAt' in patch) assert.equal(evidence?.cancelled,true)
+    assert.throws(()=>f.abandon('old'))
+    assert.deepEqual(f.state().tasks.old.freezeEvidence,evidence)
+  }
+})
+
+test('obsolete review under accepted parent never extends the exception to other roles, snapshots or gates',t=>{
+  const f = acceptedReview(t)
+  f.reports.ctx_a = releasedReview()
+  const changes: ((s:State)=>void)[] = [
+    s=>{s.tasks.dev.status='active'},s=>{s.tasks.dev.status='stopped'},s=>{delete s.tasks.dev.latestReview},
+    s=>{s.tasks.dev.children.reverse()},s=>{s.tasks.new.verdict='fail'},s=>{s.tasks.new.status='active'},
+    s=>{s.tasks.new.dispatchId='ctx_a'},s=>{s.tasks.new.parent='other'},s=>{s.tasks.new.workspace='other'},
+    s=>{s.tasks.new.baseline={kind:'directory',sha256:'different'}},s=>{delete s.tasks.old.baseline},
+    s=>{s.tasks.old.writable=['src']},s=>{s.tasks.new.writable=['src']},s=>{s.tasks.new.operation='review'},
+    s=>{s.tasks.dev.pendingGateId='block'},s=>{s.tasks.new.gateId='block'},s=>{s.tasks.old.gateId='block'},
+    s=>{s.tasks.dev.verifyResult={ok:false,exitCode:1,baselineSha:s.tasks.old.baseline!.sha256,at:'now',summary:'failed'}},
+    s=>{s.locks[f.cwd]='old'}
+  ]
+  for (const change of changes) {
+    const before = structuredClone(f.initial)
+    change(before)
+    f.save(before)
+    assert.throws(()=>f.abandon('old'))
+    assert.deepEqual(f.state(),before)
+  }
+  const active = fixture(t)
+  active.reports.ctx_a = releasedReview()
+  assert.throws(()=>active.abandon())
+  assert.deepEqual(active.calls,[['worker-show','--dispatch','ctx_a']])
+  assert.deepEqual(active.state(),active.initial)
+})
+
 function failedReview() {
   const native = closed()
   native.dispatch.status = native.worker.state = native.projection.outcome = 'failed'

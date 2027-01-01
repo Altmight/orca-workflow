@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { constants } from 'node:os'
 import { isAbsolute } from 'node:path'
-import { getSystemErrorMap } from 'node:util'
+import { getSystemErrorMap, isDeepStrictEqual } from 'node:util'
 import { workspaceKey } from '../../plugin/src/runtime.ts'
 import { transient } from '../../plugin/src/transient.ts'
 import { gitRoot, overlaps } from './workspace.ts'
@@ -1782,10 +1783,12 @@ export function checked(report: Report, operation?: string, priorDispatch?: stri
 
 export class WorkerShowError extends Error {}
 
-export function showWorker(call: Adapter, worker: {dispatchId:string; cwd:string; orcaTaskId?:string}, timing?: RetryTiming) {
+export function showWorker(call: Adapter, worker: {dispatchId:string; cwd:string; orcaTaskId?:string}, timing?: RetryTiming, detail?: 'full') {
   let report: Report | undefined
   try {
-    report = call(['worker-show','--dispatch',worker.dispatchId],worker.cwd,timing)
+    const args = ['worker-show','--dispatch',worker.dispatchId]
+    if (detail === 'full') args.push('--full')
+    report = call(args,worker.cwd,timing)
     checked(report,'worker-show')
     checkWorkerIdentity(report,worker.dispatchId,worker.orcaTaskId)
     if (evidence(report).invalid) throw new Error(errorMessage(report))
@@ -2006,7 +2009,7 @@ export function recoveryVeto(hints: ReturnType<typeof recoveryHints>, dispatchId
 }
 
 function recoverySignals(report: Record<string,any>, live: boolean, next: string | null, previous?: string | null,
-  explicitStop = false, failedReview?: Record<string,any>) {
+  explicitStop = false, failedReview?: Record<string,any>, historicalWorker?: object) {
   return !detectCancellation(report,explicitStop) && scanOrcaValues(report,()=>{},(owner,key,value,parent,cleanupResult) => {
     if (confirmedCleanup(key,value,cleanupResult)) return 'skip'
     if (explicitStop && key === 'state' && value === 'stopped') return true
@@ -2016,6 +2019,7 @@ function recoverySignals(report: Record<string,any>, live: boolean, next: string
     if (key === 'followUpOf') return value === previous
     if (['followed_by','follow_up_of','handed_on_to'].includes(key)) return false
     if (live && key === 'liveStatus' && value !== 'fresh') return false
+    if (owner === historicalWorker && key === 'residualResources') return 'skip'
     if (['residualresources','errors'].includes(key.replace(/[_-]/g,'').toLowerCase())) {
       return value == null || value === false || Array.isArray(value) && !value.length
     }
@@ -2072,9 +2076,101 @@ export function verifyStopReceipt(stop: Record<string,any>, head: ReturnType<typ
   }
 }
 
+function sqliteDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value)) return false
+  const iso = value.replace(' ','T') + '.000Z'
+  const date = new Date(iso)
+  return Number.isFinite(date.getTime()) && date.toISOString() === iso
+}
+
+// This host retains the creation effect as a historical residual. It is
+// never proof of release. Require the current resource and exact observation
+// independently, then account for every effect, including the old session.
+function releasedReviewTerminal(report: Record<string,any>, row: Record<string,any>) {
+  const {dispatch,worker,projection,terminalResource:terminal} = row
+  const envelope = getOuterEnvelope(report) ?? report
+  const runtime = envelope._meta?.runtimeId
+  if (!plainRecord(dispatch) || !plainRecord(worker) || !plainRecord(projection) || !plainRecord(terminal) ||
+      envelope.ok !== true || !exactToken(runtime) || row.terminal !== null || row.handedOnTo !== null ||
+      row.autoReleaseAt !== null || row.coordinatedFrom !== null || !nativeId(dispatch.runId) ||
+      dispatch.task_id !== dispatch.taskId || dispatch.status !== 'completed' || dispatch.followedBy !== null ||
+      dispatch.followUpOf !== null || dispatch.retryOfDispatchId !== null || dispatch.creatorDispatchId !== null ||
+      dispatch.terminationReason !== null || !exactToken(dispatch.assigneePaneKey) ||
+      worker.state !== 'succeeded' || worker.stage !== 'settled' || worker.setupState !== 'not_applicable' ||
+      worker.lastError !== null || !plainRecord(worker.startOptions) || worker.startOptions.terminal !== null) return
+  const {id,terminalHandle:handle,worktreeId:tree,releaseRequestedAt,releaseCompletedAt} = terminal
+  const incarnation = dispatch.processIncarnation
+  if (!exactToken(id) || !exactToken(handle) || !exactToken(tree) || tree.startsWith('id:') ||
+      worker.worktreeId !== tree || worker.startOptions.resolvedWorktreeId !== tree || worker.startOptions.worktree !== 'id:' + tree ||
+      dispatch.assigneeHandle !== handle || worker.agentTerminalHandle !== handle ||
+      !exactToken(incarnation) && !(Number.isSafeInteger(incarnation) && incarnation >= 0) ||
+      terminal.endpointId !== runtime || terminal.endpointIncarnation !== incarnation ||
+      terminal.originDispatchId !== dispatch.id || terminal.ownerDispatchId !== dispatch.id ||
+      terminal.ownershipState !== 'released' || terminal.releaseState !== 'released' ||
+      !isDeepStrictEqual(terminal.priorOwnerDispatchIds,[]) || !sqliteDate(releaseRequestedAt) ||
+      !sqliteDate(releaseCompletedAt) || releaseRequestedAt > releaseCompletedAt ||
+      terminal.retainedReason !== null || terminal.releaseError !== null || terminal.lastRecoveryAt !== null ||
+      terminal.autoReleaseAt !== null || terminal.recoveryAttemptCount !== 0 ||
+      !isDeepStrictEqual(terminal.archive,{source:'transcript',status:'captured'})) return
+  if (projection.id !== dispatch.id || projection.outcome !== 'succeeded' ||
+      !isDeepStrictEqual(projection.workspace,{id:tree,kind:'folder_or_worktree'}) ||
+      !isDeepStrictEqual(projection.stage,{worker:'succeeded',dispatch:'completed',detail:'settled',activity:'unknown'}) ||
+      !isDeepStrictEqual(projection.resource,{id,state:'released',ownerDispatchId:dispatch.id,releaseState:'released',terminalState:'released'}) ||
+      !isDeepStrictEqual(projection.liveness,{verdict:'exited',source:'resource_release'}) ||
+      !isDeepStrictEqual(projection.evidence,{durable:true,liveStatus:'unavailable',lastObservedAt:null}) ||
+      !isDeepStrictEqual(projection.nextAction,{kind:'none',argv:[]}) ||
+      !isDeepStrictEqual(projection.attention,{categories:['root_completion'],requiresAction:false}) ||
+      !isDeepStrictEqual(row.observation,{status:'exited',exactWorker:true,addressable:false})) return
+  const sessionId = worker.effects?.[2]?.sessionId
+  const created = {kind:'terminal',role:'agent',action:'created',id:handle,sessionId,surface:'background'}
+  if (!exactToken(sessionId) || !isDeepStrictEqual(worker.effects,[
+    {kind:'worktree',action:'reused',id:tree},{kind:'setup',action:'not_applicable',state:'not_applicable'},
+    created,{kind:'dispatch_input',role:'agent',id:handle,state:'accepted'}
+  ]) || !isDeepStrictEqual(worker.residualResources,[created])) return
+  // The normal identity scan checks dispatch, task, run, terminal and
+  // owner aliases. Check the additional full-show aliases even in the
+  // retained RPC envelope, where a merged result could hide a conflict.
+  const valid = scanOrcaValues(report,()=>{},(owner,key,value)=>{
+    if (Array.isArray(owner)) return true
+    const field = key.replace(/[_-]/g,'').toLowerCase()
+    switch (field) {
+      case 'effects': case 'residualresources': return owner === worker && (key === 'effects' || key === 'residualResources')
+      case 'sessionid': return owner === worker.effects[2] || owner === worker.residualResources[0]
+      case 'activity': return owner === projection.stage
+      case 'observation': return value === row.observation
+      case 'exactworker': case 'addressable': return owner === row.observation
+      case 'liveness': return value === projection.liveness
+      case 'livestatus': case 'lastobservedat': return owner === projection.evidence
+      case 'requiresaction': return owner === projection.attention
+      case 'terminalresource': return value === terminal
+      case 'resource': return value === projection.resource
+      case 'terminal': return value === null
+      case 'agentterminalhandle': case 'assigneehandle': case 'terminalhandle': case 'terminalid': return value === handle
+      case 'assigneepanekey': return value === dispatch.assigneePaneKey
+      case 'resourceid': case 'terminalresourceid': return value === id
+      case 'worktreeid': case 'workspaceid': case 'resolvedworktreeid': return value === tree
+      case 'worktree': case 'worktreeselector': return value === 'id:' + tree
+      case 'workspace': return value === projection.workspace
+      case 'origindispatchid': case 'ownerdispatchid': case 'dispatchid': return value === dispatch.id
+      case 'taskid': case 'orcataskid': case 'ownertaskid': return value === dispatch.taskId
+      case 'runid': return value === dispatch.runId
+      case 'priorownerdispatchids': return owner === terminal
+      case 'endpointid': case 'runtimeid': return value === runtime
+      case 'endpointincarnation': case 'processincarnation': return value === incarnation
+      case 'releasecompletedat': return value === releaseCompletedAt
+      case 'releaserequestedat': return value === releaseRequestedAt
+      case 'retryofdispatchid': case 'creatordispatchid': case 'followupof': case 'followedby': case 'handedonto':
+      case 'coordinatedfrom': case 'autoreleaseat': case 'retainedreason': case 'releaseerror': case 'lasterror':
+      case 'lastrecoveryat': case 'terminationreason': return value === null
+      default: return !field.includes('session') && !field.includes('successor')
+    }
+  },true)
+  return valid ? handle : undefined
+}
+
 export function inspectRecoveryWorker(report: Record<string,any>, expected: {
   dispatchId:string; orcaTaskId?:string; cwd:string; worktree:string; role?:string
-}, mode: 'inspect' | 'abandon' | 'stop' | 'reclaim' = 'inspect') {
+}, mode: 'inspect' | 'abandon' | 'obsolete-review' | 'stop' | 'reclaim' = 'inspect') {
   const row = currentResult(report)
   const {dispatchId:id,orcaTaskId} = expected
   const dispatch = row.dispatch ?? row
@@ -2103,10 +2199,12 @@ export function inspectRecoveryWorker(report: Record<string,any>, expected: {
   const failedReview = expected.role === 'review' && failed ? worker : undefined
   const failedProcess = mode === 'abandon' && failedReview && !next && !live ? row.worker : undefined
   if (mode === 'abandon' && failedReview) verifyWorkerReceipt(report,expected,'poll',{failedProcess})
-  if (!recoverySignals(report,live,next,previous,stopped,failedReview)) throw invalid()
+  const historical = mode === 'obsolete-review' && expected.role === 'review' ? releasedReviewTerminal(report,row) : undefined
+  if (mode === 'obsolete-review' && !historical) throw invalid()
+  if (!recoverySignals(report,live,next,previous,stopped,failedReview,historical ? worker : undefined)) throw invalid()
   const resource = projection?.resource
   const terminal = row.terminalResource
-  const terminalId = resource?.terminalId ?? terminal?.terminalId ?? worker.terminalId
+  const terminalId = historical ?? resource?.terminalId ?? terminal?.terminalId ?? worker.terminalId
   const transferred = resource?.state === 'transferred' && !!next && row.handedOnTo === next &&
     resource.ownerDispatchId === next && terminal?.ownerDispatchId === next
   const ownerId = transferred ? next : id
@@ -2115,6 +2213,8 @@ export function inspectRecoveryWorker(report: Record<string,any>, expected: {
     {terminalId,ownerId,transferred:transferred ? resource : undefined,failedProcess})
   const link = {dispatchId:id,taskId,next,previous,runId:dispatch.runId,worktreeId:tree.ids.values().next().value,
     paths:[...tree.paths.keys()].sort(),
+    // Pin the result across the two probes, excluding the changing RPC ID.
+    ...historical && {releaseDigest:createHash('sha256').update(JSON.stringify(row)).digest('hex')},
     terminalId,transferred,live,failed,state:worker.state,exitCode:worker.exitCode}
   if (mode === 'reclaim') {
     if (next !== null || worker.stage !== 'settled' || worker.state !== 'succeeded' ||

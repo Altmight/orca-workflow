@@ -80,12 +80,14 @@ function probeDirectory(t      ) {
 }
 
 function readLink(call         , t      , mode      , dispatchId = t.dispatchId) {
-  const cwd = mode === 'inspect' || mode === 'abandon' ? probeDirectory(t) : t.cwd
+  const full = mode === 'obsolete-review'
+  const cwd = mode === 'inspect' || mode === 'abandon' || full ? probeDirectory(t) : t.cwd
   const orcaTaskId = dispatchId === t.dispatchId ? t.orcaTaskId : undefined
   const head = dispatchId === t.dispatchId
   // Recovery pins its own full link below. Compare existing reviewer
   // evidence too, without starting a new verdict record on a failed probe.
-  const show = showWorker(call,{cwd,dispatchId,orcaTaskId},head && t.reviewerBinding ? readTiming(t,false) : undefined)
+  const show = showWorker(call,{cwd,dispatchId,orcaTaskId},head && t.reviewerBinding ? readTiming(t,false) : undefined,
+    full ? 'full' : undefined)
   const link = inspectRecoveryWorker(show,{...t,dispatchId,orcaTaskId},mode)
   if (head && t.reviewerBinding) observeReviewer(t,show,false)
   return link
@@ -133,6 +135,31 @@ function busy(t      ) {
 function gated(t      ) {
   return t.pendingGateId !== undefined || t.gateId !== undefined || t.scopeViolationPending || t.needsWorktreeConfirmation ||
     t.verifyResult !== undefined && (t.verifyResult?.ok !== true || t.verifyResult.exitCode !== 0)
+}
+
+// The full host receipt can include the original terminal creation even
+// after release. Only a later PASS under an accepted parent makes this
+// read-only review eligible. Compare the two recorded review snapshots,
+// since the accepted checkout may no longer exist.
+function obsoleteReview(state       , t      ) {
+  if (t.role !== 'review' || !t.parent) return false
+  const dev = task(state,t.parent)
+  if (dev.status !== 'accepted' || !dev.latestReview) return false
+  const later = task(state,dev.latestReview)
+  if (dev.role !== 'dev' || dev.id !== t.parent || busy(dev) || gated(dev) || isFrozen(state,dev) ||
+      t.verdict !== undefined || t.abandonedReview || t.writable.length || gated(t) ||
+      !dev.children.includes(t.id) || dev.children.indexOf(later.id) <= dev.children.indexOf(t.id) ||
+      later.id !== dev.latestReview || later.parent !== dev.id || later.role !== 'review' || later.writable.length ||
+      later.status !== 'completed' || later.verdict !== 'pass' || busy(later) || gated(later) || isFrozen(state,later) ||
+      [t,later].some(r=>r.cwd !== dev.cwd || r.workspace !== dev.workspace || r.worktree !== dev.worktree) ||
+      !t.baseline?.sha256 || JSON.stringify(t.baseline) !== JSON.stringify(later.baseline) ||
+      (dev.verifyCmd || dev.verifyResult) && dev.verifyResult?.baselineSha !== t.baseline.sha256) {
+    throw new Error('Expected a later completed PASS on the same accepted review snapshot')
+  }
+  const ids = [t,dev,later].flatMap(r=>[r.dispatchId,r.orcaTaskId])
+  if (!ids.every(nativeId) || new Set(ids).size !== ids.length) throw new Error('Missing or conflicting review identity')
+  assertWorkerLease(state,later)
+  return true
 }
 
 function devScope(state       , t      , retiring         ) {
@@ -373,7 +400,7 @@ function completeRecovery(before       , t      , action                        
   probe         , hints                                  , callForChildren         ) {
   const id = t.id
   const abandon = action === 'abandon'
-  const mode = abandon ? 'abandon' : 'inspect'
+  const mode = !abandon ? 'inspect' : obsoleteReview(before,t) ? 'obsolete-review' : 'abandon'
   const head = readLink(probe,t,mode)
   const chain = abandon ? closedChain(t,probe,head) : [head]
   if (!abandon && (head.next || !head.live && action !== 'continue')) {
@@ -383,6 +410,7 @@ function completeRecovery(before       , t      , action                        
   const validate = (state       ) => {
     assertWorkerLease(state,t)
     checkFreeze(state,t,chain)
+    if (mode === 'obsolete-review' && !obsoleteReview(state,t)) throw new Error('Accepted review changed')
     if (abandon) return retirementScope(state,t,chain)
     else {
       if (!statSync(t.cwd,{throwIfNoEntry:false})?.isDirectory() ||

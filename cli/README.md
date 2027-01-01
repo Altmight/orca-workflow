@@ -99,6 +99,22 @@ worktree was removed, preserve the record until the original workspace
 and its contents can be verified. Creating an empty directory is unsafe.
 Neither age, Item status, nor a status refresh retires dev or review work.
 
+For a superseded read-only review under an **accepted** dev, verify that
+the later completed **PASS** covers the same recorded snapshot. Use
+`orca-wf reconcile <old-review-id> --abandon --reason TEXT` only for the
+obsolete reader. The CLI requests `worker-show --full` twice for this
+case. A compact response can omit `followedBy`. Only an explicit null
+establishes that there is no successor.
+
+The full host response may retain one copy of the original background
+terminal creation in `worker.residualResources`. Both reads must agree on
+the exact creation and input effects, worker, worktree, endpoint, terminal,
+owner and release record. The worker must have succeeded and settled,
+with an exact exited observation, no addressable terminal or open session,
+and a released resource. Missing or conflicting evidence blocks retirement.
+This check issues no stop or release command. It preserves the accepted
+parent, later verdict and all write locks.
+
 For a failed reviewer, use `reconcile <old-review-id> --abandon --reason TEXT`
 only if it has exited and released its terminal without a successor, and
 the active dev has a newer completed **FAIL** on the same current snapshot.
